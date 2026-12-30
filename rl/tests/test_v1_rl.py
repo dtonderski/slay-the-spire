@@ -699,6 +699,37 @@ class TestV1Correctness(unittest.TestCase):
         self.assertLess(metrics["combat/epoch0_max_lp_err"], 1e-4)
         self.assertTrue(any(not torch.equal(p, q) for p, q in zip(cc.parameters(), cc_before, strict=True)))
         self.assertTrue(any(not torch.equal(p, q) for p, q in zip(mc.parameters(), mc_before, strict=True)))
+
+        # Verify target_kl early-stopping stops actor epochs early and shared macro backbone updates cleanly
+        ma_sh = MacroActor(width=32, layers=1, heads=4).to(device)
+        mc_sh = MacroCritic(width=32, layers=1, heads=4, backbone=ma_sh.backbone).to(device)
+        self.assertIs(ma_sh.backbone, mc_sh.backbone)
+        ca_sh = CombatActor(width=32, layers=1, heads=4).to(device)
+        cc_sh = CombatCritic(width=32, layers=1, heads=4).to(device)
+        sh_batch = collect_episodes(["2001", "2002"], [31, 32], ca_sh, ma_sh, device=device, objective="act1", greedy=False)
+        ca_opt = torch.optim.Adam(ca_sh.parameters(), lr=1e-2)
+        cc_opt = torch.optim.Adam(cc_sh.parameters(), lr=1e-3)
+        m_opt = torch.optim.Adam(
+            [{"params": list(ma_sh.parameters()), "lr": 1e-3}, {"params": list(mc_sh.value_head.parameters()), "lr": 1e-3}]
+        )
+        vh_before = [p.detach().clone() for p in mc_sh.value_head.parameters()]
+        sh_metrics = ppo_update(
+            sh_batch,
+            ca_sh,
+            cc_sh,
+            ma_sh,
+            mc_sh,
+            ca_opt,
+            cc_opt,
+            m_opt,
+            None,
+            PPOConfig(epochs=4, critic_epochs=1, minibatch_size=8, target_kl=1e-9, vf_coef=0.5),
+            np.random.default_rng(29),
+            device,
+        )
+        self.assertLess(sh_metrics["combat/actor_epochs_run"], 4.0)
+        self.assertLess(sh_metrics["macro/epoch0_max_lp_err"], 1e-4)
+        self.assertTrue(any(not torch.equal(p, q) for p, q in zip(mc_sh.value_head.parameters(), vh_before, strict=True)))
         self.assertLess(metrics["macro/epoch0_max_lp_err"], 1e-4)
         stats = summarize_episodes(eps, 1.0)
         for key in ("heart_win_rate", "act4_entry_rate", "act3_clear_rate", "all_keys_rate", "mean_floor"):

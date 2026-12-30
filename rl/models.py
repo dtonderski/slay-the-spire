@@ -205,11 +205,18 @@ class MacroActor(nn.Module):
 
 
 class MacroCritic(nn.Module):
-    """Independent macro value network predicting remaining run return from the summary token."""
+    """Independent (or optionally shared-backbone) macro value network from the summary token."""
 
-    def __init__(self, width: int = 64, layers: int = 2, heads: int = 4) -> None:
+    def __init__(
+        self,
+        width: int = 64,
+        layers: int = 2,
+        heads: int = 4,
+        *,
+        backbone: _MacroBackbone | None = None,
+    ) -> None:
         super().__init__()
-        self.backbone = _MacroBackbone(width=width, layers=layers, heads=heads)
+        self.backbone = _MacroBackbone(width=width, layers=layers, heads=heads) if backbone is None else backbone
         self.value_head = nn.Linear(width, 1)
         nn.init.zeros_(self.value_head.weight)
         nn.init.zeros_(self.value_head.bias)

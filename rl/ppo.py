@@ -24,6 +24,8 @@ class PPOConfig:
     clip_eps: float = 0.2
     entropy_coef: float = 0.01
     macro_entropy_coef: float | None = None
+    target_kl: float | None = None
+    vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     eval_batch_size: int = 512
 
@@ -51,7 +53,7 @@ def _update_domain(
     actor: nn.Module,
     critic: nn.Module,
     actor_opt: torch.optim.Optimizer,
-    critic_opt: torch.optim.Optimizer,
+    critic_opt: torch.optim.Optimizer | None,
     actor_eval: Callable[[Any, Tensor, bool], tuple[Tensor, Tensor]],
     critic_eval: Callable[[Any, bool], Tensor],
     entropy_coef: float,
@@ -62,6 +64,16 @@ def _update_domain(
     n = full_batch.bsize
     if n == 0:
         return {f"{prefix}/decisions": 0.0}
+    shared_opt = critic_opt is None or critic_opt is actor_opt
+    if shared_opt:
+        seen_ids: set[int] = set()
+        shared_params: list[nn.Parameter] = []
+        for p in (*actor.parameters(), *critic.parameters()):
+            if id(p) not in seen_ids:
+                seen_ids.add(id(p))
+                shared_params.append(p)
+    else:
+        shared_params = []
 
     actions_gpu = torch.from_numpy(actions).to(device)
     old_lp_gpu = torch.from_numpy(old_log_probs).to(device)
@@ -102,10 +114,17 @@ def _update_domain(
     if cfg.epochs < 0 or critic_epochs < 0:
         raise ValueError("PPO epochs and critic_epochs must be non-negative")
     total_epochs = max(cfg.epochs, critic_epochs)
+    actor_stopped = False
+    actor_epochs_run = 0
 
     for epoch in range(total_epochs):
-        do_actor = epoch < cfg.epochs
+        do_actor = epoch < cfg.epochs and not actor_stopped
         do_critic = epoch < critic_epochs
+        if not do_actor and not do_critic:
+            break
+        if do_actor:
+            actor_epochs_run += 1
+        epoch_kls_t: list[Tensor] = []
         perm = rng.permutation(n)
         for start in range(0, n, cfg.minibatch_size):
             idx = perm[start : start + cfg.minibatch_size]
@@ -125,13 +144,19 @@ def _update_domain(
             if do_actor:
                 adv_all = advantages_gpu.index_select(0, idx_all_gpu)
                 adv_norm_all = (adv_all - adv_all.mean()) / (adv_all.std(unbiased=False) + 1e-8)
-                actor_opt.zero_grad(set_to_none=True)
                 kl_acc = adv_all.new_zeros(())
                 clip_acc = adv_all.new_zeros(())
                 ent_acc = adv_all.new_zeros(())
-            if do_critic:
-                critic_opt.zero_grad(set_to_none=True)
+            if shared_opt:
+                actor_opt.zero_grad(set_to_none=True)
+            else:
+                if do_actor:
+                    actor_opt.zero_grad(set_to_none=True)
+                if do_critic:
+                    assert critic_opt is not None
+                    critic_opt.zero_grad(set_to_none=True)
 
+            v_scale = (cfg.vf_coef * inv_n) if shared_opt else inv_n
             for s0, s1 in sub_ranges:
                 sub_gpu = idx_all_gpu[s0:s1]
                 mbatch = full_batch.index_select(idx[s0:s1], sub_gpu)
@@ -155,19 +180,37 @@ def _update_domain(
                 if do_critic:
                     ret_t = returns_gpu.index_select(0, sub_gpu)
                     pred_v = critic_eval(mbatch, False)
-                    ((pred_v - ret_t).square().sum() * inv_n).backward()
+                    ((pred_v - ret_t).square().sum() * v_scale).backward()
 
-            if do_actor:
-                agn = torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
+            if shared_opt:
+                gn = torch.nn.utils.clip_grad_norm_(shared_params, cfg.max_grad_norm, error_if_nonfinite=True)
                 actor_opt.step()
-                kls_t.append(kl_acc)
-                clip_fracs_t.append(clip_acc)
-                entropies_t.append(ent_acc)
-                a_gnorms_t.append(agn)
-            if do_critic:
-                cgn = torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
-                critic_opt.step()
-                c_gnorms_t.append(cgn)
+                if do_actor:
+                    kls_t.append(kl_acc)
+                    epoch_kls_t.append(kl_acc)
+                    clip_fracs_t.append(clip_acc)
+                    entropies_t.append(ent_acc)
+                    a_gnorms_t.append(gn)
+                if do_critic:
+                    c_gnorms_t.append(gn)
+            else:
+                if do_actor:
+                    agn = torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
+                    actor_opt.step()
+                    kls_t.append(kl_acc)
+                    epoch_kls_t.append(kl_acc)
+                    clip_fracs_t.append(clip_acc)
+                    entropies_t.append(ent_acc)
+                    a_gnorms_t.append(agn)
+                if do_critic:
+                    assert critic_opt is not None
+                    cgn = torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
+                    critic_opt.step()
+                    c_gnorms_t.append(cgn)
+
+        if do_actor and cfg.target_kl is not None and epoch_kls_t:
+            if float(torch.stack(epoch_kls_t).mean().item()) > cfg.target_kl:
+                actor_stopped = True
 
     # Post-update (in-batch) critic R².
     critic.eval()
@@ -215,6 +258,7 @@ def _update_domain(
         f"{prefix}/critic_grad_norm": c_stats[0],
         f"{prefix}/actor_clip_rate": a_stats[4],
         f"{prefix}/critic_clip_rate": c_stats[1],
+        f"{prefix}/actor_epochs_run": float(actor_epochs_run),
         f"{prefix}/epoch0_max_lp_err": max_lp_err,
     }
 
@@ -226,9 +270,9 @@ def ppo_update(
     macro_actor: MacroActor,
     macro_critic: MacroCritic,
     combat_actor_opt: torch.optim.Optimizer,
-    combat_critic_opt: torch.optim.Optimizer,
+    combat_critic_opt: torch.optim.Optimizer | None,
     macro_actor_opt: torch.optim.Optimizer,
-    macro_critic_opt: torch.optim.Optimizer,
+    macro_critic_opt: torch.optim.Optimizer | None,
     cfg: PPOConfig,
     rng: np.random.Generator,
     device: torch.device,

@@ -177,6 +177,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--layers", type=int, default=2)
     p.add_argument("--ppo-epochs", type=int, default=4)
     p.add_argument("--critic-epochs", type=int, default=None, help="Critic update epochs per batch (default: --ppo-epochs)")
+    p.add_argument("--target-kl", type=float, default=None, help="Stop further actor PPO epochs after an epoch exceeds this KL")
+    p.add_argument("--shared-macro-backbone", action="store_true", help="Share transformer backbone between MacroActor and MacroCritic")
+    p.add_argument("--vf-coef", type=float, default=0.5, help="Value loss weight when sharing a backbone")
     p.add_argument("--minibatch-size", type=int, default=512)
     p.add_argument("--issue", type=int, default=None, help="GitHub issue number (derives W&B group issue-<N>)")
     p.add_argument("--wandb-project", default=DEFAULT_WANDB_PROJECT)
@@ -253,18 +256,33 @@ def main(argv: list[str] | None = None) -> None:
     combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
     combat_critic = CombatCritic(width=args.width, layers=args.layers).to(device)
     macro_actor = MacroActor(width=args.width, layers=args.layers).to(device)
-    macro_critic = MacroCritic(width=args.width, layers=args.layers).to(device)
+    macro_critic = MacroCritic(
+        width=args.width,
+        layers=args.layers,
+        backbone=macro_actor.backbone if args.shared_macro_backbone else None,
+    ).to(device)
     if device.type == "cuda" and not args.no_compile:
         combat_actor.backbone.compile_encoder()
         combat_critic.backbone.compile_encoder()
         macro_actor.backbone.compile_encoder()
-        macro_critic.backbone.compile_encoder()
+        if not args.shared_macro_backbone:
+            macro_critic.backbone.compile_encoder()
 
     use_fused = device.type == "cuda"
     combat_actor_opt = torch.optim.Adam(combat_actor.parameters(), lr=args.lr_actor, fused=use_fused)
     combat_critic_opt = torch.optim.Adam(combat_critic.parameters(), lr=args.lr_critic, fused=use_fused)
-    macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=args.lr_actor, fused=use_fused)
-    macro_critic_opt = torch.optim.Adam(macro_critic.parameters(), lr=args.lr_critic, fused=use_fused)
+    if args.shared_macro_backbone:
+        macro_actor_opt = torch.optim.Adam(
+            [
+                {"params": list(macro_actor.parameters()), "lr": args.lr_actor},
+                {"params": list(macro_critic.value_head.parameters()), "lr": args.lr_critic},
+            ],
+            fused=use_fused,
+        )
+        macro_critic_opt: torch.optim.Optimizer | None = None
+    else:
+        macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=args.lr_actor, fused=use_fused)
+        macro_critic_opt = torch.optim.Adam(macro_critic.parameters(), lr=args.lr_critic, fused=use_fused)
 
     ppo_cfg = PPOConfig(
         epochs=args.ppo_epochs,
@@ -272,6 +290,8 @@ def main(argv: list[str] | None = None) -> None:
         minibatch_size=args.minibatch_size,
         entropy_coef=args.entropy_coef,
         macro_entropy_coef=args.macro_entropy_coef,
+        target_kl=args.target_kl,
+        vf_coef=args.vf_coef,
     )
 
     started = time.monotonic()
