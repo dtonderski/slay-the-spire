@@ -1,8 +1,10 @@
 target/
 target-*/
 
-# Local W&B runs
+# Local artifacts from retired experiments
 rl/wandb/
+SLAYTHEDATA_*_COLLECTION_LOG.jsonl
+data/slaythedata/
 
 # Local Python / build outputs
 .tmp/
@@ -23,7 +25,6 @@ HANDOFF.md
 # Live trace and collection outputs
 live_traces/
 live_traces_active/
-SLAYTHEDATA_*_COLLECTION_LOG.jsonl
 latest-repair.json
 simulator/tools/communication/session/
 simulator/mods/abandon-run-control/build/
@@ -34,8 +35,7 @@ simulator/mods/superfastmode-collection/build/
 tmp/decompiled-sts/
 decompiled-sts/
 
-# Local SlayTheData indexes/caches
-data/slaythedata/
+# Local databases
 *.sqlite
 *.sqlite3
 *.db

@@ -5,16 +5,15 @@
 Build the strongest fair Ironclad A20 Heart player, backed by a deterministic
 simulator whose fidelity is established with immutable real-game traces.
 
-The current workspace separates mechanics from their consumers: `sts_core`
-implements the simulator, `sts_env` owns the fair observation/action boundary,
-`sts_verify` replays CommunicationMod traces, and `py_sts` exposes the Python
-interface. `rl/` contains synthetic combat training, experimental natural-HP A0
-run training, and evaluation. Search and learning remain consumer responsibilities; `simulator`
-must not depend on `rl`.
+`sts_core` implements the simulator, `sts_env` owns the fair observation/action
+boundary, `sts_verify` replays CommunicationMod traces, and `py_sts` exposes the
+Python interface. Search and learning are responsibilities of consumers of the
+fair API. Both combat and full-run training are open for redesign. `simulator`
+must never depend on `rl`.
 
 See the [knowledge index](docs/README.md) for current contracts, research
-proposals, and historical decisions. Synthetic combat results do not establish
-real-game parity or achievement of the final A20 Heart objective.
+proposals, and historical decisions. Real-game parity requires immutable
+real-game traces. The A20 Heart objective requires separate policy evaluation.
 
 ## State boundary
 

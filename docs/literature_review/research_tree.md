@@ -1,8 +1,7 @@
 # Research Tree
 
-Research proposals, not an implementation status report or committed work queue.
-The [RL README](../../rl/README.md) describes the current trainer. Paper details
-live in the [tree-search review](combat_tree_search.md).
+These research proposals draw on the papers in the
+[tree-search review](combat_tree_search.md).
 
 ## Root Question
 
@@ -108,7 +107,6 @@ Core project docs:
 
 - [Fair API contract](../../simulator/docs/fair_api.md)
 - [Boundary audit](../../simulator/docs/fair_observation_hidden_state_audit.md)
-- [Current training architecture](../../rl/README.md)
 - [Major decisions and rejected approaches](../project_history.md)
 
 Project questions:

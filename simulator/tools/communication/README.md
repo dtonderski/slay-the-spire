@@ -13,8 +13,9 @@ TCP control socket used by the browser UI and collectors.
 Session files live under `simulator/tools/communication/session/` unless
 `STS_BRIDGE_SESSION_DIR` selects another active CommunicationMod session.
 
-Fresh launch scripts set `TRACE_CONTROL_PORT=0`; the assigned localhost port is
-published in `session/status.json`. The socket accepts newline-delimited `hello`,
+Set `TRACE_CONTROL_PORT=0` in the bridge's launch environment to select an
+available localhost port. The bridge publishes it in `session/status.json`.
+The socket accepts newline-delimited `hello`,
 `acquire`, `state`, and `command` messages. Commands require the current owner
 token and expected state identity/sequence. Only one command may be in flight.
 Accepted commands and stale-owner takeovers are trace-visible. A failed client

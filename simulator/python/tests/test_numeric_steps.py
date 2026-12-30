@@ -1,4 +1,4 @@
-"""Batched numeric steps: parallel execution must match one-state steps exactly."""
+"""Numeric transport, transition validation, and batch consistency."""
 
 import json
 import os
@@ -37,6 +37,38 @@ def action_rows(payload: tuple) -> list[tuple[int, ...]]:
 
 
 class NumericStepsTest(unittest.TestCase):
+    def test_immutable_buffer_lifetime_and_rejected_transition(self) -> None:
+        state = combat(1, 5)
+        payload = sts_sim.State.numeric_decisions([state])
+        _, hand_bytes = payload[2]["hand"]
+        hand = memoryview(hand_bytes).cast("q")
+        before = hand.tobytes()
+        first = action_rows(payload)[0]
+        choice, revision = first[LEGAL_INDEX], first[REVISION]
+        del payload, hand_bytes
+
+        sts_sim.State.numeric_steps([state], [choice], [revision])
+        advanced = state.revision
+        observation = state.observation()
+        self.assertNotEqual(advanced, revision)
+        with self.assertRaisesRegex(ValueError, "decision is stale"):
+            sts_sim.State.numeric_steps([state], [choice], [revision])
+        self.assertEqual(state.revision, advanced)
+        self.assertEqual(state.observation(), observation)
+
+        fresh = state.clone()
+        for invalid in (-1, 10_000):
+            with self.assertRaisesRegex(ValueError, "choice is invalid"):
+                sts_sim.State.numeric_steps([fresh], [invalid], [advanced])
+            self.assertEqual(fresh.revision, advanced)
+            self.assertEqual(fresh.observation(), observation)
+
+        del state, fresh
+        self.assertEqual(hand.tobytes(), before)
+        self.assertTrue(hand.readonly)
+        with self.assertRaises(TypeError):
+            hand[2] = 999
+
     def test_batched_steps_match_single_steps_and_reject_repeated_states(self) -> None:
         # Enough states for several native workers; each must match a one-state call.
         states = [combat(seed, 5 + seed % 7) for seed in range(1, 301)]

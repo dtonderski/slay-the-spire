@@ -14,10 +14,8 @@ This page routes readers to canonical documents; it does not duplicate them.
 | Python usage and numeric transport | [Python API](../simulator/docs/python_api.md) |
 | Replay rules and evidence | [Verification](../simulator/docs/verification.md), [corpus](../simulator/verification/corpus/README.md) |
 | Real-game control and collection | [Communication bridge](../simulator/tools/communication/README.md), [support mods](../simulator/mods/README.md) |
-| Synthetic combat training and evaluation | [RL README](../rl/README.md) |
-| Experimental fair A0 run training | [Run-training guide](../rl/run_training/README.md) |
+| Combat and full-run RL status | [RL README](../rl/README.md) |
 | Queued work and investigation ideas | [Shared backlog](../TODO.md) |
-| Loadout data and sampling tools | [RL tools](../rl/tools/README.md) |
 
 ## Durable findings and decisions
 
@@ -31,9 +29,8 @@ evidence. A documentation summary never replaces them or establishes parity.
 
 ## Research proposals
 
-[Literature review](literature_review/README.md) separates proposed fair belief
-search from privileged-teacher research. These are reading material and possible
-experiments, not the current training architecture or an approved work queue.
+[Literature review](literature_review/README.md) collects prior art and proposed
+experiments in fair belief search and privileged-teacher research.
 
 Keep active knowledge small: update the canonical document near its owner, link
 instead of copying, and retire obsolete guidance. Add a page only for durable

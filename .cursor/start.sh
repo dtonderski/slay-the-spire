@@ -15,5 +15,5 @@ if [[ -n "${HF_TOKEN:-}" ]]; then
   echo "start: authoritative corpus downloaded to $active_corpus."
 else
   echo "start: HF_TOKEN is unset; authoritative external corpus was not downloaded."
-  echo "start: use committed fixtures for verifier smoke tests."
+  echo "start: run cargo test -p sts_verify for verifier unit tests."
 fi

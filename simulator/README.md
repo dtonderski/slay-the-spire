@@ -11,8 +11,8 @@ RL code may consume the simulator's public APIs; the dependency is one-way:
 - `crates/sts_env/`: fair observations and decision-local policy environment.
 - `crates/sts_verify/`: strict CommunicationMod trace replay.
 - `bindings/py_sts/`: PyO3 binding crate.
-- `python/`: the `sts_sim` Python package and API example.
-- `verification/`: committed fixtures and the ignored permanent trace corpus.
+- `python/`: the `sts_sim` Python package and binding tests.
+- `verification/`: corpus documentation and the external permanent trace corpus.
 - `tools/communication/`: bridge, immutable trace collector, and JavaScript tests.
 - `mods/`: collection support mods.
 - `docs/`: simulator contracts, research, and verification documentation.
