@@ -1,3 +1,10 @@
+#[cfg(test)]
+mod blur_tests;
+#[cfg(test)]
+mod doppelganger_draw_tests;
+#[cfg(test)]
+mod mercury_before_draw_tests;
+
 use std::collections::VecDeque;
 
 use crate::{
@@ -869,11 +876,19 @@ fn start_player_turn_in_place(
     reset_turn_only_temp_costs(state);
     let energy_next_turn = std::mem::take(&mut state.player.energy_next_turn);
     if crate::relic::preserves_energy_between_turns(&state.player.authority.relics) {
-        state.player.energy = checked_turn_add(state.player.energy, state.player.max_energy)?;
+        // EnergyManager.recharge uses EnergyPanel.addEnergy with Ice Cream;
+        // unlike setEnergy on the ordinary branch, that call caps at999.
+        state.player.energy =
+            checked_turn_add(state.player.energy, state.player.max_energy)?.min(999);
     } else {
         state.player.energy = state.player.max_energy;
     }
     state.player.energy = checked_turn_add(state.player.energy, energy_next_turn)?;
+    if energy_next_turn > 0 {
+        // EnergizedPower.onEnergyRecharge -> AbstractPlayer.gainEnergy ->
+        // EnergyPanel.addEnergy; the ordinary no-power setEnergy is uncapped.
+        state.player.energy = state.player.energy.min(999);
+    }
     state.player.cannot_draw = false;
     state.player.no_draw_precedes_combust = false;
     if state.preserve_temp_strength_on_next_start {
@@ -899,6 +914,10 @@ fn start_player_turn_in_place(
         state.player.energy =
             checked_turn_add(state.player.energy, -state.player.powers.fasting)?.max(0);
     }
+    let combat_continued_before_start_relics = state
+        .monsters
+        .iter()
+        .any(|m| m.alive || awakened_one_is_half_dead(m));
     let deferred_start_relic_juggernaut = if apply_start_relics {
         crate::relic::apply_start_of_player_turn_relics(state)?
     } else {
@@ -911,6 +930,40 @@ fn start_player_turn_in_place(
         finish_player_turn_start(state)?;
         return Ok(());
     }
+    let deferred_start_relic_deaths = if apply_post_draw_relics {
+        crate::relic::apply_start_of_player_turn_relic_damage_deferred_deaths(state)?
+    } else {
+        Vec::new()
+    };
+    if combat_continued_before_start_relics
+        && state
+            .monsters
+            .iter()
+            .all(|m| !m.alive && !awakened_one_is_half_dead(m))
+    {
+        // These turn actions were already queued when Mercury's DamageAll
+        // killed the final enemy. Native clearPostCombatActions removes the
+        // opening draw/generators/post-draw buffs, before any shuffle constructor
+        // or RNG draw. Do not advance them and then repair the relic counter.
+        for block in deferred_start_relic_juggernaut {
+            crate::combat::transition::apply_juggernaut_after_direct_block_gain(state, block)?;
+        }
+        // Brutality's already-queued LoseHPAction is DAMAGE and survives that
+        // clear; its paired DrawCardAction does not. This is an explicit rule,
+        // not an unconditional post-lethal HP correction.
+        if state.player.powers.brutality > 0 {
+            let n = crate::combat::transition::process_internal_queue(
+                state,
+                std::collections::VecDeque::from([crate::InternalAction::LoseHp {
+                    amount: state.player.powers.brutality,
+                    source: crate::action::HpLossSource::Other,
+                }]),
+            )?;
+            *state = n.state;
+        }
+        finish_player_turn_start(state)?;
+        return Ok(());
+    }
     apply_start_of_turn_magnetism(state)?;
     apply_start_of_turn_creative_ai(state)?;
     // MayhemPower.atStartOfTurn queues one anonymous action per stack before
@@ -918,7 +971,7 @@ fn start_player_turn_in_place(
     // only then addToBot(PlayTopCardAction). Confusion on the hand draw must
     // see those rolls first (FIDL01474).
     let mayhem_targets = collect_start_of_turn_mayhem_targets(state);
-    let base_draw_follow_ups = draw_next_hand_without_shuffle_deferred(state)?;
+    let mut base_draw_follow_ups = draw_next_hand_without_shuffle_deferred(state)?;
     // Start-of-turn relic GainBlockAction is addToBot before DrawCardAction.
     // Juggernaut onGainedBlock addToBots DamageRandomEnemy behind that draw.
     for block in deferred_start_relic_juggernaut {
@@ -940,18 +993,21 @@ fn start_player_turn_in_place(
     // (FIDL00381: Mayhem plays Anger+ after Brutality draws Shrug+).
     // Leftover EndTurn STATE can publish mid-DrawCardAction before
     // atTurnStartPostDraw relics (FIDL01807 Warped Tongs still queued).
-    let deferred_start_relic_deaths = if apply_post_draw_relics {
-        crate::relic::apply_start_of_player_turn_post_draw_relics_deferred_deaths(state)?
-    } else {
-        Vec::new()
-    };
+    if apply_post_draw_relics {
+        crate::relic::apply_start_of_player_turn_post_draw_actions(state)?;
+    }
     apply_demon_form_strength_post_draw(state)?;
     let brutality_draw_follow_ups = apply_start_of_turn_brutality_post_draw(state)?;
     if state.player.hp > 0 {
+        // DrawCardNextTurnPower has priority20 and atStartOfTurnPostDraw.
+        // Its draw follows Brutality's draw, not that draw's addToBot residuals,
+        // and is not part of the opening draw (or Draw Reduction).
+        let next_turn_draw_follow_ups = apply_draw_card_next_turn_post_draw(state)?;
         crate::combat::transition::resolve_deferred_draw_follow_ups(
             state,
             brutality_draw_follow_ups,
         )?;
+        base_draw_follow_ups.extend(next_turn_draw_follow_ups);
     }
     // Mercury Hourglass was queued before the hand draw. Death callbacks that
     // its DamageAll action appends run behind post-draw relic/power actions but
@@ -1155,6 +1211,25 @@ fn finish_monster_turn_after_player_revival_inner(state: &mut CombatState) -> Si
     Ok(())
 }
 
+fn apply_draw_card_next_turn_post_draw(
+    state: &mut CombatState,
+) -> SimResult<Vec<crate::action::InternalAction>> {
+    let amount = usize::try_from(state.player.powers.draw_card)
+        .map_err(|_| SimError::InvalidState("next-turn draw power is negative"))?;
+    if amount == 0 {
+        return Ok(Vec::new());
+    }
+    let follow_ups = if state.player.cannot_draw {
+        Vec::new()
+    } else {
+        crate::combat::transition::player_draw_cards_with_deferred_evolve(state, amount)?
+    };
+    // Native DrawCardAction then RemoveSpecificPowerAction; on-draw addToBot
+    // callbacks remain behind Mayhem extraction and the base draw callbacks.
+    state.player.powers.draw_card = 0;
+    Ok(follow_ups)
+}
+
 fn apply_start_of_turn_brutality_post_draw(
     state: &mut CombatState,
 ) -> SimResult<Vec<crate::action::InternalAction>> {
@@ -1211,6 +1286,8 @@ fn apply_start_of_turn_magnetism(state: &mut CombatState) -> SimResult<()> {
             combat_only: true,
             ..crate::CardInstance::new(next_id, content_id)
         };
+        generated =
+            crate::combat::transition::upgrade_created_card_for_master_reality(state, generated)?;
         if state.piles.hand.len() >= 10 {
             state.piles.discard_pile.push(generated);
         } else {
@@ -1250,6 +1327,8 @@ fn apply_start_of_turn_creative_ai(state: &mut CombatState) -> SimResult<()> {
             combat_only: true,
             ..crate::CardInstance::new(next_id, content_id)
         };
+        let generated =
+            crate::combat::transition::upgrade_created_card_for_master_reality(state, generated)?;
         if state.piles.hand.len() >= 10 {
             state.piles.discard_pile.push(generated);
         } else {
@@ -2694,7 +2773,13 @@ fn apply_queued_multi_hit_thorns(
 }
 
 fn apply_turn_transition_block_loss(state: &mut CombatState) {
-    if state.player.powers.barricade > 0 {
+    // GameActionManager checks hasPower(Blur) synchronously before its queued
+    // atEndOfRound ReducePowerAction runs. Retain first, then settle expiry.
+    let retain_block = state.player.powers.barricade > 0 || state.player.powers.blur > 0;
+    if state.player.powers.blur > 0 {
+        state.player.powers.blur -= 1;
+    }
+    if retain_block {
         return;
     }
 

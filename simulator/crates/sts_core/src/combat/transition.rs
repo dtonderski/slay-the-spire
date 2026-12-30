@@ -3,10 +3,22 @@ mod card_actions;
 mod damage_actions;
 mod decision_actions;
 mod defense_actions;
+#[cfg(test)]
+mod doppelganger_tests;
+#[cfg(test)]
+mod foreign_influence_tests;
+#[cfg(test)]
+mod master_reality_tests;
+#[cfg(test)]
+mod perseverance_tests;
 mod pile_actions;
 mod player_actions;
 #[cfg(test)]
+mod playtop_energy_tests;
+#[cfg(test)]
 mod post_lethal_queue_tests;
+#[cfg(test)]
+mod tempest_tests;
 use crate::{
     action::{CardPile, CombatAction, HpLossSource, InternalAction},
     card::{CardType, TargetRequirement},
@@ -289,17 +301,33 @@ fn apply_play_card(
 fn is_post_lethal_cancelled_action(action: &InternalAction) -> bool {
     matches!(
         action,
-        InternalAction::DrawCards { .. }
+        InternalAction::ApplyBlur { .. }
+            | InternalAction::GainMasterReality
+            | InternalAction::ResolveTempest { .. }
+            | InternalAction::ResolveDoppelganger { .. }
+            | InternalAction::ApplyDrawCardNextTurn { .. }
+            | InternalAction::OpenForeignInfluenceCardReward { .. }
+            // ChannelAction has no DAMAGE type; queued channels are cleared.
+            | InternalAction::ChannelLightning
+            | InternalAction::ChannelFrost
+            | InternalAction::ChannelDark
+            | InternalAction::DrawCards { .. }
             | InternalAction::DrawCardsWithoutEvolve { .. }
             | InternalAction::DrawCardsWhilePlayedCardIsInLimbo { .. }
             | InternalAction::DrawCardsWhilePlayedCardIsInLimboWithoutEvolve { .. }
             | InternalAction::DrawCardsFromInkBottle { .. }
+            | InternalAction::ResolveExpertise { .. }
             | InternalAction::RandomizeHandCostsForSneckoOil
             | InternalAction::GainEnergy { .. }
             | InternalAction::GainEnergyFromPotion { .. }
+            | InternalAction::ApplyEnergized { .. }
+            | InternalAction::ExitCalm
             | InternalAction::OpenPotionCardReward { .. }
             | InternalAction::OpenElixirSelection
             | InternalAction::OpenGamblersBrewSelection
+            | InternalAction::AddDistractionSkillToHand { .. }
+            // Conclude queues PressEndTurnButtonAction, not a DAMAGE action.
+            | InternalAction::ForceEndTurn
     )
 }
 
@@ -341,6 +369,58 @@ fn process_internal_queue_owned(
                 }
                 next.pen_nib_double_active = false;
                 continue;
+            }
+            if content_id == crate::content::cards::PERSEVERANCE_ANY_COLOR_ID {
+                for action in queue
+                    .iter_mut()
+                    .take_while(|a| !matches!(a, InternalAction::EndCopiedCardEffects))
+                {
+                    if let InternalAction::GainPerseveranceBlock { amount, base_block } = action {
+                        *amount =
+                            super::card_effects::perseverance_block_amount(&next, *base_block);
+                    }
+                }
+            }
+            if content_id == crate::content::cards::BLUR_ANY_COLOR_ID {
+                for action in queue
+                    .iter_mut()
+                    .take_while(|action| !matches!(action, InternalAction::EndCopiedCardEffects))
+                {
+                    if let InternalAction::GainBlurBlock { amount, upgraded } = action {
+                        *amount = super::card_effects::blur_block_amount(&next, *upgraded);
+                    }
+                }
+            }
+            if content_id == crate::content::cards::STACK_ANY_COLOR_ID {
+                // The card-queue copy applies powers before its on-use relics
+                // (Ink Bottle can reshuffle discard). Keep that prepared block
+                // in the queue rather than reading the pile at gain resolution.
+                for action in queue
+                    .iter_mut()
+                    .take_while(|action| !matches!(action, InternalAction::EndCopiedCardEffects))
+                {
+                    if let InternalAction::GainStackBlock { amount, upgraded } = action {
+                        *amount = super::card_effects::stack_block_amount(&next, *upgraded)?;
+                    }
+                }
+            }
+            if content_id == crate::content::cards::DISTRACTION_ANY_COLOR_ID {
+                // The copy calls use() afresh before its own on-use hooks.
+                // Reserve a new Skill now, not at later insertion and not by
+                // replaying the original's generated content or physical source.
+                for action in queue
+                    .iter_mut()
+                    .take_while(|action| !matches!(action, InternalAction::EndCopiedCardEffects))
+                {
+                    if let InternalAction::AddDistractionSkillToHand {
+                        content_id,
+                        source_card_id,
+                    } = action
+                    {
+                        *content_id = super::card_effects::distraction_generated_skill(&mut next);
+                        *source_card_id = None;
+                    }
+                }
             }
         }
         if let InternalAction::SkipCopiedCardEffectsIfTargetDead { target } = internal_action {
@@ -519,6 +599,7 @@ fn process_internal_queue_owned(
         if matches!(
             internal_action,
             InternalAction::ResolveStormOfSteel { .. }
+                | InternalAction::ResolveExpertise { .. }
                 | InternalAction::DiscardNonAttackHandCards
                 | InternalAction::ResolveSteamBarrier { .. }
                 | InternalAction::ResolveFollowUpEnergy { .. }
@@ -698,6 +779,28 @@ fn process_internal_queue_owned(
                     pending_actions.extend(queue.drain(..));
                     break;
                 }
+                Some(CombatDecisionState::ForeignInfluenceCardReward {
+                    pending_actions, ..
+                }) => {
+                    // Source UseCardAction is older than later potion appends
+                    // and the copied cardQueue items. Preserve that boundary.
+                    let index = queue
+                        .iter()
+                        .position(|a| {
+                            matches!(
+                                a,
+                                InternalAction::PlayCardCopy { .. }
+                                    | InternalAction::ResolveTopDrawCard { .. }
+                            )
+                        })
+                        .unwrap_or(queue.len());
+                    queue.insert(index, InternalAction::SettleForeignInfluenceSource);
+                    // The opener's empty-queue continuation already has its
+                    // source marker; replace it with the fully ordered queue.
+                    pending_actions.clear();
+                    pending_actions.extend(queue.drain(..));
+                    break;
+                }
                 _ => {}
             }
         }
@@ -851,6 +954,22 @@ fn push_follow_up(
         if let Some(index) = queue
             .iter()
             .position(|action| matches!(action, InternalAction::ResolveTopDrawCard { .. }))
+        {
+            queue.insert(index, follow_up);
+            return;
+        }
+    }
+
+    if matches!(
+        follow_up,
+        InternalAction::ApplyEnergized { .. }
+            | InternalAction::ApplyDrawCardNextTurn { .. }
+            | InternalAction::GainMasterReality
+    ) {
+        // Ordinary ApplyPowerActions drain before the next copied CardQueueItem.
+        if let Some(index) = queue
+            .iter()
+            .position(|a| matches!(a, InternalAction::PlayCardCopy { .. }))
         {
             queue.insert(index, follow_up);
             return;
@@ -1089,6 +1208,20 @@ fn push_follow_up(
             ..
         }
     ) {
+        // Pain addToTop and its direct HP-loss draws precede the already-queued
+        // Expertise/Tempest wrapper: measure the hand/spend live energy later.
+        if let Some(index) = queue.iter().position(|action| {
+            matches!(
+                action,
+                InternalAction::ResolveExpertise { .. }
+                    | InternalAction::ResolveTempest { .. }
+                    | InternalAction::ResolveDoppelganger { .. }
+                    | InternalAction::OpenForeignInfluenceCardReward { .. }
+            )
+        }) {
+            queue.insert(index, follow_up);
+            return;
+        }
         // UseCardAction's constructor queues Pain with addToTop after
         // Havoc.use has queued PlayTopCardAction. Pain therefore preempts top
         // extraction; Runic Cube's resulting draw does too.
@@ -1153,6 +1286,7 @@ fn push_follow_up(
                     to: CardPile::Hand,
                     ..
                 } | InternalAction::AddGeneratedCardsToHandWhileSourceInLimbo { .. }
+                    | InternalAction::AddDistractionSkillToHand { .. }
                     | InternalAction::AddGeneratedCardToDrawPileRandomSpot { .. }
                     | InternalAction::AddGeneratedCardToDrawPileRandomSpotWithCost { .. }
             )
@@ -1403,6 +1537,7 @@ fn is_player_selection_action(action: &InternalAction) -> bool {
             | InternalAction::OpenGamblersBrewSelection
             | InternalAction::OpenPotionCardReward { .. }
             | InternalAction::OpenDiscoveryCardReward { .. }
+            | InternalAction::OpenForeignInfluenceCardReward { .. }
     )
 }
 
@@ -1547,7 +1682,11 @@ fn apply_internal_action_with_defer(
         InternalAction::GainPrecomputedCardBlock { amount } => {
             defense_actions::gain_precomputed_player_card_block(state, amount)
         }
-        InternalAction::GainBlockDirect { amount } => {
+        InternalAction::GainBlockDirect { amount }
+        | InternalAction::GainStackBlock { amount, .. }
+        | InternalAction::GainBlurBlock { amount, .. }
+        | InternalAction::GainPerseveranceBlock { amount, .. }
+        | InternalAction::GainBlockFromShuffle { amount } => {
             defense_actions::gain_player_block_direct(state, amount)
         }
         InternalAction::GainBlockFromPotion { amount } => {
@@ -1722,6 +1861,23 @@ fn apply_internal_action_with_defer(
         InternalAction::AddGeneratedUpgradedCardToPile { content_id, to } => {
             pile_actions::add_generated_upgraded_card(state, content_id, to)
         }
+        InternalAction::AddDistractionSkillToHand {
+            content_id,
+            source_card_id,
+        } => {
+            if let Some(source_card_id) = source_card_id {
+                pile_actions::add_generated_cards_to_hand_while_source_in_limbo(
+                    state,
+                    content_id,
+                    source_card_id,
+                    1,
+                    Some(0),
+                    true,
+                )
+            } else {
+                pile_actions::add_generated_card(state, content_id, CardPile::Hand, Some(0), true)
+            }
+        }
         InternalAction::AddGeneratedCardsToHandWhileSourceInLimbo {
             content_id,
             source_card_id,
@@ -1804,6 +1960,29 @@ fn apply_internal_action_with_defer(
         InternalAction::DrawCardsIfNoAttacksInHand { count } => {
             pile_actions::draw_cards_if_no_attacks_in_hand(state, count)
         }
+        InternalAction::ResolveExpertise {
+            source_card_id,
+            hand_size,
+        } => {
+            // Native ExpertiseAction.update subtracts the live hand size. The
+            // played source occupies cardInUse, not the target hand; copied
+            // uses need not have that original physical card available.
+            let live_hand = state
+                .piles
+                .hand
+                .iter()
+                .filter(|card| card.id != source_card_id)
+                .count();
+            let count = hand_size.saturating_sub(live_hand);
+            Ok(if count == 0 {
+                Vec::new()
+            } else {
+                vec![InternalAction::DrawCardsWhilePlayedCardIsInLimbo {
+                    card_id: source_card_id,
+                    count,
+                }]
+            })
+        }
         InternalAction::DrawThenScrapeDiscard { count } => {
             // Scrape's DrawCardAction runs while UseCardAction still holds the
             // source in cardInUse, same as Violence (FIDL01255).
@@ -1820,6 +1999,12 @@ fn apply_internal_action_with_defer(
             })
         }
         InternalAction::GainEnergy { amount } => player_actions::gain_energy(state, amount),
+        InternalAction::ApplyEnergized { amount } => {
+            checked_add_combat_value(&mut state.player.energy_next_turn, amount)?;
+            // EnergizedPower constructor/stackPower cap the resulting amount.
+            state.player.energy_next_turn = state.player.energy_next_turn.min(999);
+            Ok(Vec::new())
+        }
         InternalAction::GainEnergyFromPotion { amount } => {
             player_actions::gain_energy_from_potion(state, amount)
         }
@@ -1873,6 +2058,10 @@ fn apply_internal_action_with_defer(
             player_actions::gain_fire_breathing(state, amount)
         }
         InternalAction::GainCorruption { amount } => player_actions::gain_corruption(state, amount),
+        InternalAction::GainMasterReality => {
+            state.player.powers.master_reality = true;
+            Ok(Vec::new())
+        }
         InternalAction::EnterDivinity => player_actions::enter_divinity(state),
         InternalAction::ApplyEndTurnDeath => player_actions::apply_end_turn_death(state),
         InternalAction::GainSadisticNature { amount } => {
@@ -1891,6 +2080,22 @@ fn apply_internal_action_with_defer(
             player_actions::increase_max_orbs(state, amount)
         }
         InternalAction::RecurseRightmostOrb => player_actions::recurse_rightmost_orb(state),
+        InternalAction::ResolveTempest {
+            energy_on_use,
+            upgraded,
+            free_to_play_once,
+        } => player_actions::resolve_tempest(state, energy_on_use, upgraded, free_to_play_once),
+        InternalAction::ResolveDoppelganger {
+            energy_on_use,
+            upgraded,
+            free_to_play_once,
+        } => {
+            player_actions::resolve_doppelganger(state, energy_on_use, upgraded, free_to_play_once)
+        }
+        InternalAction::ApplyDrawCardNextTurn { amount } => {
+            player_actions::apply_draw_card_next_turn(state, amount)
+        }
+        InternalAction::ApplyBlur { amount } => player_actions::apply_blur(state, amount),
         InternalAction::ChannelLightning => player_actions::channel_lightning(state),
         InternalAction::ChannelFrost => player_actions::channel_frost(state),
         InternalAction::ChannelDark => player_actions::channel_dark(state),
@@ -2012,7 +2217,8 @@ fn apply_internal_action_with_defer(
             card_id,
             target,
             exhaust_played_card,
-        } => resolve_top_draw_card(state, card_id, target, exhaust_played_card),
+            energy_on_use,
+        } => resolve_top_draw_card(state, card_id, target, exhaust_played_card, energy_on_use),
         InternalAction::EndPlayTopCardResolution {
             card_id,
             deferred_destination,
@@ -2064,6 +2270,13 @@ fn apply_internal_action_with_defer(
         InternalAction::OpenPotionCardReward { reward_kind } => {
             decision_actions::open_potion_card_reward(state, reward_kind)
         }
+        InternalAction::SettleForeignInfluenceSource => Err(SimError::InvalidState(
+            "orphaned Foreign Influence source boundary",
+        )),
+        InternalAction::OpenForeignInfluenceCardReward {
+            source_card_id,
+            upgraded,
+        } => decision_actions::open_foreign_influence_card_reward(state, source_card_id, upgraded),
         InternalAction::OpenDiscoveryCardReward { source_card_id } => {
             decision_actions::open_discovery_card_reward(state, source_card_id)
         }
@@ -3325,31 +3538,6 @@ pub(crate) fn player_draw_cards_without_evolve(
     })
 }
 
-pub(crate) fn player_shuffle_discard_into_draw(state: &mut CombatState) -> SimResult<()> {
-    let follow_ups = crate::combat::draw::shuffle_discard_into_draw_with_combat_rng(state)?;
-    apply_shuffle_relic_follow_ups(state, follow_ups)
-}
-
-fn apply_shuffle_relic_follow_ups(
-    state: &mut CombatState,
-    follow_ups: Vec<InternalAction>,
-) -> SimResult<()> {
-    for follow_up in follow_ups {
-        match follow_up {
-            InternalAction::GainBlockDirect { amount } => {
-                apply_player_direct_block_gain(state, amount)?;
-            }
-            InternalAction::GainEnergy { amount } => {
-                player_actions::gain_energy(state, amount)?;
-            }
-            _ => {
-                return Err(SimError::InvalidState("unexpected shuffle relic follow-up"));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn hand_contains_attack(state: &CombatState) -> bool {
     state.piles.hand.iter().any(|card| {
         get_card_definition(card.content_id)
@@ -3430,6 +3618,7 @@ fn add_generated_card_to_pile(
     let mut card = make_generated_card(state, content_id)?;
     card.temp_cost = temp_cost;
     card.temp_cost_turn_only = temp_cost_turn_only;
+    card = upgrade_created_card_for_master_reality(state, card)?;
     let destination = if to == CardPile::Hand && state.piles.hand.len() >= MAX_HAND_SIZE {
         CardPile::DiscardPile
     } else {
@@ -3440,6 +3629,29 @@ fn add_generated_card_to_pile(
     }
     push_card_to_pile(state, card, destination);
     Ok(())
+}
+
+/// ShowCardAndAddToHand/Discard/DrawPileEffect constructors call upgrade on
+/// created non-Status/non-Curse cards. This is not a move/draw/offer hook, and
+/// unlike an egg it deliberately calls Searing Blow's repeatable upgrade.
+pub(crate) fn upgrade_created_card_for_master_reality(
+    state: &CombatState,
+    card: CardInstance,
+) -> SimResult<CardInstance> {
+    if !state.player.powers.master_reality {
+        return Ok(card);
+    }
+    let card_type = get_card_definition(card.content_id)
+        .map(|d| d.card_type)
+        .or_else(|| {
+            crate::run::reward::any_color_reward_card_key(card.content_id)
+                .and_then(crate::content::card_library_types::card_type)
+        })
+        .ok_or(SimError::UnknownContent(card.content_id))?;
+    if card_type == CardType::Status {
+        return Ok(card);
+    }
+    Ok(upgrade_card_instance(card)?.unwrap_or(card))
 }
 
 pub(crate) fn make_generated_card(
@@ -3464,7 +3676,7 @@ pub(crate) fn dead_branch_card_for_end_turn(
             let mut card = CardInstance::new(card_id, content_id);
             card.combat_only = true;
             apply_generated_card_metadata(state, &mut card);
-            Ok(card)
+            upgrade_created_card_for_master_reality(state, card)
         })
         .transpose()
 }
@@ -3482,6 +3694,7 @@ fn add_stat_equivalent_copy_to_pile(
     // not copy purgeOnUse. Anger copies therefore keep cycling through combat
     // piles after play even when their source was temporary.
     copy.combat_only = false;
+    copy = upgrade_created_card_for_master_reality(state, copy)?;
     let destination = if to == CardPile::Hand && state.piles.hand.len() >= MAX_HAND_SIZE {
         CardPile::DiscardPile
     } else {
@@ -3513,6 +3726,7 @@ fn add_generated_card_to_draw_pile_random_spot(
     apply_generated_card_metadata(state, &mut card);
     card.temp_cost = temp_cost;
     card.temp_cost_turn_only = temp_cost_turn_only;
+    card = upgrade_created_card_for_master_reality(state, card)?;
     if state.piles.draw_pile.is_empty() {
         state.piles.push_draw_top(card);
         return Ok(());
@@ -3867,6 +4081,7 @@ fn is_play_top_deferred_power_gain(action: &InternalAction) -> bool {
             | InternalAction::GainDoubleTap { .. }
             | InternalAction::GainFireBreathing { .. }
             | InternalAction::GainCorruption { .. }
+            | InternalAction::GainMasterReality
             | InternalAction::GainSadisticNature { .. }
             | InternalAction::GainMagnetism { .. }
             | InternalAction::GainCreativeAI { .. }
@@ -3934,11 +4149,23 @@ fn apply_play_top_draw_card(
         let _ = state.piles.pop_draw_top();
         return Ok(Vec::new());
     }
+    let mut follow_ups = Vec::new();
     if state.piles.draw_pile.is_empty() {
         if state.piles.discard_pile.is_empty() {
             return Ok(Vec::new());
         }
-        player_shuffle_discard_into_draw(state)?;
+        // EmptyDeckShuffleAction's constructor queues relic actions addToBot.
+        // Its addToTop PlayTop retry selects/queues the card before they run.
+        follow_ups.extend(
+            super::draw::shuffle_discard_into_draw_with_combat_rng(state)?
+                .into_iter()
+                .map(|action| match action {
+                    InternalAction::GainBlockDirect { amount } => {
+                        InternalAction::GainBlockFromShuffle { amount }
+                    }
+                    action => action,
+                }),
+        );
     }
 
     let card = state
@@ -3964,11 +4191,13 @@ fn apply_play_top_draw_card(
     // that card queue is serviced, so retain the card in limbo until the
     // deterministic ResolveTopDrawCard handoff.
     state.piles.limbo.push(card);
-    Ok(vec![InternalAction::ResolveTopDrawCard {
+    follow_ups.push(InternalAction::ResolveTopDrawCard {
         card_id: selected_card_id,
         target,
         exhaust_played_card,
-    }])
+        energy_on_use: Some(state.player.energy),
+    });
+    Ok(follow_ups)
 }
 
 fn resolve_top_draw_card(
@@ -3976,6 +4205,7 @@ fn resolve_top_draw_card(
     card_id: CardId,
     target: Option<MonsterId>,
     exhaust_played_card: bool,
+    energy_on_use: Option<i32>,
 ) -> SimResult<Vec<InternalAction>> {
     let limbo_index = state
         .piles
@@ -4124,8 +4354,22 @@ fn resolve_top_draw_card(
     let previous_in_use = state.card_in_use;
     let previous_play_top_force_exhaust = state.play_top_force_exhaust_active;
     state.play_top_force_exhaust_active = exhaust_played_card;
-    let (mut queued_state, queue) =
-        card_effects::play_top_draw_card_queue(state, card, target, exhaust_played_card)?;
+    let energy_on_use = match energy_on_use {
+        Some(energy) if energy >= 0 => energy,
+        None if definition.cost >= 0 => state.player.energy,
+        _ => {
+            return Err(SimError::InvalidState(
+                "queued X-cost play lacks valid energyOnUse",
+            ))
+        }
+    };
+    let (mut queued_state, queue) = card_effects::play_top_draw_card_queue(
+        state,
+        card,
+        target,
+        exhaust_played_card,
+        energy_on_use,
+    )?;
     // play_top_draw_card_queue clones CombatState; preserve the force-exhaust
     // marker so nested Dual Wield await can see Havoc's exhaustOnUseOnce.
     queued_state.play_top_force_exhaust_active =
@@ -5701,6 +5945,7 @@ pub(super) fn confirm_dual_wield_select(
         let mut copy = selected;
         copy.id = CardId::new(next_id);
         copy.combat_only = true;
+        copy = upgrade_created_card_for_master_reality(state, copy)?;
         // MakeTempCardInHandAction overflows to discard at BaseMod.MAX_HAND_SIZE.
         if state.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
             state.piles.hand.push(copy);
@@ -7388,21 +7633,30 @@ fn settle_exhume_source_after_selection(
     exhaust_select: crate::combat::ExhaustSelectState,
     source_card_id: CardId,
 ) -> SimResult<()> {
-    if let Some(source_card) = exhaust_select.source_card {
-        state.piles.exhaust_pile.push(source_card);
+    if move_exhume_source_to_exhaust(state, exhaust_select, source_card_id)? {
         apply_on_exhaust_effects(state, source_card_id)?;
-    } else {
-        let source_is_already_exhausted = state
-            .piles
-            .exhaust_pile
-            .iter()
-            .any(|card| card.id == source_card_id);
-        if !source_is_already_exhausted {
-            move_card(state, source_card_id, CardPile::Hand, CardPile::ExhaustPile)?;
-            apply_on_exhaust_effects(state, source_card_id)?;
-        }
     }
     Ok(())
+}
+
+fn move_exhume_source_to_exhaust(
+    state: &mut CombatState,
+    exhaust_select: crate::combat::ExhaustSelectState,
+    source_card_id: CardId,
+) -> SimResult<bool> {
+    if let Some(source_card) = exhaust_select.source_card {
+        state.piles.exhaust_pile.push(source_card);
+    } else if state
+        .piles
+        .exhaust_pile
+        .iter()
+        .any(|card| card.id == source_card_id)
+    {
+        return Ok(false);
+    } else {
+        move_card(state, source_card_id, CardPile::Hand, CardPile::ExhaustPile)?;
+    }
+    Ok(true)
 }
 
 fn confirm_gambling_chip_select(state: &mut CombatState, selected: Vec<usize>) -> SimResult<()> {
@@ -8038,8 +8292,9 @@ mod tests {
         ];
         let counter_before = state.rng.card_random_rng.counter();
 
-        let (mut queued, queue) = card_effects::play_top_draw_card_queue(&state, card, None, false)
-            .expect("deferred Mayhem Slimed queue");
+        let (mut queued, queue) =
+            card_effects::play_top_draw_card_queue(&state, card, None, false, state.player.energy)
+                .expect("deferred Mayhem Slimed queue");
         assert_eq!(queued.rng.card_random_rng.counter(), counter_before);
         assert_eq!(queued.defer_strange_spoon_until_source_move, vec![card.id]);
         assert!(queue.iter().any(|action| {

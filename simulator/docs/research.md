@@ -67,6 +67,43 @@ call sites, and retain state/counter across clones and snapshots. This is not a
 model of cosmetic global draws or the real process's RNG position. Strict replay
 never enables it or falls back to it. See [`python_api.md`](python_api.md#supported-surface-limits).
 
+ExhumeAction's empty/singleton/full-hand shortcuts still exhaust their played
+source through UseCardAction. Route that nonmodal source exhaust through the
+normal typed CardExhausted callback event: Dead Branch reserves its random card
+and queues generation before Dark Embrace draws. Inline power-only settlement
+omitted that relic (FIDL00293 step352, plus four current first boundaries).
+A copied use whose source is already exhausted must not retrigger the callback.
+
+`Stack.applyPowers` computes discard size (+3 upgraded), then card block
+modifiers; `use` queues that prepared amount. Later Ink Bottle reshuffles must
+not change it. A card-queue copy applies powers anew before its own on-use hooks,
+so it can count the original Stack in discard. Keep the prepared amount in its
+serialized action, not an observed block or a pile-size estimate at gain time.
+FIDL01243 step827 witnesses the previously unsupported zero-discard use.
+
+`Distraction.use` reserves a typed random Skill immediately with cardRandomRng,
+sets its cost to zero this turn, then queues MakeTempCardInHandAction; source
+exhaust follows. A purge-on-use copy calls use afresh before its own on-use
+callbacks, so it must reserve a new Skill after the original source's exhaust
+callbacks, not reuse original content or roll at later insertion. QLFB00042
+step1425 witnesses unsupported Distraction generating Havoc.
+
+Conclude's DamageAllEnemiesAction precedes PressEndTurnButtonAction. The
+latter has no DAMAGE type and is removed by clearPostCombatActions on lethal
+all-enemy damage. Retain source UseCardAction settlement, not an invented
+post-lethal end-turn hand/power window (QLFB00042 step1450 has Decay in hand).
+This is point-in-time queued-action classification, not an HP/timing correction
+or a perpetual veto on actions appended after that clear.
+
+DiscoveryAction generates a fresh local three-card list before every duration
+branch, even on retrieval/tail updates where that list is unused. Under the
+already-supported collection.2 fixed60Hz action profile, ACTION_DUR_FAST=.25f
+requires16 float-subtraction ticks: opening plus15 more generations. Typed and
+colorless potion choices/skips must finish that same source-pool consumption as
+the Discovery card, before queued draws/offers. Do not rebind the visible offer,
+fit a draw count to later RNG outcomes, or claim this count for variable-FPS
+vanilla. QLFD00047 Potion176/CHOOSE177 -> Wild Strike183 exposes the omission.
+
 ## Map and encounter generation
 
 Target bytecode establishes:
@@ -88,7 +125,77 @@ Target bytecode establishes:
 Captured `VERIFY01` and `CODEX04` traces pin topology, room assignment, early
 encounters, pile orientation, and floor-offset HP/AI behavior.
 
+Colosseum's COWARDICE opens a dismissable map without ending its FIGHT dialog.
+Keep the chained combat RNG owner through RETURN, then discard it at actual map
+node entry. `Colosseum.reopen` after combat calls preBattlePrep/initializeDeck
+(an unused shuffle); ordinary map RETURN does not call that hook again. FIDL00086
+steps612/613/614 exercise COWARDICE/RETURN/VICTORY. Taskmaster's extra HP draw is
+its constructor's54..60 super argument, not a generic draw between fights.
+
 ## Rewards, relics, and potions
+
+`MoltenEgg2`, `ToxicEgg2` and `FrozenEgg2.onPreviewObtainCard` delegate to
+`onObtainCard`: check the exact public Attack/Skill/Power type, canUpgrade and
+not already upgraded. This does not require implemented play effects. Keep PC
+library type metadata for all existing any-color reward keys independently of
+those effects; an unmodeled Barrage is still an Attack, not a Frozen Egg target.
+Preview, actual obtain and on-equip pending/queued rewards use the same gate.
+Do not reject only because effect support is absent, or upgrade all unmodeled
+cards merely because some egg is owned. Unknown nonlibrary identities still fail
+closed, existing Searing Blow upgrade metadata remains authoritative, and these
+metadata lookups consume no RNG. FIDL01364/1398 witnesses the missing Barrage
+type after an already-modeled Fear No Evil lethal hit, not a Fear No Evil bug.
+
+`MasterReality` costs1 (upgrade0) and queues `MasterRealityPower`, a nonstacking
+presence marker (native amount-1; `AbstractPower.stackPower` ignores it). The
+`ShowCardAndAddToHandEffect`, `ShowCardAndAddToDiscardEffect` and
+`ShowCardAndAddToDrawPileEffect` constructors call upgrade on created cards
+except Status/Curse. Apply this at creation/selected-copy insertion, including
+full-hand discard, generated pile inserts, Anger/Dual Wield copies, start-turn
+generation, Dead Branch and modal retrieval. Do not upgrade displayed offers,
+ordinary moves, draws, virtual replay copies or Exhume's returned original.
+This hook consumes no RNG and precedes the hand effect's Corruption cost write.
+Unlike eggs, these constructors do not guard on already-upgraded; Searing Blow
+copies therefore gain another upgrade while ordinary plus cards stay plus.
+Master Reality's own upgradeBaseCost(0) preserves costForTurn's delta from the
+live written cost, including combat-long and turn-only overrides. Its queued
+BUFF application is cancelled by point-in-time lethal cleanup; later-created
+work is not globally prohibited. FIDL01364/1602 is the native power witness.
+This does not certify every existing upgrade adapter: other synthetic
+cost-changing cards still use a generic upgrade-flag path which does not update
+written cost overrides. A cost-written Creative AI copy is a source-backed
+investigation lead, not a trace-validated fix or capture-defect claim; track the
+independent audit in the shared backlog.
+
+`Perseverance` is a1-cost self-retaining Skill:5 block, upgrade+2 block and
+magic2->3. `RestoreRetainedCardsAction` invokes onRetained on the actual
+retain/selfRetain cards moved aside before the Pyramid/Equilibrium discard
+check; Perseverance adds current magic to baseBlock. Store cumulative per-instance
+combat growth, not retain-count times current upgrade, and never infer it from
+an observed block. `makeStatEquivalentCopy` copies baseBlock; upgrade/copies keep
+prior growth, fresh combat/deck cards start without it. Prepare each use/copy's
+block before its own on-use callbacks, with normal Dex/Frail/NoBlock modifiers.
+FIDL00213/1390 supplies the native Perseverance+7-block witness.
+
+`EmptyDeckShuffleAction` calls relic `onShuffle` hooks in its constructor, even
+when its later shuffle moves no cards. A DrawCardAction that overdraws a nonempty
+but insufficient deck can construct this empty shuffle; a draw starting with both
+piles empty returns without constructing one. Retain Sundial/Abacus callbacks,
+not just the shuffle RNG draw. Their addToBot effects precede callbacks from the
+existing draw segment (for example Void energy loss). FIDL00144 step1278 and seven
+other complete regression captures witness this missing-callback family.
+
+`MercuryHourglass.atTurnStart` queues DamageAllEnemiesAction before the opening
+DrawCardAction. GameActionManager queues post-draw relic/power actions too;
+Mercury's addToBot Stasis/Gremlin Horn callbacks wait behind those actions.
+Apply the damage before drawing, but keep the death callbacks deferred. If it
+newly kills the final enemy, point-in-time clearPostCombatActions cancels the
+already-queued opening draw, generators, upgrades and buffs before any shuffle
+constructor/RNG. An already-queued Brutality LoseHPAction is DAMAGE and survives;
+its paired draw does not. Preserve Awakened One revival and later-created work,
+not a global no-actions-after-victory rule. FIDL00674/300 exposes an extra shuffle
+previously hidden until Sundial energy at313: fix queue ownership, never restore
+an observed counter, burn RNG, or add/subtract a fitted energy/HP offset.
 
 Normal potion rewards use `40 + potionChance`, roll `potionRng.random(99)`,
 change the chance by ±10, then roll rarity and retry pool identities until the
@@ -113,6 +220,47 @@ than mutating the deck synchronously. Event/reward obtain timing must follow the
 target action/effect lifecycle rather than an observed deck snapshot.
 
 ## Source-backed interaction findings
+
+- `ForeignInfluenceAction` generates only on its opening update, unlike
+  Discovery's ignored tail generations. Each attempt rolls cardRandomRng99
+  (55/30/15 common/uncommon/rare), then `CardLibrary.getAnyColorCard(ATTACK,
+  rarity)`: exclude HEALING/locked cards, shuffle with one cardRandomRng long,
+  sort by native cardID, select with **cardRng**, reject duplicate IDs.
+  The unlocked pools contain43/48/15 attacks; Searing Blow's delegating
+  constructor must not exclude it from uncommon metadata extraction.
+  Combat receives this separate cardRng from simulator-owned run state on an
+  accepted transition; snapshots preserve it and consumed counters return to
+  the run owner. Missing standalone context fails closed. No observed offers
+  or inferred offsets participate. A serialized UseCardAction boundary keeps
+  source exhaust callbacks before later potion appends and copied card items.
+  Retrieval uses normal cost unless upgraded; `setCostForTurn(0)` ignores X
+  costs. Full hands receive the card in discard, and SKIP still settles source.
+  FIDL01535/1139 opens Conclude/Claw/Skewer and completes1269 unchanged actions.
+
+- `Doppelganger.use` queues `DoppelgangerAction` with captured energyOnUse.
+  The wrapper computes X + Chemical X2 + upgrade1; only a positive effect
+  addToBots Energized and DrawCardNextTurn applications and spends all live
+  energy unless free. Energized caps its amount at999 and its recharge calls
+  capped addEnergy; the draw power retains the full computed amount.
+  Autoplay and copied uses are free, with their original X;
+  original source exhaustion and ordinary power applications precede a copied
+  CardQueueItem. Already-queued wrappers/applications are non-DAMAGE actions
+  removed by point-in-time lethal cleanup, without restoring spent energy.
+  `DrawCardNextTurnPower` (native ID `Draw Card`, priority20) draws after the
+  opening draw and lower-priority post-draw powers, then queues its removal.
+  This is not an increased base draw subject to Draw Reduction. Its on-draw
+  addToBot callbacks follow Mayhem extraction and the base draw callbacks.
+  FIDL01504/1176 is the immutable natural witness; synthetic controls cover
+  copies, Havoc/Sundial, deferred Evolve, No Draw, and snapshots separately.
+  Fair `energized` exposes the existing total next-turn-energy field (native
+  green/blue Energized aggregate); `draw_card` exposes the visible draw buff.
+
+- `Expertise.use` queues `ExpertiseAction(6/7)`, whose update reads the live
+  hand size and addToTop's its deficit draw; No Draw suppresses the draw, not
+  card legality or cost. The source in cardInUse does not occupy a hand slot.
+  Pain's addToTop loss/Runic Cube draw precedes that read, while Ink Bottle's
+  on-use draw follows it. FIDL01535 step747 witnesses the No Draw use; ordinary,
+  upgraded, copied and callback-order controls are supplemental synthetic tests.
 
 - Negative player Strength applications bound the actual permanent+temporary
   amount, just like positive applications. The permanent bookkeeping component
@@ -255,6 +403,45 @@ target action/effect lifecycle rather than an observed deck snapshot.
   simulator event choice; the encounter has three Fungi Beasts.
 - Random card upgrades seed Java shuffle from `miscRng.randomLong()`; Neow paths
   consume a hidden misc draw before relic equip.
+- `Blur.use` queues card-modified block5 (8 upgraded), then BlurPower1.
+  Prepare block before on-use callbacks; each copied use re-prepares from its
+  live modifiers instead of replaying the original's prepared amount.
+  `GameActionManager.getNextAction` calls MonsterGroup's player atEndOfRound
+  callbacks, which only queue Blur's reduction, then synchronously checks
+  hasPower(Barricade)/hasPower(Blur) before normal block loss or Calipers15.
+  Therefore retention reads active Blur before its queued expiry settles; do
+  not decrement it first and repair lost block afterward. Repeated applications
+  stack duration, not block permanence; expiry still runs under Barricade.
+  QLFH00025 step1936 and the remaining prefix through terminal action2121 replay
+  with this rule. Public Blur is exported as a power; Python card/power numeric
+  vocabulary entries are appended without renumbering existing v1 IDs.
+- `Tempest.use` queues `TempestAction` with captured energyOnUse, upgrade and
+  freeToPlayOnce. At resolution it adds Chemical X2 and upgrade1, appends that
+  many Lightning ChannelActions with addToBot, and only for a positive effect
+  spends the entire live EnergyPanel total unless free. Consequently source
+  UseCardAction/exhaust reservation precedes channels; copies retain X but are
+  autoplay-free and must not reexhaust the original. Do not replace live energy
+  with captured X. ChannelAction has no DAMAGE type and TempestAction is SPECIAL:
+  existing queued instances are removed by clearPostCombatActions, whereas
+  later-created ones remain eligible. Lightning.onEvoke queues its evoke action
+  addToTop before the next channel. QLFH00025 step1802 witnesses Tempest+ at X3
+  with one slot (four channels, three8-damage evokes), advancing to a separate
+  later unsupported card. This prefix does not certify every orb/callback or
+  HP-loss-draw combination; broader Pain queue work remains independent.
+- `PlayTopCardAction.update` queues its empty-deck shuffle and retry with
+  `addToTop`; `EmptyDeckShuffleAction` constructor relic callbacks instead
+  append with `addToBot`. Its `NewQueueCardAction.update` captures current energy
+  in `CardQueueItem.energyOnUse` before those ordinary callbacks drain, while
+  the card itself is serviced afterward. Preserve that captured value in the
+  parked item, separately from live player energy; do not execute Sundial eagerly
+  or change energy temporarily to prepare X effects. Whirlwind, Skewer, Malaise
+  and Transmutation use this context, as does Necronomicon's X-cost eligibility.
+  A queued X play missing the context fails closed; it is not inferred from an
+  observed energy or the later live amount. Keep Abacus's queued block distinct
+  from promoted on-use Rage block. FIDL01405 step585 witnesses Havoc selecting
+  Whirlwind at2 energy before Sundial gains2; the corrected prefix advances to a
+  separate later boundary. These findings do not claim every X card's own action
+  lifecycle has been audited.
 - Distilled Chaos constructs three PlayTop actions up front. Selected cards stay
   in limbo and are excluded from an intervening empty-deck shuffle. Use the same
   action/card lanes for immediate and screen-delayed use: every ordinary action
@@ -375,6 +562,11 @@ state, not by clearing at start and repairing an observed amount afterward.
 These are source-backed synthetic prefixes, not dedicated interaction-trace parity.
 Other stat/power potions' own action queues remain separate audits.
 
+`NoBlockPower` inherits `AbstractPower.stackPower`: repeated Panic Buttons add
+duration, rather than refreshing with max(existing, 2). Artifact rejects an
+incoming stack before duration arithmetic. FIDL00848 steps910/913 show2->4; after
+three END boundaries the remaining1 still prevents Iron Wave at step922.
+
 ## Collection timing lesson
 
 A historical SuperFastMode fork multiplied gameplay delta and caused frame-rate-
@@ -382,6 +574,12 @@ dependent skipped card retrieval. A later fork fixed action ticks but still
 corrupted the dungeon playtime clock. Those cohorts remain non-authoritative.
 Collection acceleration must separate visual timing from gameplay action ticks
 and the raw dungeon clock.
+
+`ExhaustAllNonAttackAction` snapshots hand in forward order but addToTop's each
+`ExhaustSpecificCardAction`, so Sever Soul's physical exhausts resolve in reverse
+hand order. This order survives into later Exhume indices: FIDL00022 step1580
+exhausts Defend/Fire Breathing/Dazed/Offering, then index3 at1586 returns Offering.
+Do not reverse the exhaust pile or bind to observed UUIDs to repair a bad batch.
 
 ## Research discipline
 

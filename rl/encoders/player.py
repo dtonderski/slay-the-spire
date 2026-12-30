@@ -1,12 +1,10 @@
 import numpy as np
 from jaxtyping import Float
-from sts_sim import PowerKey
 from torch import Tensor, nn
 
 from .numeric import FeatureArrays, NumericBatch
+from .vocabulary import POWER_TO_INDEX
 
-# Current-catalog indices only. Checkpoint compatibility is not implemented yet.
-POWER_TO_INDEX = {key: index for index, key in enumerate(PowerKey)}
 PLAYER_STAT_DIM = 6
 PLAYER_FEATURE_DIM = PLAYER_STAT_DIM + len(POWER_TO_INDEX)
 

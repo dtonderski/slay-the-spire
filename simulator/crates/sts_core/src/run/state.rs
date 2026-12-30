@@ -1573,6 +1573,9 @@ pub enum CardRewardFlow {
     },
     Active {
         remaining: NonZeroU8,
+        /// Direct CardRewardScreen.open(..., null, ...) has no outer RewardItem.
+        #[serde(default, skip_serializing_if = "is_false")]
+        standalone: bool,
     },
 }
 
@@ -1588,9 +1591,31 @@ impl CardRewardFlow {
     #[must_use]
     pub const fn active(remaining: u8) -> Self {
         match NonZeroU8::new(remaining) {
-            Some(remaining) => Self::Active { remaining },
+            Some(remaining) => Self::Active {
+                remaining,
+                standalone: false,
+            },
             None => panic!("active card reward flow requires a positive count"),
         }
+    }
+
+    #[must_use]
+    pub const fn standalone() -> Self {
+        Self::Active {
+            remaining: NonZeroU8::MIN,
+            standalone: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_standalone(self) -> bool {
+        matches!(
+            self,
+            Self::Active {
+                standalone: true,
+                ..
+            }
+        )
     }
 
     #[must_use]
@@ -1607,7 +1632,7 @@ impl CardRewardFlow {
     pub const fn remaining(self) -> u8 {
         match self {
             Self::None => 0,
-            Self::Pending { remaining } | Self::Active { remaining } => remaining.get(),
+            Self::Pending { remaining } | Self::Active { remaining, .. } => remaining.get(),
         }
     }
 }
@@ -1631,6 +1656,12 @@ impl RewardScreen {
     pub(crate) fn set_card_reward_remaining(&mut self, count: u8) {
         self.card_reward_flow = match (self.card_reward_flow, count) {
             (_, 0) => CardRewardFlow::None,
+            (
+                CardRewardFlow::Active {
+                    standalone: true, ..
+                },
+                1,
+            ) => CardRewardFlow::standalone(),
             (CardRewardFlow::Active { .. }, remaining) => CardRewardFlow::active(remaining),
             (_, remaining) => CardRewardFlow::pending(remaining),
         };
@@ -1653,7 +1684,14 @@ impl RewardScreen {
 
     pub fn close_card_reward(&mut self) -> SimResult<()> {
         self.card_reward_flow = match self.card_reward_flow {
-            CardRewardFlow::Active { remaining } => CardRewardFlow::pending(remaining.get()),
+            CardRewardFlow::Active {
+                standalone: true, ..
+            } => {
+                return Err(SimError::InvalidState(
+                    "standalone card reward must close to its owner",
+                ));
+            }
+            CardRewardFlow::Active { remaining, .. } => CardRewardFlow::pending(remaining.get()),
             CardRewardFlow::None | CardRewardFlow::Pending { .. } => {
                 return Err(SimError::InvalidState("card reward flow is not active"));
             }
@@ -1663,8 +1701,12 @@ impl RewardScreen {
 
     pub fn consume_active_card_reward(&mut self) -> SimResult<()> {
         self.card_reward_flow = match self.card_reward_flow {
-            CardRewardFlow::Active { remaining } if remaining.get() == 1 => CardRewardFlow::None,
-            CardRewardFlow::Active { remaining } => CardRewardFlow::pending(remaining.get() - 1),
+            CardRewardFlow::Active { remaining, .. } if remaining.get() == 1 => {
+                CardRewardFlow::None
+            }
+            CardRewardFlow::Active { remaining, .. } => {
+                CardRewardFlow::pending(remaining.get() - 1)
+            }
             CardRewardFlow::None | CardRewardFlow::Pending { .. } => {
                 return Err(SimError::InvalidState("card reward flow is not active"));
             }
@@ -1723,6 +1765,11 @@ fn validate_run_card_metadata(card: &CardInstance) -> SimResult<()> {
     if card.rampage_damage_bonus != 0 {
         return Err(SimError::InvalidState(
             "run card retains a combat-local Rampage damage bonus",
+        ));
+    }
+    if card.perseverance_retain_block != 0 {
+        return Err(SimError::InvalidState(
+            "run card retains combat-local Perseverance block growth",
         ));
     }
     if card.steam_barrier_block_reduction != 0 {
@@ -2551,6 +2598,14 @@ impl RunState {
                         "card reward choices exist without a card reward flow",
                     ));
                 }
+                CardRewardFlow::Active {
+                    remaining,
+                    standalone: true,
+                } if remaining.get() != 1 => {
+                    return Err(SimError::InvalidState(
+                        "standalone card reward requires one screen",
+                    ));
+                }
                 CardRewardFlow::Active { .. } if reward.choices.is_empty() => {
                     return Err(SimError::InvalidState("active card reward has no choices"));
                 }
@@ -2818,6 +2873,22 @@ impl RunState {
             RunRngStream::Treasure => RngTraceStream::Treasure,
         };
         StsRng::with_counter_for_stream(state.seed as i64, state.counter, trace_stream)
+    }
+
+    /// Foreign Influence is the first modeled combat consumer of native cardRng.
+    /// Transfer its simulator-owned stream into combat lazily, on an accepted
+    /// action. No observed choices/state participate and no RNG is drawn here.
+    pub(crate) fn provision_combat_card_rng(&mut self) {
+        let needed = self.combat.as_ref().is_some_and(|c| {
+            c.run_card_rng.is_none()
+                && c.authoritative_cards().iter().any(|card| {
+                    card.content_id == crate::content::cards::FOREIGN_INFLUENCE_ANY_COLOR_ID
+                })
+        });
+        if needed {
+            let rng = self.rng_for_stream(RunRngStream::CardReward);
+            self.combat.as_mut().expect("checked combat").run_card_rng = Some(rng);
+        }
     }
 
     pub fn store_rng_counter(&mut self, stream: RunRngStream, rng: &StsRng) {
@@ -3607,21 +3678,11 @@ impl RunState {
         {
             return Ok(content_id);
         }
-        let definition = get_card_definition(content_id).ok_or_else(|| {
-            if super::reward::any_color_reward_card_key(content_id).is_some() {
-                SimError::UnsupportedMechanic(content_id)
-            } else {
-                SimError::UnknownContent(content_id)
-            }
-        })?;
-        let has_matching_egg = match definition.card_type {
-            CardType::Attack => self.relics.contains(&Relic::MoltenEgg),
-            CardType::Skill => self.relics.contains(&Relic::ToxicEgg),
-            CardType::Power => self.relics.contains(&Relic::FrozenEgg),
-            CardType::Status => false,
-        };
-        Ok(if has_matching_egg {
-            definition.upgrade.unwrap_or(content_id)
+        let card_type = Self::card_type_for_obtain(content_id)?;
+        Ok(if self.has_matching_obtain_egg(card_type) {
+            get_card_definition(content_id)
+                .and_then(|d| d.upgrade)
+                .unwrap_or(content_id)
         } else {
             content_id
         })
@@ -3632,28 +3693,10 @@ impl RunState {
         mut card: CardInstance,
     ) -> SimResult<CardInstance> {
         let content_id = self.content_id_after_card_add_relics(card.content_id)?;
-        // Prismatic synthetic cards have no local CardDefinition; egg relics still
-        // bump upgrades via upgrade_card_instance's unknown-id path when present.
-        let Some(definition) = get_card_definition(card.content_id) else {
-            if super::reward::any_color_reward_card_key(card.content_id).is_some() {
-                if self.relics.iter().any(|relic| {
-                    matches!(relic, Relic::MoltenEgg | Relic::ToxicEgg | Relic::FrozenEgg)
-                }) {
-                    if let Some(upgraded) = upgrade_card_instance(card)? {
-                        return Ok(upgraded);
-                    }
-                }
-                card.content_id = content_id;
-                return Ok(card);
-            }
-            return Err(SimError::UnknownContent(card.content_id));
-        };
-        let has_matching_egg = match definition.card_type {
-            CardType::Attack => self.relics.contains(&Relic::MoltenEgg),
-            CardType::Skill => self.relics.contains(&Relic::ToxicEgg),
-            CardType::Power => self.relics.contains(&Relic::FrozenEgg),
-            CardType::Status => false,
-        };
+        // Public library type metadata is independent of effect support. A
+        // known but unmodeled card must not be upgraded by a nonmatching egg.
+        let has_matching_egg =
+            self.has_matching_obtain_egg(Self::card_type_for_obtain(card.content_id)?);
         // Reward generation may already have upgraded Searing Blow before the
         // obtain-egg preview. Preserve that authoritative instance count instead
         // of turning one natural upgrade into a second one (FIDL01326).
@@ -3665,6 +3708,25 @@ impl RunState {
         }
         card.content_id = content_id;
         Ok(card)
+    }
+
+    fn card_type_for_obtain(content_id: ContentId) -> SimResult<CardType> {
+        if let Some(definition) = get_card_definition(content_id) {
+            return Ok(definition.card_type);
+        }
+        let key = super::reward::any_color_reward_card_key(content_id)
+            .ok_or(SimError::UnknownContent(content_id))?;
+        crate::content::card_library_types::card_type(key)
+            .ok_or(SimError::UnsupportedMechanic(content_id))
+    }
+
+    fn has_matching_obtain_egg(&self, card_type: CardType) -> bool {
+        match card_type {
+            CardType::Attack => self.relics.contains(&Relic::MoltenEgg),
+            CardType::Skill => self.relics.contains(&Relic::ToxicEgg),
+            CardType::Power => self.relics.contains(&Relic::FrozenEgg),
+            CardType::Status => false,
+        }
     }
 
     /// Target egg `onEquip` upgrades matching cards already present on the open

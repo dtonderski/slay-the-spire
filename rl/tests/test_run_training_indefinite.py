@@ -10,13 +10,22 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
-from encoders.cards import CARD_TO_INDEX
-from encoders.vocabulary import CARD_KEYS, CARD_KEYS_V1
+from encoders.cards import CARD_FEATURE_DIM, CARD_TO_INDEX
+from encoders.enemies import ENEMY_EMBEDDING_DIM
+from encoders.player import PLAYER_STAT_DIM, POWER_TO_INDEX
+from encoders.potions import POTION_EMBEDDING_DIM
+from encoders.vocabulary import (
+    CARD_KEYS,
+    CARD_KEYS_V1,
+    CARD_KEYS_V2,
+    POWER_KEYS,
+    POWER_KEYS_V1,
+)
 from model import CombatValueModel
 from run_training.collector import RunEpisode
 from run_training.combat_compat import frozen_weights
 from run_training.trainer import main
-from sts_sim import CardKey
+from sts_sim import CardKey, PowerKey
 from test_run_training_trainer import learned_episode
 
 
@@ -81,31 +90,87 @@ class IndefiniteTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 main(["--run-id", "bad", "--combat-checkpoint", "unused", "--validation-seeds", "unused", flag, "-1"])
 
-    def test_card_prefix_and_explicit_weight_extension(self):
-        self.assertEqual(CARD_KEYS[322:], ("COLD_SNAP", "PIERCING_WAIL"))
+    def test_card_and_power_prefixes_and_explicit_weight_extension(self):
+        self.assertEqual(CARD_KEYS[322:324], ("COLD_SNAP", "PIERCING_WAIL"))
+        self.assertEqual(
+            CARD_KEYS[324:],
+            (
+                "BLUR",
+                "DISTRACTION",
+                "EMPTY_FIST",
+                "EXPERTISE",
+                "FLYING_KNEE",
+                "FOREIGN_INFLUENCE",
+                "MASTER_REALITY",
+                "PERSEVERANCE",
+                "STACK",
+                "TEMPEST",
+            ),
+        )
+        self.assertEqual(POWER_KEYS[72:], ("blur", "draw_card", "energized", "master_reality"))
         for index, name in enumerate(CARD_KEYS_V1):
             self.assertEqual(CARD_TO_INDEX[CardKey(name)], index)
+        for index, name in enumerate(CARD_KEYS_V2):
+            self.assertEqual(CARD_TO_INDEX[CardKey(name)], index)
+        for index, name in enumerate(POWER_KEYS_V1):
+            self.assertEqual(POWER_TO_INDEX[PowerKey(name)], index)
+
         model = CombatValueModel(d_model=8, action_dim=8, n_layers=1, precision="fp32")
-        key = "observation_encoder.cards.embedding.weight"
-        weights = {name: value.clone() for name, value in model.state_dict().items()}
-        weights[key] = weights[key][:322].clone()
-        original = weights[key].clone()
-        with self.assertRaisesRegex(ValueError, "requires explicit"):
-            frozen_weights(model, weights, adapt_legacy=False)
-        adapted = frozen_weights(model, weights, adapt_legacy=True)
-        torch.testing.assert_close(adapted[key][:322], original, rtol=0, atol=0)
-        self.assertEqual(torch.count_nonzero(adapted[key][322:]).item(), 0)
-        self.assertEqual(weights[key].shape[0], 322)
-        model.load_state_dict(adapted, strict=True)
-        for name, value in weights.items():
-            if name != key:
-                torch.testing.assert_close(model.state_dict()[name], value, rtol=0, atol=0)
-        with self.assertRaisesRegex(ValueError, "requires a v1"):
+        card_key = "observation_encoder.cards.embedding.weight"
+        player_key = "observation_encoder.player.projection.weight"
+        enemy_key = "observation_encoder.enemies.projection.weight"
+        play_key = "action_encoder.encoders.play_hand_slot.0.weight"
+        potion_key = "action_encoder.encoders.use_potion_slot.0.weight"
+        extra_powers = len(POWER_KEYS) - len(POWER_KEYS_V1)
+        enemy_power_offset = ENEMY_EMBEDDING_DIM + 4
+
+        def drop_columns(tensor: torch.Tensor, offset: int) -> torch.Tensor:
+            return torch.cat((tensor[:, :offset], tensor[:, offset + extra_powers :]), dim=1)
+
+        for legacy_cards in (len(CARD_KEYS_V1), len(CARD_KEYS_V2)):
+            with self.subTest(legacy_cards=legacy_cards):
+                weights = {name: value.clone() for name, value in model.state_dict().items()}
+                weights[card_key] = weights[card_key][:legacy_cards].clone()
+                weights[player_key] = drop_columns(weights[player_key], PLAYER_STAT_DIM + len(POWER_KEYS_V1))
+                weights[enemy_key] = drop_columns(weights[enemy_key], enemy_power_offset + len(POWER_KEYS_V1))
+                weights[play_key] = drop_columns(
+                    weights[play_key], CARD_FEATURE_DIM + enemy_power_offset + len(POWER_KEYS_V1)
+                )
+                weights[potion_key] = drop_columns(
+                    weights[potion_key], POTION_EMBEDDING_DIM + enemy_power_offset + len(POWER_KEYS_V1)
+                )
+                original_cards = weights[card_key].clone()
+                with self.assertRaisesRegex(ValueError, "requires explicit"):
+                    frozen_weights(model, weights, adapt_legacy=False)
+                adapted = frozen_weights(model, weights, adapt_legacy=True)
+                torch.testing.assert_close(adapted[card_key][:legacy_cards], original_cards, rtol=0, atol=0)
+                self.assertEqual(torch.count_nonzero(adapted[card_key][legacy_cards:]).item(), 0)
+                self.assertEqual(weights[card_key].shape[0], legacy_cards)
+                self.assertEqual(
+                    torch.count_nonzero(
+                        adapted[player_key][:, PLAYER_STAT_DIM + len(POWER_KEYS_V1) : PLAYER_STAT_DIM + len(POWER_KEYS)]
+                    ).item(),
+                    0,
+                )
+                self.assertEqual(
+                    torch.count_nonzero(
+                        adapted[enemy_key][
+                            :, enemy_power_offset + len(POWER_KEYS_V1) : enemy_power_offset + len(POWER_KEYS)
+                        ]
+                    ).item(),
+                    0,
+                )
+                model.load_state_dict(adapted, strict=True)
+        with self.assertRaisesRegex(ValueError, "requires a v1 or v2"):
             frozen_weights(model, model.state_dict(), adapt_legacy=True)
         with self.assertRaisesRegex(ValueError, "parameter keys"):
             frozen_weights(model, {**weights, "unknown": torch.zeros(1)}, adapt_legacy=True)
         bad = dict(weights)
-        other = next(name for name, value in bad.items() if name != key and value.ndim > 0)
+        other = next(
+            name
+            for name, value in bad.items()
+            if name not in {card_key, player_key, enemy_key, play_key, potion_key} and value.ndim > 0
+        )
         bad[other] = bad[other][:0]
         with self.assertRaisesRegex(ValueError, "shape mismatch"):
             frozen_weights(model, bad, adapt_legacy=True)

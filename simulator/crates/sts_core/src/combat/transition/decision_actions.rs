@@ -426,9 +426,9 @@ pub(super) fn await_discard_select(
             return Ok(Vec::new());
         }
         if state.monsters.iter().all(|monster| {
-            !monster.alive
-                && !crate::content::monsters::awakened_one_is_half_dead(monster)
-                && !(monster.content_id == crate::content::monsters::DARKLING_ID && monster.escaped)
+            !(monster.alive
+                || crate::content::monsters::awakened_one_is_half_dead(monster)
+                || monster.content_id == crate::content::monsters::DARKLING_ID && monster.escaped)
         }) {
             super::settle_headbutt_source_after_discard_select(state, source_card, force_exhaust)?;
             state.play_top_force_exhaust_active = false;
@@ -539,9 +539,9 @@ pub(super) fn await_copied_discard_select(
     }
     if state.piles.discard_pile.is_empty()
         || state.monsters.iter().all(|monster| {
-            !monster.alive
-                && !crate::content::monsters::awakened_one_is_half_dead(monster)
-                && !(monster.content_id == crate::content::monsters::DARKLING_ID && monster.escaped)
+            !(monster.alive
+                || crate::content::monsters::awakened_one_is_half_dead(monster)
+                || monster.content_id == crate::content::monsters::DARKLING_ID && monster.escaped)
         })
     {
         return Ok(Vec::new());
@@ -628,8 +628,7 @@ pub(super) fn await_exhaust_select(
     if purpose == ExhaustSelectPurpose::ExhumeReturnToHand
         && state.piles.hand.len() >= MAX_HAND_SIZE
     {
-        super::settle_exhume_source_after_selection(state, exhaust_select, source_card_id)?;
-        return Ok(Vec::new());
+        return immediate_exhume_source_exhaust_actions(state, exhaust_select, source_card_id);
     }
     if purpose == ExhaustSelectPurpose::ExhumeReturnToHand {
         // ExhumeAction's singleton branch uses the physical pile size before
@@ -643,8 +642,7 @@ pub(super) fn await_exhaust_select(
             if let Some(card) = eligible {
                 super::pile_actions::return_exhaust_card_to_hand(state, card.id)?;
             }
-            super::settle_exhume_source_after_selection(state, exhaust_select, source_card_id)?;
-            return Ok(Vec::new());
+            return immediate_exhume_source_exhaust_actions(state, exhaust_select, source_card_id);
         }
     }
     if matches!(
@@ -677,6 +675,24 @@ pub(super) fn await_exhaust_select(
         state: exhaust_select,
     });
     Ok(Vec::new())
+}
+
+fn immediate_exhume_source_exhaust_actions(
+    state: &mut CombatState,
+    exhaust_select: crate::combat::ExhaustSelectState,
+    source_card_id: CardId,
+) -> SimResult<Vec<crate::action::InternalAction>> {
+    // Nonmodal Exhume still finishes through UseCardAction's exhaust path.
+    // Dispatch the normal callback event: it reserves Dead Branch's card and
+    // queues generation before Dark Embrace, rather than drawing inline and
+    // omitting the relic. The source may already be settled by a copied use.
+    let exhausted = super::move_exhume_source_to_exhaust(state, exhaust_select, source_card_id)?;
+    Ok(exhausted
+        .then_some(crate::action::InternalAction::CardExhausted {
+            card_id: source_card_id,
+        })
+        .into_iter()
+        .collect())
 }
 
 pub(super) fn open_potion_card_reward(
@@ -714,6 +730,50 @@ pub(super) fn open_potion_card_reward(
         choices,
         reward_kind,
         pending_actions: VecDeque::new(),
+    });
+    Ok(Vec::new())
+}
+
+pub(super) fn open_foreign_influence_card_reward(
+    state: &mut CombatState,
+    source_card_id: CardId,
+    upgraded: bool,
+) -> SimResult<Vec<crate::action::InternalAction>> {
+    if state.decision.is_some() {
+        return Err(SimError::InvalidState(
+            "Foreign Influence opened over another decision",
+        ));
+    }
+    let card_rng = state.run_card_rng.as_mut().ok_or(SimError::InvalidState(
+        "Foreign Influence requires owned run cardRng",
+    ))?;
+    // Labels are nonsemantic and not serialized with StsRng.
+    *card_rng = card_rng
+        .clone()
+        .for_stream(crate::rng::RngTraceStream::CardReward);
+    state.rng.card_random_rng = state
+        .rng
+        .card_random_rng
+        .clone()
+        .for_stream(crate::rng::RngTraceStream::CardRandom);
+    let choices =
+        crate::content::foreign_influence::choices(&mut state.rng.card_random_rng, card_rng);
+    let first = state.reserve_card_instance_ids(3)?;
+    let source_card = state
+        .piles
+        .hand
+        .iter()
+        .position(|c| c.id == source_card_id)
+        .map(|i| state.piles.hand.remove(i));
+    state.decision = Some(CombatDecisionState::ForeignInfluenceCardReward {
+        choices: choices
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| crate::card::CardInstance::new(CardId::new(first + i as u64), c))
+            .collect(),
+        source_card,
+        upgraded,
+        pending_actions: VecDeque::from([crate::InternalAction::SettleForeignInfluenceSource]),
     });
     Ok(Vec::new())
 }

@@ -25,18 +25,18 @@ use crate::{
         DARK_EMBRACE_PLUS_ID, DARK_SHACKLES_ID, DARK_SHACKLES_PLUS_ID, DAZED_ID,
         DEADLY_POISON_ANY_COLOR_ID, DEEP_BREATH_ID, DEEP_BREATH_PLUS_ID, DEFEND_R_ID,
         DEFEND_R_PLUS_ID, DEMON_FORM_ID, DEMON_FORM_PLUS_ID, DISARM_ID, DISARM_PLUS_ID,
-        DISCOVERY_ID, DISCOVERY_PLUS_ID, DOPPELGANGER_ANY_COLOR_ID, DOUBLE_TAP_ID,
-        DOUBLE_TAP_PLUS_ID, DRAMATIC_ENTRANCE_ID, DRAMATIC_ENTRANCE_PLUS_ID, DROPKICK_ID,
-        DROPKICK_PLUS_ID, DUAL_WIELD_ID, DUAL_WIELD_PLUS_ID, EMPTY_MIND_ANY_COLOR_ID,
+        DISCOVERY_ID, DISCOVERY_PLUS_ID, DISTRACTION_ANY_COLOR_ID, DOPPELGANGER_ANY_COLOR_ID,
+        DOUBLE_TAP_ID, DOUBLE_TAP_PLUS_ID, DRAMATIC_ENTRANCE_ID, DRAMATIC_ENTRANCE_PLUS_ID,
+        DROPKICK_ID, DROPKICK_PLUS_ID, DUAL_WIELD_ID, DUAL_WIELD_PLUS_ID, EMPTY_MIND_ANY_COLOR_ID,
         ENLIGHTENMENT_ID, ENLIGHTENMENT_PLUS_ID, ENTRENCH_ID, ENTRENCH_PLUS_ID,
         EQUILIBRIUM_ANY_COLOR_ID, EVISCERATE_ANY_COLOR_ID, EVOLVE_ID, EVOLVE_PLUS_ID, EXHUME_ID,
-        EXHUME_PLUS_ID, FASTING_ANY_COLOR_ID, FEED_ID, FEED_PLUS_ID, FEEL_NO_PAIN_ID,
-        FEEL_NO_PAIN_PLUS_ID, FIEND_FIRE_ID, FIEND_FIRE_PLUS_ID, FINESSE_ID, FINESSE_PLUS_ID,
-        FIRE_BREATHING_ID, FIRE_BREATHING_PLUS_ID, FLAME_BARRIER_ID, FLAME_BARRIER_PLUS_ID,
-        FLASH_OF_STEEL_ID, FLASH_OF_STEEL_PLUS_ID, FLEX_ID, FLEX_PLUS_ID, FOLLOW_UP_ANY_COLOR_ID,
-        FORETHOUGHT_ID, FORETHOUGHT_PLUS_ID, GO_FOR_THE_EYES_ANY_COLOR_ID, HAND_OF_GREED_ID,
-        HAND_OF_GREED_PLUS_ID, HAVOC_ID, HAVOC_PLUS_ID, HEADBUTT_ID, HEADBUTT_PLUS_ID,
-        HEAVY_BLADE_ID, HEAVY_BLADE_PLUS_ID, HEMOKINESIS_ID, HEMOKINESIS_PLUS_ID,
+        EXHUME_PLUS_ID, EXPERTISE_ANY_COLOR_ID, FASTING_ANY_COLOR_ID, FEED_ID, FEED_PLUS_ID,
+        FEEL_NO_PAIN_ID, FEEL_NO_PAIN_PLUS_ID, FIEND_FIRE_ID, FIEND_FIRE_PLUS_ID, FINESSE_ID,
+        FINESSE_PLUS_ID, FIRE_BREATHING_ID, FIRE_BREATHING_PLUS_ID, FLAME_BARRIER_ID,
+        FLAME_BARRIER_PLUS_ID, FLASH_OF_STEEL_ID, FLASH_OF_STEEL_PLUS_ID, FLEX_ID, FLEX_PLUS_ID,
+        FOLLOW_UP_ANY_COLOR_ID, FORETHOUGHT_ID, FORETHOUGHT_PLUS_ID, GO_FOR_THE_EYES_ANY_COLOR_ID,
+        HAND_OF_GREED_ID, HAND_OF_GREED_PLUS_ID, HAVOC_ID, HAVOC_PLUS_ID, HEADBUTT_ID,
+        HEADBUTT_PLUS_ID, HEAVY_BLADE_ID, HEAVY_BLADE_PLUS_ID, HEMOKINESIS_ID, HEMOKINESIS_PLUS_ID,
         HOLOGRAM_ANY_COLOR_ID, IMMOLATE_ID, IMMOLATE_PLUS_ID, IMPATIENCE_ID, IMPATIENCE_PLUS_ID,
         INFERNAL_BLADE_ID, INFERNAL_BLADE_PLUS_ID, INFLAME_ID, INFLAME_PLUS_ID, INTIMIDATE_ID,
         INTIMIDATE_PLUS_ID, IRON_WAVE_ID, IRON_WAVE_PLUS_ID, JACK_OF_ALL_TRADES_ID,
@@ -60,15 +60,16 @@ use crate::{
         SEEING_RED_ID, SEEING_RED_PLUS_ID, SEVER_SOUL_ID, SEVER_SOUL_PLUS_ID, SHIV_ANY_COLOR_ID,
         SHOCKWAVE_ID, SHOCKWAVE_PLUS_ID, SHRUG_IT_OFF_ID, SHRUG_IT_OFF_PLUS_ID,
         SKEWER_ANY_COLOR_ID, SKIM_ANY_COLOR_ID, SLIMED_ID, SPOT_WEAKNESS_ID, SPOT_WEAKNESS_PLUS_ID,
-        STEAM_BARRIER_ANY_COLOR_ID, STORM_OF_STEEL_ANY_COLOR_ID, STREAMLINE_ANY_COLOR_ID,
-        STRIKE_R_ID, STRIKE_R_PLUS_ID, SWIFT_STRIKE_ID, SWIFT_STRIKE_PLUS_ID, SWORD_BOOMERANG_ID,
-        SWORD_BOOMERANG_PLUS_ID, THE_BOMB_ID, THE_BOMB_PLUS_ID, THE_BOMB_TURNS, THINKING_AHEAD_ID,
-        THINKING_AHEAD_PLUS_ID, THIRD_EYE_ANY_COLOR_ID, THUNDERCLAP_ID, THUNDERCLAP_PLUS_ID,
-        TRANQUILITY_ANY_COLOR_ID, TRANSMUTATION_ID, TRANSMUTATION_PLUS_ID, TRIP_ID, TRIP_PLUS_ID,
-        TRUE_GRIT_ID, TRUE_GRIT_PLUS_ID, TWIN_STRIKE_ID, TWIN_STRIKE_PLUS_ID, UNLOAD_ANY_COLOR_ID,
-        UPPERCUT_ID, UPPERCUT_PLUS_ID, VIOLENCE_ID, VIOLENCE_PLUS_ID, WALLOP_ANY_COLOR_ID,
-        WARCRY_ID, WARCRY_PLUS_ID, WHIRLWIND_ID, WHIRLWIND_PLUS_ID, WILD_STRIKE_ID,
-        WILD_STRIKE_PLUS_ID, WOUND_ID,
+        STACK_ANY_COLOR_ID, STEAM_BARRIER_ANY_COLOR_ID, STORM_OF_STEEL_ANY_COLOR_ID,
+        STREAMLINE_ANY_COLOR_ID, STRIKE_R_ID, STRIKE_R_PLUS_ID, SWIFT_STRIKE_ID,
+        SWIFT_STRIKE_PLUS_ID, SWORD_BOOMERANG_ID, SWORD_BOOMERANG_PLUS_ID, TEMPEST_ANY_COLOR_ID,
+        THE_BOMB_ID, THE_BOMB_PLUS_ID, THE_BOMB_TURNS, THINKING_AHEAD_ID, THINKING_AHEAD_PLUS_ID,
+        THIRD_EYE_ANY_COLOR_ID, THUNDERCLAP_ID, THUNDERCLAP_PLUS_ID, TRANQUILITY_ANY_COLOR_ID,
+        TRANSMUTATION_ID, TRANSMUTATION_PLUS_ID, TRIP_ID, TRIP_PLUS_ID, TRUE_GRIT_ID,
+        TRUE_GRIT_PLUS_ID, TWIN_STRIKE_ID, TWIN_STRIKE_PLUS_ID, UNLOAD_ANY_COLOR_ID, UPPERCUT_ID,
+        UPPERCUT_PLUS_ID, VIOLENCE_ID, VIOLENCE_PLUS_ID, WALLOP_ANY_COLOR_ID, WARCRY_ID,
+        WARCRY_PLUS_ID, WHIRLWIND_ID, WHIRLWIND_PLUS_ID, WILD_STRIKE_ID, WILD_STRIKE_PLUS_ID,
+        WOUND_ID,
     },
     content::shop_pool::{
         colorless_discovery_pool, ironclad_combat_attack_discovery_pool,
@@ -80,6 +81,7 @@ use crate::{
 };
 use std::collections::VecDeque;
 
+#[cfg(test)]
 pub(super) fn play_card_queue(
     state: &CombatState,
     card_id: CardId,
@@ -94,6 +96,16 @@ pub(super) fn play_card_queue_in_place(
     state: &mut CombatState,
     card_id: CardId,
     target: Option<MonsterId>,
+) -> SimResult<VecDeque<InternalAction>> {
+    let energy_on_use = state.player.energy;
+    play_card_queue_with_energy_on_use(state, card_id, target, energy_on_use)
+}
+
+fn play_card_queue_with_energy_on_use(
+    state: &mut CombatState,
+    card_id: CardId,
+    target: Option<MonsterId>,
+    energy_on_use: i32,
 ) -> SimResult<VecDeque<InternalAction>> {
     let card = state
         .piles
@@ -127,6 +139,7 @@ pub(super) fn play_card_queue_in_place(
         ),
         SLIMED_ID => slimed_queue(card_id),
         SKIM_ANY_COLOR_ID => skim_queue(card_id, definition),
+        DISTRACTION_ANY_COLOR_ID => distraction_queue(state, card_id, definition),
         ANGER_ID | ANGER_PLUS_ID => anger_queue(
             *card,
             card_id,
@@ -247,6 +260,7 @@ pub(super) fn play_card_queue_in_place(
             card_id,
             target.expect("validated Malaise has a target"),
             *card,
+            energy_on_use,
         ),
         id if id == crate::content::cards::FLYING_SLEEVES_ANY_COLOR_ID => flying_sleeves_queue(
             state,
@@ -426,9 +440,13 @@ pub(super) fn play_card_queue_in_place(
             target.expect("validated Skewer has a target"),
             *card,
             definition,
+            energy_on_use,
         ),
         STORM_OF_STEEL_ANY_COLOR_ID => storm_of_steel_queue(state, card_id, *card, definition),
         STEAM_BARRIER_ANY_COLOR_ID => steam_barrier_queue(card_id, *card, definition),
+        STACK_ANY_COLOR_ID => stack_queue(state, card_id, *card, definition),
+        TEMPEST_ANY_COLOR_ID => tempest_queue(card_id, *card, energy_on_use),
+        id if id == crate::content::cards::BLUR_ANY_COLOR_ID => blur_queue(state, card_id, *card),
         FOLLOW_UP_ANY_COLOR_ID => follow_up_queue(
             state,
             card_id,
@@ -448,8 +466,12 @@ pub(super) fn play_card_queue_in_place(
             *card,
             definition,
         ),
-        WHIRLWIND_ID | WHIRLWIND_PLUS_ID => whirlwind_queue(state, card_id, definition),
-        TRANSMUTATION_ID | TRANSMUTATION_PLUS_ID => transmutation_queue(state, card_id, definition),
+        WHIRLWIND_ID | WHIRLWIND_PLUS_ID => {
+            whirlwind_queue(state, card_id, definition, energy_on_use)
+        }
+        TRANSMUTATION_ID | TRANSMUTATION_PLUS_ID => {
+            transmutation_queue(state, card_id, definition, energy_on_use)
+        }
         SECRET_TECHNIQUE_ID | SECRET_TECHNIQUE_PLUS_ID => {
             secret_technique_queue(state, card_id, definition)
         }
@@ -582,6 +604,12 @@ pub(super) fn play_card_queue_in_place(
         CRIPPLING_CLOUD_ANY_COLOR_ID => crippling_cloud_queue(state, card_id, *card, definition),
         RIP_AND_TEAR_ANY_COLOR_ID => rip_and_tear_queue(state, card_id, *card, definition),
         QUICK_SLASH_ANY_COLOR_ID => quick_slash_queue(card_id, target, *card, definition),
+        id if id == crate::content::cards::FLYING_KNEE_ANY_COLOR_ID => {
+            flying_knee_queue(card_id, target, *card, definition)
+        }
+        id if id == crate::content::cards::EMPTY_FIST_ANY_COLOR_ID => {
+            empty_fist_queue(card_id, target, *card, definition)
+        }
         NIRVANA_ANY_COLOR_ID => nirvana_queue(card_id, *card),
         DEADLY_POISON_ANY_COLOR_ID => deadly_poison_queue(card_id, target, *card, definition),
         UNLOAD_ANY_COLOR_ID => unload_queue(card_id, target, *card, definition),
@@ -601,7 +629,29 @@ pub(super) fn play_card_queue_in_place(
         PRESSURE_POINTS_ANY_COLOR_ID => pressure_points_queue(card_id, target, *card, definition),
         EMPTY_MIND_ANY_COLOR_ID => empty_mind_queue(state, card_id, definition),
         TRANQUILITY_ANY_COLOR_ID => tranquility_queue(card_id, definition),
-        DOPPELGANGER_ANY_COLOR_ID => doppelganger_queue(card_id),
+        crate::content::cards::FOREIGN_INFLUENCE_ANY_COLOR_ID => Ok(VecDeque::from([
+            InternalAction::PlayCard { card_id },
+            InternalAction::SpendEnergy { amount: 0 },
+            InternalAction::OpenForeignInfluenceCardReward {
+                source_card_id: card_id,
+                upgraded: card.upgrades > 0,
+            },
+            // The modal continuation owns the source UseCardAction settlement.
+        ])),
+        crate::content::cards::PERSEVERANCE_ANY_COLOR_ID => {
+            perseverance_queue(state, card_id, *card)
+        }
+        crate::content::cards::MASTER_REALITY_ANY_COLOR_ID => Ok(VecDeque::from([
+            InternalAction::PlayCard { card_id },
+            InternalAction::SpendCardEnergy { card_id },
+            InternalAction::GainMasterReality,
+            InternalAction::RemoveCard {
+                card_id,
+                from: CardPile::Hand,
+            },
+        ])),
+        DOPPELGANGER_ANY_COLOR_ID => doppelganger_queue(card_id, *card, energy_on_use),
+        EXPERTISE_ANY_COLOR_ID => expertise_queue(card_id, *card, definition),
         BACKFLIP_ANY_COLOR_ID => backflip_queue(card_id, *card, definition),
         CLOAK_AND_DAGGER_ANY_COLOR_ID => cloak_and_dagger_queue(card_id, definition),
         SHIV_ANY_COLOR_ID => {
@@ -643,7 +693,7 @@ pub(super) fn play_card_queue_in_place(
         queue =
             apply_duplication_potion_to_queue(queue, card_id, definition.id, duplication_effects);
     }
-    if should_apply_necronomicon(state, card, definition)? {
+    if should_apply_necronomicon(state, card, definition, energy_on_use)? {
         queue = apply_necronomicon_to_queue(queue, card_id, definition.id, copied_effects.clone());
     }
     if definition.card_type == CardType::Attack && state.double_tap_pending > 0 {
@@ -670,6 +720,7 @@ pub(super) fn play_top_draw_card_queue(
     card: CardInstance,
     target: Option<MonsterId>,
     force_exhaust: bool,
+    energy_on_use: i32,
 ) -> SimResult<(CombatState, VecDeque<InternalAction>)> {
     let definition =
         get_card_definition(card.content_id).ok_or(SimError::UnknownContent(card.content_id))?;
@@ -689,12 +740,27 @@ pub(super) fn play_top_draw_card_queue(
     // cannot redirect effect construction to an unrelated hand card. Validated
     // production states still require globally unique card IDs.
     staged.piles.hand.insert(0, card);
-    let (mut queued_state, mut queue) = play_card_queue(&staged, card.id, target)?;
+    let mut queued_state = staged;
+    let mut queue =
+        play_card_queue_with_energy_on_use(&mut queued_state, card.id, target, energy_on_use)?;
     queued_state
         .piles
         .limbo
         .retain(|candidate| candidate.id != card.id);
 
+    // GameActionManager marks autoplay X cards freeToPlayOnce. The Tempest
+    // wrapper owns its live-energy spending, rather than a SpendEnergy action.
+    for action in &mut queue {
+        if let InternalAction::ResolveTempest {
+            free_to_play_once, ..
+        }
+        | InternalAction::ResolveDoppelganger {
+            free_to_play_once, ..
+        } = action
+        {
+            *free_to_play_once = true;
+        }
+    }
     queue.retain(|action| {
         !matches!(
             action,
@@ -832,8 +898,10 @@ pub(super) fn play_top_draw_card_queue(
                     } if *source_card_id == card.id
                 )
             }));
-    let discovery_reward_defers_source_settlement =
-        matches!(definition.id, DISCOVERY_ID | DISCOVERY_PLUS_ID);
+    let discovery_reward_defers_source_settlement = matches!(
+        definition.id,
+        DISCOVERY_ID | DISCOVERY_PLUS_ID | crate::content::cards::FOREIGN_INFLUENCE_ANY_COLOR_ID
+    );
     // Discovery's reward screen pauses the queue before this movement. Defer
     // its exhaust/Spoon decision until CHOOSE, after DiscoveryAction's final
     // discarded choice generation, while keeping an exhaust destination for
@@ -857,6 +925,7 @@ pub(super) fn play_top_draw_card_queue(
     // inserts included) instead of deciding the destination while expanding
     // the card-queue item.
     if destination == CardPile::ExhaustPile
+        && definition.id != crate::content::cards::FOREIGN_INFLUENCE_ANY_COLOR_ID
         && definition.card_type != CardType::Power
         && queued_state.relics.contains(&Relic::StrangeSpoon)
         && !queued_state
@@ -1021,6 +1090,7 @@ fn should_apply_necronomicon(
     state: &CombatState,
     card: &CardInstance,
     definition: &CardDefinition,
+    energy_on_use: i32,
 ) -> SimResult<bool> {
     if definition.card_type != CardType::Attack
         || !state.player.authority.relics.contains(&Relic::Necronomicon)
@@ -1028,12 +1098,12 @@ fn should_apply_necronomicon(
     {
         return Ok(false);
     }
-    // NecronomiconPower.onUseCard requires costForTurn >= 2. X-cost cards keep
+    // Necronomicon.onUseCard requires costForTurn >= 2. X-cost cards keep
     // printed cost -1 (and Infernal Blade may overlay 0-cost-this-turn), so the
     // game uses energyOnUse instead: a 2+ Energy Whirlwind is played twice
     // (FIDL01485 Giant Head 376→340).
     let necronomicon_cost = if definition.cost < 0 {
-        state.player.energy
+        energy_on_use
     } else {
         effective_card_cost(card)?
     };
@@ -1393,6 +1463,24 @@ fn is_duplicated_card_effect(action: InternalAction, card_id: CardId) -> bool {
 
 fn duplicated_card_effect(action: InternalAction, card_id: CardId) -> Option<InternalAction> {
     match action {
+        InternalAction::ResolveDoppelganger {
+            energy_on_use,
+            upgraded,
+            ..
+        } => Some(InternalAction::ResolveDoppelganger {
+            energy_on_use,
+            upgraded,
+            free_to_play_once: true,
+        }),
+        InternalAction::ResolveTempest {
+            energy_on_use,
+            upgraded,
+            ..
+        } => Some(InternalAction::ResolveTempest {
+            energy_on_use,
+            upgraded,
+            free_to_play_once: true,
+        }),
         action @ InternalAction::AwaitExhaustSelect {
             source_card_id,
             purpose: crate::combat::ExhaustSelectPurpose::ExhumeReturnToHand,
@@ -2198,6 +2286,38 @@ fn power_through_queue(
         },
     ]);
     Ok(queue)
+}
+
+pub(super) fn distraction_generated_skill(state: &mut CombatState) -> ContentId {
+    // Typed returnTrulyRandomCardInCombat(SKILL): current Ironclad source pools
+    // in rarity order. No extra blanket HEALING exclusion is applied here.
+    let pool = crate::content::shop_pool::ironclad_combat_skill_discovery_pool();
+    let index = state
+        .rng
+        .card_random_rng
+        .random_int((pool.len() - 1) as i32) as usize;
+    pool[index]
+}
+
+fn distraction_queue(
+    state: &mut CombatState,
+    card_id: CardId,
+    definition: &CardDefinition,
+) -> SimResult<VecDeque<InternalAction>> {
+    let content_id = distraction_generated_skill(state);
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::AddDistractionSkillToHand {
+            content_id,
+            source_card_id: Some(card_id),
+        },
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: card_move_destination(definition),
+        },
+    ]))
 }
 
 fn infernal_blade_queue(
@@ -3052,6 +3172,61 @@ fn nirvana_queue(card_id: CardId, card: CardInstance) -> SimResult<VecDeque<Inte
     ]))
 }
 
+fn flying_knee_queue(
+    card_id: CardId,
+    target: Option<MonsterId>,
+    card: CardInstance,
+    definition: &CardDefinition,
+) -> SimResult<VecDeque<InternalAction>> {
+    let target = target.ok_or(SimError::IllegalAction("Flying Knee requires a target"))?;
+    // FlyingKnee.use addToBots damage, then ApplyPowerAction(EnergizedPower).
+    // Do not apply the power eagerly: lethal damage clears that queued action.
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::DealDamage {
+            info: DamageInfo {
+                source: DamageSource::Card(card_id),
+                target,
+                amount: required_damage(definition)? + 3 * i32::from(card.upgrades > 0),
+            },
+        },
+        InternalAction::ApplyEnergized { amount: 1 },
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: card_move_destination(definition),
+        },
+    ]))
+}
+
+fn empty_fist_queue(
+    card_id: CardId,
+    target: Option<MonsterId>,
+    card: CardInstance,
+    definition: &CardDefinition,
+) -> SimResult<VecDeque<InternalAction>> {
+    let target = target.ok_or(SimError::IllegalAction("Empty Fist requires a target"))?;
+    // EmptyFist.use queues damage in the old stance, then ChangeStance(Neutral).
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::DealDamage {
+            info: DamageInfo {
+                source: DamageSource::Card(card_id),
+                target,
+                amount: required_damage(definition)? + 5 * i32::from(card.upgrades > 0),
+            },
+        },
+        InternalAction::ExitCalm,
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: card_move_destination(definition),
+        },
+    ]))
+}
+
 fn quick_slash_queue(
     card_id: CardId,
     target: Option<MonsterId>,
@@ -3125,9 +3300,40 @@ fn protect_queue(
     ]))
 }
 
-fn doppelganger_queue(card_id: CardId) -> SimResult<VecDeque<InternalAction>> {
+fn expertise_queue(
+    card_id: CardId,
+    card: CardInstance,
+    definition: &CardDefinition,
+) -> SimResult<VecDeque<InternalAction>> {
+    // Expertise.use queues ExpertiseAction(magicNumber), not a fixed draw at
+    // card-use time. No Draw suppresses the eventual DrawCardAction, not use.
     Ok(VecDeque::from([
         InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::ResolveExpertise {
+            source_card_id: card_id,
+            hand_size: if card.upgrades > 0 { 7 } else { 6 },
+        },
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: card_move_destination(definition),
+        },
+    ]))
+}
+
+fn doppelganger_queue(
+    card_id: CardId,
+    card: CardInstance,
+    energy_on_use: i32,
+) -> SimResult<VecDeque<InternalAction>> {
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::ResolveDoppelganger {
+            energy_on_use,
+            upgraded: card.upgrades > 0,
+            free_to_play_once: card.free_to_play_once,
+        },
         InternalAction::MoveCard {
             card_id,
             from: CardPile::Hand,
@@ -4617,7 +4823,9 @@ fn second_wind_queue(
             amount: i32::from(definition.cost),
         },
     ]);
-    for exhaust_target in exhaust_targets {
+    // BlockPerNonAttackAction first addToTop's all gains, then forward-iterates
+    // its snapshot to addToTop each exhaust: reverse exhausts precede all gains.
+    for exhaust_target in exhaust_targets.into_iter().rev() {
         queue.push_back(InternalAction::MoveCard {
             card_id: exhaust_target,
             from: CardPile::Hand,
@@ -5090,10 +5298,11 @@ fn malaise_queue(
     card_id: CardId,
     target: MonsterId,
     card: CardInstance,
+    energy_on_use: i32,
 ) -> SimResult<VecDeque<InternalAction>> {
     // MalaiseAction: X = energyOnUse; +2 Chemical X; +1 if upgraded. If X>0,
     // ApplyPower Strength -X then Weak X; spend energy unless freeToPlayOnce.
-    let mut x = state.player.energy;
+    let mut x = energy_on_use;
     if state.player.authority.relics.contains(&Relic::ChemicalX) {
         x = x.saturating_add(CHEMICAL_X_BONUS_X);
     }
@@ -5106,7 +5315,7 @@ fn malaise_queue(
             amount: if card.free_to_play_once {
                 0
             } else {
-                state.player.energy
+                energy_on_use
             },
         },
     ]);
@@ -5159,8 +5368,9 @@ fn skewer_queue(
     target: MonsterId,
     card: CardInstance,
     definition: &CardDefinition,
+    energy_on_use: i32,
 ) -> SimResult<VecDeque<InternalAction>> {
-    let uses = x_cost_uses_with_chemical_x(state).max(0);
+    let uses = x_cost_uses_with_chemical_x(state, energy_on_use).max(0);
     let damage = required_damage(definition)? + if card.upgrades > 0 { 3 } else { 0 };
     let mut queue = VecDeque::from([
         InternalAction::PlayCard { card_id },
@@ -5168,7 +5378,7 @@ fn skewer_queue(
             amount: if card.free_to_play_once {
                 0
             } else {
-                state.player.energy
+                energy_on_use
             },
         },
     ]);
@@ -5187,6 +5397,43 @@ fn skewer_queue(
         to: CardPile::DiscardPile,
     });
     Ok(queue)
+}
+
+pub(super) fn stack_block_amount(state: &CombatState, upgraded: bool) -> SimResult<i32> {
+    let discard = i32::try_from(state.piles.discard_pile.len())
+        .map_err(|_| SimError::InvalidState("Stack discard count overflows i32"))?;
+    let base = discard
+        .checked_add(if upgraded { 3 } else { 0 })
+        .ok_or(SimError::InvalidState("Stack base block overflows i32"))?;
+    // NoBlockPower.modifyBlockLast applies at card.applyPowers, not by
+    // rewriting a block gain after later on-use callbacks change powers.
+    Ok(if state.player.no_block_turns > 0 {
+        0
+    } else {
+        crate::power::calculate_block(base, state.player.powers)
+    })
+}
+
+fn stack_queue(
+    state: &CombatState,
+    card_id: CardId,
+    card: CardInstance,
+    definition: &CardDefinition,
+) -> SimResult<VecDeque<InternalAction>> {
+    let upgraded = card.upgrades > 0;
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::GainStackBlock {
+            amount: stack_block_amount(state, upgraded)?,
+            upgraded,
+        },
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: card_move_destination(definition),
+        },
+    ]))
 }
 
 fn steam_barrier_queue(
@@ -5318,12 +5565,96 @@ fn storm_of_steel_queue(
     ]))
 }
 
+pub(super) fn perseverance_block_amount(state: &CombatState, base_block: i32) -> i32 {
+    if state.player.no_block_turns > 0 {
+        0
+    } else {
+        crate::power::calculate_block(base_block, state.player.powers)
+    }
+}
+
+fn perseverance_queue(
+    state: &CombatState,
+    card_id: CardId,
+    card: CardInstance,
+) -> SimResult<VecDeque<InternalAction>> {
+    let base_block = card
+        .perseverance_retain_block
+        .checked_add(if card.upgrades > 0 { 7 } else { 5 })
+        .ok_or(SimError::InvalidState(
+            "Perseverance base block overflows i32",
+        ))?;
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::GainPerseveranceBlock {
+            amount: perseverance_block_amount(state, base_block),
+            base_block,
+        },
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: CardPile::DiscardPile,
+        },
+    ]))
+}
+
+pub(super) fn blur_block_amount(state: &CombatState, upgraded: bool) -> i32 {
+    if state.player.no_block_turns > 0 {
+        0
+    } else {
+        crate::power::calculate_block(if upgraded { 8 } else { 5 }, state.player.powers)
+    }
+}
+
+fn blur_queue(
+    state: &CombatState,
+    card_id: CardId,
+    card: CardInstance,
+) -> SimResult<VecDeque<InternalAction>> {
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendEnergy { amount: 1 },
+        InternalAction::GainBlurBlock {
+            amount: blur_block_amount(state, card.upgrades > 0),
+            upgraded: card.upgrades > 0,
+        },
+        InternalAction::ApplyBlur { amount: 1 },
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: CardPile::DiscardPile,
+        },
+    ]))
+}
+
+fn tempest_queue(
+    card_id: CardId,
+    card: CardInstance,
+    energy_on_use: i32,
+) -> SimResult<VecDeque<InternalAction>> {
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::ResolveTempest {
+            energy_on_use,
+            upgraded: card.upgrades > 0,
+            free_to_play_once: card.free_to_play_once,
+        },
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: CardPile::ExhaustPile,
+        },
+    ]))
+}
+
 fn whirlwind_queue(
     state: &CombatState,
     card_id: CardId,
     definition: &CardDefinition,
+    energy_on_use: i32,
 ) -> SimResult<VecDeque<InternalAction>> {
-    let x = state.player.energy;
+    let x = energy_on_use;
     let chemical_x_bonus = if state.player.authority.relics.contains(&Relic::ChemicalX) {
         CHEMICAL_X_BONUS_X
     } else {
@@ -5362,22 +5693,23 @@ fn whirlwind_queue(
     Ok(queue)
 }
 
-fn x_cost_uses_with_chemical_x(state: &CombatState) -> i32 {
+fn x_cost_uses_with_chemical_x(state: &CombatState, energy_on_use: i32) -> i32 {
     let chemical_x_bonus = if state.player.authority.relics.contains(&Relic::ChemicalX) {
         CHEMICAL_X_BONUS_X
     } else {
         0
     };
-    state.player.energy + chemical_x_bonus
+    energy_on_use + chemical_x_bonus
 }
 
 fn transmutation_queue(
     state: &CombatState,
     card_id: CardId,
     definition: &CardDefinition,
+    energy_on_use: i32,
 ) -> SimResult<VecDeque<InternalAction>> {
-    let x = state.player.energy;
-    let uses = x_cost_uses_with_chemical_x(state);
+    let x = energy_on_use;
+    let uses = x_cost_uses_with_chemical_x(state, energy_on_use);
 
     // STS removes the played card from hand before MakeTempCardInHandAction
     // resolves (cardInUse / limbo). Generating while Transmutation still occupies

@@ -1972,6 +1972,7 @@ pub(crate) fn apply_validated_combat_action_on_owned_run(
     mut next: RunState,
     action: CombatAction,
 ) -> SimResult<RunState> {
+    next.provision_combat_card_rng();
     // RunState's sole player authority is embedded in the active combat. Keep
     // that owner installed while run-level potion/relic settlement reads it;
     // only the combat working value is cloned here, never the whole run.
@@ -2098,6 +2099,13 @@ pub(crate) fn settle_run_after_combat_transition(
         start_player_turn(&mut after)?;
     }
 
+    // Publish only actual combat consumption; a retained won-combat snapshot
+    // must not overwrite cardRng already advanced by later run reward generation.
+    if let Some(rng) = after.run_card_rng.as_ref() {
+        if before.run_card_rng.as_ref().map(StsRng::counter) != Some(rng.counter()) {
+            run.store_rng_counter(RunRngStream::CardReward, rng);
+        }
+    }
     Ok(after)
 }
 
@@ -2379,9 +2387,10 @@ pub fn apply_run_action(run: &RunState, action: RunAction) -> SimResult<RunState
 }
 
 pub(crate) fn apply_validated_run_action_owned(
-    next: RunState,
+    mut next: RunState,
     action: RunAction,
 ) -> SimResult<RunState> {
+    next.provision_combat_card_rng();
     let selection_action = matches!(
         action,
         RunAction::ChooseCombatCardReward { .. }
@@ -2459,6 +2468,11 @@ pub(crate) fn apply_validated_run_action_owned(
         // counter to the run owner before subsequent potion/event draws.
         if let Some(combat) = next.combat.as_ref() {
             next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+            if next.phase == RunPhase::Combat {
+                if let Some(rng) = combat.run_card_rng.as_ref() {
+                    next.card_rng_counter = rng.counter();
+                }
+            }
         }
     }
     Ok(next)
@@ -2603,12 +2617,15 @@ fn apply_validated_reward_action_owned(
             }
         }
         RunAction::CloseCardReward => {
-            let return_to_rest = next
-                .reward
-                .as_ref()
-                .is_some_and(|reward| reward.continuation == RewardContinuation::Rest);
+            // SkipCardButton closes the current screen. Direct Neow offers
+            // have no underlying RewardItem to reopen; Tiny House / ordinary
+            // combat rewards do, even if their continuation is also Neow.
+            let return_to_owner = next.reward.as_ref().is_some_and(|reward| {
+                reward.continuation == RewardContinuation::Rest
+                    || reward.card_reward_flow.is_standalone()
+            });
             let reward = next.reward.as_mut().expect("validated reward screen");
-            if return_to_rest {
+            if return_to_owner {
                 reward.choices.clear();
                 reward.consume_active_card_reward()?;
                 return_to_reward_continuation_if_empty(&mut next);
@@ -3036,6 +3053,8 @@ pub(crate) fn advance_pending_relic_offer(run: &mut RunState) {
     reward.relic_offer = Some(next_relic);
 }
 
+#[cfg(test)]
+mod egg_type_metadata_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3796,6 +3815,30 @@ mod tests {
     }
 
     #[test]
+    fn neow_nested_card_skip_preserves_choices_for_reopen() {
+        // A Neow Tiny House reward uses CombatRewardScreen. Its cards are not
+        // a standalone Neow offer, even after gold/potions have been claimed.
+        let mut run = potion_claim_fixture();
+        run.event = Some(crate::run::event::neow_screen_for_stage(&run, 2));
+        let id = run.reserve_card_instance_ids(1).unwrap();
+        let reward = run.reward.as_mut().unwrap();
+        reward.continuation = RewardContinuation::Neow;
+        reward.potion_offer = None;
+        reward.choices = vec![CardInstance::new(CardId::new(id), STRIKE_R_ID)];
+        reward.card_reward_flow = crate::run::CardRewardFlow::active(1);
+        let original = reward_choice_ids(&run);
+        let closed = apply_run_action(&run, RunAction::CloseCardReward).unwrap();
+        assert_eq!(closed.phase, RunPhase::Reward);
+        assert_eq!(reward_choice_ids(&closed), original);
+        assert!(closed.reward.as_ref().unwrap().card_reward_is_pending());
+        let reopened = apply_run_action(&closed, RunAction::OpenCardReward).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reopened).unwrap(),
+            serde_json::to_value(&run).unwrap()
+        );
+    }
+
+    #[test]
     fn close_card_reward_preserves_choices_for_reopen() {
         let mut run = RunState::seeded_ironclad(1_260_350_191_924, 0);
         prepare_won_combat_reward_fixture(&mut run);
@@ -3970,8 +4013,10 @@ mod tests {
         let next = apply_combat_action_on_run(&run, CombatAction::EndTurn).expect("turn ends");
         let combat = next.combat.as_ref().expect("combat remains active");
 
-        assert_eq!(next.sundial_shuffles, 3);
-        assert_eq!(combat.sundial_shuffles, 3);
+        // This short deck constructs a real shuffle and then an empty one
+        // while satisfying the five-card draw. Both invoke onShuffle.
+        assert_eq!(next.sundial_shuffles, 4);
+        assert_eq!(combat.sundial_shuffles, 4);
         assert_eq!(combat.player.energy, 5);
     }
 

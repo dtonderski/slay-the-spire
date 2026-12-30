@@ -1,5 +1,5 @@
 use crate::{
-    card::{CardInstance, TargetRequirement},
+    card::{CardInstance, CardType, TargetRequirement},
     combat::damage::deal_unmodified_damage_to_monster,
     combat::transition::{
         apply_monster_death_hooks, choose_discard_select, choose_draw_select,
@@ -16,7 +16,10 @@ use crate::{
     },
     content::cards::upgrade_card_instance,
     content::monsters::wake_lagavulin_on_damage,
-    content::shop_pool::burn_all_discovery_card_choice_generations,
+    content::shop_pool::{
+        burn_all_discovery_card_choice_generations,
+        burn_colorless_discovery_card_choice_generations, burn_discovery_card_choice_generations,
+    },
     ids::{CardId, MonsterId},
     map::RoomKind,
     potion::{
@@ -143,7 +146,10 @@ pub fn validate_combat_card_reward_skip(run: &RunState) -> SimResult<()> {
     if combat.potion_card_reward_choices().is_some()
         || matches!(
             combat.decision.as_ref(),
-            Some(CombatDecisionState::NilrysCodexCardReward { .. })
+            Some(
+                CombatDecisionState::NilrysCodexCardReward { .. }
+                    | CombatDecisionState::ForeignInfluenceCardReward { .. }
+            )
         )
     {
         Ok(())
@@ -750,6 +756,28 @@ fn settle_discovery_source_without_time_warp_end(
     Ok(())
 }
 
+fn settle_foreign_influence_source(
+    combat: &mut CombatState,
+    source: Option<CardInstance>,
+    mut pending: std::collections::VecDeque<crate::InternalAction>,
+) -> SimResult<()> {
+    let index = pending
+        .iter()
+        .position(|a| matches!(a, crate::InternalAction::SettleForeignInfluenceSource))
+        .ok_or(SimError::InvalidState(
+            "Foreign Influence continuation lacks source boundary",
+        ))?;
+    let later = pending.split_off(index + 1);
+    pending.pop_back();
+    let old_defer = combat.defer_time_warp_end_turn;
+    combat.defer_time_warp_end_turn = true;
+    settle_card_reward_potion_actions(combat, pending)?;
+    close_discovery_source_card_with_force_exhaust(combat, source, false)?;
+    settle_card_reward_potion_actions(combat, later)?;
+    combat.defer_time_warp_end_turn = old_defer;
+    Ok(())
+}
+
 pub fn apply_combat_card_reward_choice(run: &RunState, index: usize) -> SimResult<RunState> {
     validate_combat_card_reward_choice(run, index)?;
     apply_validated_combat_card_reward_choice_owned(run.clone(), index)
@@ -759,6 +787,7 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
     mut next: RunState,
     index: usize,
 ) -> SimResult<RunState> {
+    next.provision_combat_card_rng();
     let mut resumed_nilry_before = None;
     let closing_nilry = matches!(
         next.combat
@@ -785,17 +814,63 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
         match decision {
             CombatDecisionState::PotionCardReward {
                 choices,
-                reward_kind: _,
+                reward_kind,
                 pending_actions,
             } => {
+                finish_potion_discovery_generations(combat, reward_kind);
                 let card_id = CardId::new(combat.next_card_instance_id()?);
                 let choice = choices[index];
                 let mut card = CardInstance::combat_generated(card_id, choice.content_id, 0);
                 card.temp_cost_turn_only = true;
+                card = crate::combat::transition::upgrade_created_card_for_master_reality(
+                    combat, card,
+                )?;
                 // CommunicationMod exposes potion-generated cards after the cards that
                 // were already in hand, unlike Toolbox and Discovery rewards.
                 combat.piles.hand.push(card);
                 settle_card_reward_potion_actions(combat, pending_actions)?;
+                next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+            }
+            CombatDecisionState::ForeignInfluenceCardReward {
+                choices,
+                source_card,
+                upgraded,
+                pending_actions,
+            } => {
+                let mut card = CardInstance {
+                    combat_only: true,
+                    ..CardInstance::new(
+                        CardId::new(combat.next_card_instance_id()?),
+                        choices[index].content_id,
+                    )
+                };
+                // setCostForTurn ignores existing negative (X) costs.
+                if upgraded
+                    && crate::content::cards::get_card_definition(card.content_id)
+                        .is_none_or(|d| d.cost >= 0)
+                {
+                    card.temp_cost = Some(0);
+                    card.temp_cost_turn_only = true;
+                }
+                if matches!(
+                    card.content_id,
+                    crate::content::cards::BLOOD_FOR_BLOOD_ID
+                        | crate::content::cards::BLOOD_FOR_BLOOD_PLUS_ID
+                ) {
+                    card.blood_for_blood_cost_reduction = combat.player.damage_events_this_combat;
+                }
+                card = crate::combat::transition::upgrade_created_card_for_master_reality(
+                    combat, card,
+                )?;
+                if combat.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
+                    combat.piles.hand.push(card);
+                } else {
+                    combat.piles.discard_pile.push(card);
+                }
+                // No Discovery tail generations: this native action generated
+                // once, when the modal opened, using two distinct streams.
+                settle_foreign_influence_source(combat, source_card, pending_actions)?;
+                combat.play_top_force_exhaust_active = false;
                 next.card_random_rng_counter = combat.rng.card_random_rng.counter();
             }
             CombatDecisionState::DiscoveryCardReward {
@@ -824,6 +899,9 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
                 let mut card = CardInstance::combat_generated(card_id, choice.content_id, 0);
                 card.temp_cost_turn_only = true;
                 // DiscoveryAction adds the generated card after the cards already in hand.
+                card = crate::combat::transition::upgrade_created_card_for_master_reality(
+                    combat, card,
+                )?;
                 combat.piles.hand.push(card);
                 // card.use() follow-ups queued behind DiscoveryAction (for example
                 // Hex's Dazed insertion) resolve after the selected card is
@@ -845,13 +923,14 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
             } => {
                 let choice = choices[index];
                 let card_id = CardId::new(combat.next_card_instance_id()?);
-                combat.piles.hand.insert(
-                    0,
-                    CardInstance {
-                        combat_only: true,
-                        ..CardInstance::new(card_id, choice.content_id)
-                    },
-                );
+                let card = CardInstance {
+                    combat_only: true,
+                    ..CardInstance::new(card_id, choice.content_id)
+                };
+                let card = crate::combat::transition::upgrade_created_card_for_master_reality(
+                    combat, card,
+                )?;
+                combat.piles.hand.insert(0, card);
                 next.card_random_rng_counter = combat.rng.card_random_rng.counter();
                 crate::relic::settle_pending_opening_combat_actions(combat)?;
                 crate::relic::settle_pending_start_of_turn_relic_actions(combat)?;
@@ -882,6 +961,11 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
         }
         won
     };
+    if next.phase == RunPhase::Combat {
+        if let Some(rng) = next.combat.as_ref().and_then(|c| c.run_card_rng.as_ref()) {
+            next.card_rng_counter = rng.counter();
+        }
+    }
     if let Some(before) = resumed_nilry_before {
         let mut after = next
             .combat
@@ -923,11 +1007,32 @@ pub fn apply_combat_card_reward_skip(run: &RunState) -> SimResult<RunState> {
 pub(crate) fn apply_validated_combat_card_reward_skip_owned(
     mut next: RunState,
 ) -> SimResult<RunState> {
+    next.provision_combat_card_rng();
     let combat = next.combat.as_mut().expect("validated combat");
     match combat.decision.take() {
-        Some(CombatDecisionState::PotionCardReward {
-            pending_actions, ..
+        Some(CombatDecisionState::ForeignInfluenceCardReward {
+            source_card,
+            pending_actions,
+            ..
         }) => {
+            settle_foreign_influence_source(combat, source_card, pending_actions)?;
+            combat.play_top_force_exhaust_active = false;
+            next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+            if let Some(rng) = combat.run_card_rng.as_ref() {
+                next.card_rng_counter = rng.counter();
+            }
+            combat.activate_next_queued_decision_if_idle();
+            if combat.phase == CombatPhase::Won {
+                enter_combat_reward_for_current_room(&mut next)?;
+            }
+            resume_nilry_end_turn_if_idle_owned(next)
+        }
+        Some(CombatDecisionState::PotionCardReward {
+            reward_kind,
+            pending_actions,
+            ..
+        }) => {
+            finish_potion_discovery_generations(combat, reward_kind);
             settle_card_reward_potion_actions(combat, pending_actions)?;
             next.card_random_rng_counter = combat.rng.card_random_rng.counter();
             combat.activate_next_queued_decision_if_idle();
@@ -965,6 +1070,27 @@ pub(crate) fn apply_validated_combat_card_reward_skip_owned(
             ))
         }
     }
+}
+
+fn finish_potion_discovery_generations(combat: &mut CombatState, kind: PotionCardRewardKind) {
+    // Potions use the same DiscoveryAction update/duration loop as the card.
+    // Extend its existing collection.2 fixed-tick rule to the matching typed
+    // or colorless source pool. Never regenerate/rebind the displayed offer.
+    let rng = &mut combat.rng.card_random_rng;
+    let card_type = match kind {
+        PotionCardRewardKind::Attack => CardType::Attack,
+        PotionCardRewardKind::Skill => CardType::Skill,
+        PotionCardRewardKind::Power => CardType::Power,
+        PotionCardRewardKind::Colorless => {
+            burn_colorless_discovery_card_choice_generations(
+                rng,
+                3,
+                DISCOVERY_POST_SELECT_GENERATIONS,
+            );
+            return;
+        }
+    };
+    burn_discovery_card_choice_generations(rng, card_type, 3, DISCOVERY_POST_SELECT_GENERATIONS);
 }
 
 fn resume_nilry_end_turn_if_idle_owned(mut next: RunState) -> SimResult<RunState> {
@@ -1078,6 +1204,9 @@ fn combat_open_decision_pending_mut(
         | CombatDecisionState::PotionCardReward {
             pending_actions, ..
         }
+        | CombatDecisionState::ForeignInfluenceCardReward {
+            pending_actions, ..
+        }
         | CombatDecisionState::ToolboxCardReward {
             pending_actions, ..
         } => Some(pending_actions),
@@ -1147,6 +1276,7 @@ pub(crate) fn apply_validated_potion_action_owned(
     mut next: RunState,
     action: RunAction,
 ) -> SimResult<RunState> {
+    next.provision_combat_card_rng();
     match action {
         RunAction::UsePotion { slot, target } => {
             let entropic_brew_had_open_slot = next.potion_at_slot(slot)
@@ -1594,6 +1724,11 @@ pub(crate) fn apply_validated_potion_action_owned(
                 let max_hp = next.max_hp;
                 let relics = next.relics.clone();
                 crate::relic::apply_potion_use_relics_to_run_hp(&mut next.hp, max_hp, &relics);
+            }
+            if next.phase == RunPhase::Combat {
+                if let Some(rng) = next.combat.as_ref().and_then(|c| c.run_card_rng.as_ref()) {
+                    next.card_rng_counter = rng.counter();
+                }
             }
             let won = next
                 .combat
@@ -2966,7 +3101,12 @@ mod tests {
             pending_actions: Default::default(),
         });
         combat.rng.card_random_rng = StsRng::new(123);
-        let rng_counter_before = combat.rng.card_random_rng.counter();
+        let mut expected_rng = combat.rng.card_random_rng.clone();
+        burn_colorless_discovery_card_choice_generations(
+            &mut expected_rng,
+            3,
+            DISCOVERY_POST_SELECT_GENERATIONS,
+        );
 
         let next = apply_combat_card_reward_choice(&run, 0).expect("potion card choice");
         let combat = next.combat.expect("combat remains open");
@@ -2981,9 +3121,9 @@ mod tests {
         );
         assert_eq!(hand.last().map(|card| card.id), Some(chosen_id));
         assert_eq!(
-            combat.rng.card_random_rng.counter(),
-            rng_counter_before,
-            "selecting an already-generated potion reward consumes no cardRandomRng"
+            serde_json::to_value(&combat.rng.card_random_rng).unwrap(),
+            serde_json::to_value(&expected_rng).unwrap(),
+            "retrieval keeps the selected offer but completes DiscoveryAction's ignored generations"
         );
     }
 

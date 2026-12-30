@@ -305,14 +305,16 @@ binary and source tree (for example a speed-only change), records the previous
 hashes under `resumed_from_builds` in the config, and still checks every protocol
 and feature version. The operator vouches that the new build plays the same game.
 The combat checkpoint is a weight-only FP32 integration, not continuation of its
-original training job. It is never optimized by this trainer. Public card vocabulary
-v2 preserves all 322 v1 indices and appends Cold Snap and Piercing Wail. An old
-322-row checkpoint requires explicit `--adapt-legacy-combat-checkpoint`: only those
-two new embedding rows are initialized to zero; every old parameter/index is
-preserved and all other shapes and parameter keys must match. This does not claim
-bitwise logit equivalence, optimizer compatibility or competence with new cards.
-The original checkpoint bytes/hash remain unchanged; config records the adapter
-and source archives include the immutable legacy identity list.
+original training job. It is never optimized by this trainer. Public content vocabulary
+v3 preserves all 322 v1 card indices, v2 Cold Snap/Piercing Wail at 322–323, and all
+72 v1 power indices, appending the 10 new cards (324–333) and 4 new powers (72–75).
+An older v1 (322 cards, 72 powers) or v2 (324 cards, 72 powers) combat checkpoint
+requires explicit `--adapt-legacy-combat-checkpoint`: only the appended card embedding
+rows and appended player/enemy/action power projection columns are initialized to zero;
+every old parameter/index is preserved and all other shapes and parameter keys must match.
+This does not claim bitwise logit equivalence, optimizer compatibility or competence with
+new cards/powers. The original checkpoint bytes/hash remain unchanged; config records the
+adapter and source archives include the immutable legacy identity lists.
 
 After an intentional simulator/source update, use `--warm-start /path/to/latest.pt`
 for explicit **macro weights-only transfer** into a new run. Architecture, feature,

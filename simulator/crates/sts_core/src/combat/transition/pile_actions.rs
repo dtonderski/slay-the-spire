@@ -23,10 +23,13 @@ pub(super) fn exhaust_all_non_attack_cards(
     // ExhaustAllNonAttackAction snapshots the hand once. Soulbound
     // replacements created by triggerOnExhaust are not in that snapshot; a
     // Necronomicon / Double Tap copy snapshots them on the second use().
+    // It iterates forward but addToTop's each ExhaustSpecificCardAction, so
+    // physical exhausts (and their subsequent callback order) run right-to-left.
     let targets: Vec<CardId> = state
         .piles
         .hand
         .iter()
+        .rev()
         .filter(|card| card.id != excluded_card_id)
         .filter(|card| {
             get_card_definition(card.content_id)
@@ -256,6 +259,7 @@ pub(super) fn add_generated_upgraded_card(
 ) -> SimResult<Vec<InternalAction>> {
     let mut card = super::make_generated_card(state, content_id)?;
     card.upgrades = 1;
+    card = super::upgrade_created_card_for_master_reality(state, card)?;
     let destination =
         if to == CardPile::Hand && state.piles.hand.len() >= crate::combat::draw::MAX_HAND_SIZE {
             CardPile::DiscardPile
@@ -317,6 +321,7 @@ pub(super) fn add_card_instance_to_hand_or_discard(
     state: &mut CombatState,
     card: CardInstance,
 ) -> SimResult<Vec<InternalAction>> {
+    let card = super::upgrade_created_card_for_master_reality(state, card)?;
     if state.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
         state.piles.hand.push(card);
     } else {

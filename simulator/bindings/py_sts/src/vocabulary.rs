@@ -1,11 +1,12 @@
-//! Version 2 public content ids. Card v1 prefix is immutable; additions append.
+//! Version 3 public content ids. Card v1 (0..322), card v2 (322..324), and
+//! power v1 (0..72) prefixes are immutable; additions append.
 //! Do not reorder without bumping CONTENT_VOCABULARY_VERSION.
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
 
-pub const CONTENT_VOCABULARY_VERSION: u32 = 2;
+pub const CONTENT_VOCABULARY_VERSION: u32 = 3;
 
 pub static CARD_KEYS: &[&str] = &[
     "AFTER_IMAGE",
@@ -332,6 +333,16 @@ pub static CARD_KEYS: &[&str] = &[
     "Writhe",
     "COLD_SNAP",
     "PIERCING_WAIL",
+    "BLUR",
+    "DISTRACTION",
+    "EMPTY_FIST",
+    "EXPERTISE",
+    "FLYING_KNEE",
+    "FOREIGN_INFLUENCE",
+    "MASTER_REALITY",
+    "PERSEVERANCE",
+    "STACK",
+    "TEMPEST",
 ];
 
 pub static MONSTER_KEYS: &[&str] = &[
@@ -668,6 +679,10 @@ pub static POWER_KEYS: &[&str] = &[
     "vulnerable",
     "weak",
     "wrath",
+    "blur", // Append only: preserve all existing vocabulary v1/v2 power IDs.
+    "draw_card",
+    "energized",
+    "master_reality",
 ];
 
 pub static COUNTER_KEYS: &[&str] = &[
@@ -909,7 +924,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v2_preserves_the_entire_v1_card_prefix_and_appends_new_ids() {
+    fn v3_preserves_v1_and_v2_card_prefixes_and_appends_new_ids() {
         let mut hash = 0xcbf29ce484222325_u64;
         for name in &CARD_KEYS[..322] {
             for byte in name.bytes().chain(std::iter::once(0)) {
@@ -918,9 +933,61 @@ mod tests {
         }
         // Frozen v1 name sequence, including zero delimiters; independent of enum order.
         assert_eq!(hash, 0xff45166c9aabc6dd);
-        assert_eq!(CARD_KEYS.len(), 324);
+        assert_eq!(card_id("Writhe"), Some(321));
         assert_eq!(card_id("COLD_SNAP"), Some(322));
         assert_eq!(card_id("PIERCING_WAIL"), Some(323));
-        assert_eq!(content_vocabulary_version(), 2);
+        for (index, key) in [
+            "BLUR",
+            "DISTRACTION",
+            "EMPTY_FIST",
+            "EXPERTISE",
+            "FLYING_KNEE",
+            "FOREIGN_INFLUENCE",
+            "MASTER_REALITY",
+            "PERSEVERANCE",
+            "STACK",
+            "TEMPEST",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(card_id(key), Some(324 + index as i64));
+        }
+        assert_eq!(CARD_KEYS.len(), 334);
+        assert_eq!(content_vocabulary_version(), 3);
+    }
+
+    #[test]
+    fn v3_power_ids_append_without_renumbering_v1() {
+        assert_eq!(power_id("barricade"), Some(3));
+        assert_eq!(power_id("wrath"), Some(71));
+        assert_eq!(power_id("blur"), Some(72));
+        assert_eq!(power_id("draw_card"), Some(73));
+        assert_eq!(power_id("energized"), Some(74));
+        assert_eq!(power_id("master_reality"), Some(75));
+        assert_eq!(POWER_KEYS.len(), 76);
+        assert_eq!(CONTENT_VOCABULARY_VERSION, 3);
+    }
+
+    #[test]
+    fn numeric_tables_cover_the_authoritative_fair_catalog() {
+        let c = sts_env::fair_content_catalog();
+        for (kind, keys, lookup) in [
+            ("cards", c.cards, card_id as fn(&str) -> Option<i64>),
+            ("powers", c.powers, power_id),
+            ("relics", c.relics, relic_id),
+            ("potions", c.potions, potion_id),
+            ("monsters", c.monsters, monster_id),
+            ("counters", c.counters, counter_id),
+        ] {
+            let missing: Vec<_> = keys
+                .into_iter()
+                .filter(|key| lookup(key).is_none())
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{kind} missing numeric identities: {missing:?}"
+            );
+        }
     }
 }

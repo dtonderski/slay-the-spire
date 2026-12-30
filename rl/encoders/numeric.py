@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 
 NUMERIC_VERSION = 3
-CONTENT_VOCABULARY_VERSION = 2
+CONTENT_VOCABULARY_VERSION = 3
 ACTION_ROW_WIDTH = 12
 ACTION_OWNER = 0
 ACTION_LEGAL_INDEX = 1
@@ -95,7 +95,7 @@ class NumericBatch:
         """Scatter catalog ids. ``vocabulary`` supplies the width; ids are not symbol positions."""
         rows = self.table(name, 3)
         if len(rows) and (int(rows[:, 1].min()) < 0 or int(rows[:, 1].max()) >= len(vocabulary)):
-            raise ValueError("Power id is outside content vocabulary v1")
+            raise ValueError("Power id is outside content vocabulary v3")
         output = np.zeros((count, len(vocabulary)), dtype=np.float64)
         if len(rows):
             output[rows[:, 0], rows[:, 1]] = rows[:, 2]

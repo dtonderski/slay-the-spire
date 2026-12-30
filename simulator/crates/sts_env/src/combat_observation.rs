@@ -126,6 +126,8 @@ pub struct FairCardDynamicValues {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windmill_retain_damage: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perseverance_retain_block: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steam_barrier_block_reduction: Option<i32>,
     /// Combat-long cost that will reappear when the displayed turn-only cost
     /// expires (for example Streamline played under a zero-cost override).
@@ -392,6 +394,7 @@ pub(crate) fn project_card(
             rampage_damage_bonus: nonzero(card.rampage_damage_bonus),
             ritual_dagger_damage_bonus: nonzero(card.ritual_dagger_damage_bonus),
             windmill_retain_damage: nonzero(card.windmill_retain_damage),
+            perseverance_retain_block: nonzero(card.perseverance_retain_block),
             steam_barrier_block_reduction: nonzero(card.steam_barrier_block_reduction),
             combat_cost_under_turn_override: card.combat_cost_under_turn_override.map(i32::from),
         },
@@ -637,6 +640,12 @@ fn project_player_powers(combat: &CombatState) -> Result<Vec<FairPower>, FairObs
         .ok_or(FairObservationError::InvalidAuthoritativeState)?;
     let mut result = Vec::new();
     push_player_power_fields(&mut result, powers);
+    push_power(&mut result, "energized", combat.player.energy_next_turn);
+    push_power(
+        &mut result,
+        "master_reality",
+        i32::from(combat.player.powers.master_reality),
+    );
     push_power(&mut result, "lose_strength", combat.player.temp_strength);
     push_power(&mut result, "lose_dexterity", combat.player.temp_dexterity);
     push_power(&mut result, "temporary_thorns", combat.player.temp_thorns);
@@ -679,6 +688,8 @@ fn push_player_power_fields(result: &mut Vec<FairPower>, p: PlayerPowers) {
         ("feel_no_pain", p.feel_no_pain),
         ("dark_embrace", p.dark_embrace),
         ("barricade", p.barricade),
+        ("blur", p.blur),
+        ("draw_card", p.draw_card),
         ("evolve", p.evolve),
         ("berserk", p.berserk),
         ("fasting", p.fasting),
@@ -953,7 +964,9 @@ fn project_selection(
             options: ordered_options(choices, corruption_active)?,
             selected_slots: Vec::new(),
         },
-        CombatDecisionState::DiscoveryCardReward { choices, .. } => FairSelection {
+        // Native customCombatOpen uses the same discovery-style reward overlay.
+        CombatDecisionState::DiscoveryCardReward { choices, .. }
+        | CombatDecisionState::ForeignInfluenceCardReward { choices, .. } => FairSelection {
             kind: FairSelectionKind::DiscoveryReward,
             options: ordered_options(choices, corruption_active)?,
             selected_slots: Vec::new(),
@@ -1289,6 +1302,43 @@ mod tests {
     }
 
     #[test]
+    fn master_reality_is_a_visible_presence_marker_and_projection_is_pure() {
+        let mut state = RunState::combat_fixture();
+        state.combat.as_mut().unwrap().player.powers.master_reality = true;
+        let before = serde_json::to_value(&state).unwrap();
+        let powers = project_player_powers(state.combat.as_ref().unwrap()).unwrap();
+        assert!(powers
+            .iter()
+            .any(|p| p.key == "master_reality" && p.amount == 1));
+        assert_eq!(before, serde_json::to_value(&state).unwrap());
+    }
+
+    #[test]
+    fn perseverance_growth_is_public_and_projection_is_rng_pure() {
+        let mut state = RunState::combat_fixture();
+        let c = state.combat.as_mut().unwrap();
+        c.piles.hand = vec![CardInstance::new(
+            CardId::new(1000),
+            sts_core::content::cards::PERSEVERANCE_ANY_COLOR_ID,
+        )];
+        c.piles.hand[0].perseverance_retain_block = 5;
+        let before = serde_json::to_value(&state).unwrap();
+        let obs = observation(&state);
+        assert_eq!(obs.hand[0].card.dynamic.perseverance_retain_block, Some(5));
+        assert_eq!(before, serde_json::to_value(&state).unwrap());
+    }
+
+    #[test]
+    fn blur_is_a_visible_power_and_projection_is_rng_pure() {
+        let mut state = RunState::combat_fixture();
+        state.combat.as_mut().unwrap().player.powers.blur = 2;
+        let before = serde_json::to_value(&state).unwrap();
+        let powers = project_player_powers(state.combat.as_ref().unwrap()).unwrap();
+        assert!(powers.iter().any(|p| p.key == "blur" && p.amount == 2));
+        assert_eq!(before, serde_json::to_value(&state).unwrap());
+    }
+
+    #[test]
     fn hidden_draw_order_rng_and_internal_ids_do_not_change_public_bytes() {
         let mut left = RunState::combat_fixture();
         let combat = left.combat.as_mut().expect("combat");
@@ -1493,6 +1543,52 @@ mod tests {
             key: "restore_strength".to_owned(),
             amount: 3,
         }));
+    }
+
+    #[test]
+    fn modeled_foreign_influence_choices_use_public_discovery_transport_without_rng() {
+        let mut run = RunState::combat_fixture();
+        let ids = [
+            sts_core::adapter_internals::content::cards::CONCLUDE_ANY_COLOR_ID,
+            sts_core::adapter_internals::content::cards::SKEWER_ANY_COLOR_ID,
+            sts_core::adapter_internals::content::cards::WHIRLWIND_ID,
+        ];
+        run.combat.as_mut().unwrap().decision =
+            Some(CombatDecisionState::ForeignInfluenceCardReward {
+                choices: ids
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| CardInstance::new(CardId::new(500 + i as u64), id))
+                    .collect(),
+                source_card: None,
+                upgraded: true,
+                pending_actions: std::collections::VecDeque::from([
+                    sts_core::adapter_internals::InternalAction::SettleForeignInfluenceSource,
+                ]),
+            });
+        let before = serde_json::to_value(&run).unwrap();
+        let projected = observation(&run);
+        let selection = projected.selection.unwrap();
+        assert_eq!(selection.kind, FairSelectionKind::DiscoveryReward);
+        assert_eq!(selection.options.len(), 3);
+        assert_eq!(serde_json::to_value(run).unwrap(), before);
+    }
+
+    #[test]
+    fn next_turn_buffs_are_public_powers_without_mutating_rng() {
+        let mut run = RunState::combat_fixture();
+        let combat = run.combat.as_mut().unwrap();
+        combat.player.powers.draw_card = 4;
+        combat.player.energy_next_turn = 3;
+        let before = serde_json::to_value(&run).unwrap();
+        let projected = observation(&run);
+        for (key, amount) in [("draw_card", 4), ("energized", 3)] {
+            assert!(projected.player.powers.contains(&FairPower {
+                key: key.into(),
+                amount
+            }));
+        }
+        assert_eq!(serde_json::to_value(&run).unwrap(), before);
     }
 
     #[test]
@@ -2094,13 +2190,13 @@ mod tests {
     #[test]
     fn unmodeled_prismatic_pool_cards_fail_without_fabricating_cost() {
         let synthetic =
-            sts_core::adapter_internals::content::shop_pool::shop_card_content_id("FLYING_KNEE");
+            sts_core::adapter_internals::content::shop_pool::shop_card_content_id("DODGE_AND_ROLL");
         assert!(
             sts_core::adapter_internals::content::cards::get_card_definition(synthetic).is_none()
         );
         assert_eq!(
             sts_core::adapter_internals::run::reward::any_color_reward_card_key(synthetic),
-            Some("FLYING_KNEE")
+            Some("DODGE_AND_ROLL")
         );
 
         let mut run = RunState::combat_fixture();
@@ -2111,11 +2207,11 @@ mod tests {
             fair_combat_observation(&run).expect_err("unmodeled pool content is not projected");
         assert_eq!(
             error,
-            FairObservationError::UnmodeledPublicContent("FLYING_KNEE")
+            FairObservationError::UnmodeledPublicContent("DODGE_AND_ROLL")
         );
         assert_eq!(
             error.to_string(),
-            "public combat content is unmodeled: FLYING_KNEE"
+            "public combat content is unmodeled: DODGE_AND_ROLL"
         );
     }
 

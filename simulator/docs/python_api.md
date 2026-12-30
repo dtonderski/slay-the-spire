@@ -93,9 +93,13 @@ before any state is stepped. The worker cap defaults to half the logical CPUs; s
 The version-3 payload is `(version, symbols, tables, model_rows)`:
 
 - `symbols`: public strings for header/screen fields that are still batch-local.
-  Content-key columns are vocabulary v2 catalog ids, not symbol positions or instance ids.
-  All 322 v1 card indices retain their meanings; Cold Snap and Piercing Wail append
-  at indices 322 and 323. Other identity tables and numeric row widths are unchanged.
+  Content-key columns are vocabulary v3 catalog ids, not symbol positions or instance ids.
+  All 322 v1 card indices retain their meanings; Cold Snap and Piercing Wail remain
+  at v2 indices 322 and 323; v3 appends Blur, Distraction, Empty Fist, Expertise,
+  Flying Knee, Foreign Influence, Master Reality, Perseverance, Stack, and Tempest
+  at indices 324–333. All 72 v1 power indices retain their meanings; v3 appends
+  `blur`, `draw_card`, `energized`, and `master_reality` at indices 72–75. Other
+  identity tables and numeric row widths are unchanged.
   Consumers must use the versioned mapping, not current enum ordinals. Frozen
   checkpoint migration is explicit in the [run-training guide](../../rl/run_training/README.md).
   `-1` means an absent optional category in the remaining symbol columns.
@@ -132,7 +136,12 @@ piles, dead enemy entries, and actual empty potion slots.
 This is a versioned **subset** of public observations, covering the existing combat
 policy's inputs plus rollout outcomes. It is not a lossless encoding of every fair
 field: e.g. permanent deck, known draw positions, orbs, and unused public counters
-remain available through the full typed API. Noncombat rows carry outcome metadata
+remain available through the full typed API. In particular, the optional public
+`card.dynamic.perseverance_retain_block` reports modeled combat-local retained
+baseBlock growth through the typed API. Numeric v3 retains its existing 18-column
+card rows and does not export this newer dynamic value; do not treat it as
+lossless Perseverance features. Vocabulary v3 appends `PERSEVERANCE` at 331 without
+renumbering existing v1/v2 identities. Noncombat rows carry outcome metadata
 and actions but no combat feature rows. The exporter accepts only native fair
 projections, not external mappings or observed game state.
 
@@ -160,6 +169,11 @@ are still checked individually: modeled cross-color cards can be exported, but
 unmodeled cards fail explicitly rather than receiving invented costs or effects.
 This does **not** establish full Prismatic/cross-color run support; synthetic
 combat-spec construction still rejects the broader Prismatic loadout.
+Foreign Influence's source card has typed/numeric identity, but its complete
+native offer may contain unmodeled cards and make a policy decision unavailable.
+Core/verifier generation never filters or re-rolls that offer to fit the fair
+surface. The Python regression checks the source identity and this fail-closed
+boundary, not general cross-color offer/continuation support.
 
 The Courier's colored-card restock identity uses vanilla process-global
 `MathUtils.random`, not a run-seeded stream. Strict core replay requires a typed
@@ -327,8 +341,13 @@ closed content catalog.
 Regenerate the checked-in enums from the repository root after catalog changes:
 
 ```bash
-python simulator/python/tools/generate_content_ids.py
+uv run --no-project python simulator/python/tools/generate_content_ids.py
 ```
+
+The binding's fixed numeric tables must cover the same exported identities.
+Append new entries without renumbering vocabulary-v1 IDs; Rust coverage tests
+check every modeled card, power, relic, potion, monster and public counter.
+Enum generation alone does not update those numeric tables.
 
 The generator exports catalogs from authoritative Rust definitions via
 `cargo run -p sts_env --bin export_fair_catalog` and writes

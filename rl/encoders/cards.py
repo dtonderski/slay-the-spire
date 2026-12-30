@@ -26,7 +26,7 @@ class CardEncoder(nn.Module):
         rows = np.concatenate(tables)
         raw_ids = rows[:, 1]
         if len(raw_ids) and (int(raw_ids.min()) < 0 or int(raw_ids.max()) >= len(CARD_TO_INDEX)):
-            raise ValueError("Card id is outside content vocabulary v2")
+            raise ValueError("Card id is outside content vocabulary v3")
         return FeatureArrays(
             {"ids": raw_ids},
             {"state": rows[:, [2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 17]]},

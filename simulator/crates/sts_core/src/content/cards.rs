@@ -87,6 +87,8 @@ pub const PRESSURE_POINTS_ANY_COLOR_ID: ContentId = ContentId::new(6_032_211_985
 pub const EMPTY_MIND_ANY_COLOR_ID: ContentId = ContentId::new(1_892_284_736_503_420);
 pub const TRANQUILITY_ANY_COLOR_ID: ContentId = ContentId::new(71_074_483_415_927_220);
 pub const SKIM_ANY_COLOR_ID: ContentId = ContentId::new(2_547_668);
+/// Stable shop/reward pool identity for the native Silent skill Expertise.
+pub const EXPERTISE_ANY_COLOR_ID: ContentId = ContentId::new(61_343_645_635_657);
 pub const DOPPELGANGER_ANY_COLOR_ID: ContentId = ContentId::new(1_794_712_432_598_607_498);
 /// Prismatic/Defect Beam Cell — id matches `shop_card_content_id("BEAM_CELL")`.
 pub const BEAM_CELL_ANY_COLOR_ID: ContentId = ContentId::new(58_249_160_828_490);
@@ -106,6 +108,10 @@ pub const CRIPPLING_CLOUD_ANY_COLOR_ID: ContentId = ContentId::new(947_366_816_1
 pub const RIP_AND_TEAR_ANY_COLOR_ID: ContentId = ContentId::new(2_145_526_024_458_497_736);
 /// Prismatic/Silent Quick Slash — id matches `shop_card_content_id("QUICK_SLASH")`.
 pub const QUICK_SLASH_ANY_COLOR_ID: ContentId = ContentId::new(68_701_432_881_508_035);
+/// Silent Flying Knee, retaining the existing any-color pool identity.
+pub const FLYING_KNEE_ANY_COLOR_ID: ContentId = ContentId::new(59_461_378_444_032_843);
+/// Watcher Empty Fist, retaining the any-color pool's stable identity.
+pub const EMPTY_FIST_ANY_COLOR_ID: ContentId = ContentId::new(1_892_284_736_295_054);
 /// Prismatic/Watcher Nirvana — id matches `shop_card_content_id("NIRVANA")`.
 pub const NIRVANA_ANY_COLOR_ID: ContentId = ContentId::new(71_393_571_437);
 /// Prismatic/Silent Deadly Poison — id matches `shop_card_content_id("DEADLY_POISON")`.
@@ -158,6 +164,17 @@ pub const STREAMLINE_ANY_COLOR_ID: ContentId = ContentId::new(2_268_450_692_935_
 pub const FOLLOW_UP_ANY_COLOR_ID: ContentId = ContentId::new(61_945_570_875_457);
 /// Prismatic/Defect Steam Barrier — id matches `shop_card_content_id("STEAM_BARRIER")`.
 pub const STEAM_BARRIER_ANY_COLOR_ID: ContentId = ContentId::new(12_228_432_166_683_705_824);
+/// Defect Stack; preserves shop_card_content_id("STACK").
+pub const STACK_ANY_COLOR_ID: ContentId = ContentId::new(79_219_904);
+/// Silent Distraction; preserves shop_card_content_id("DISTRACTION").
+pub const DISTRACTION_ANY_COLOR_ID: ContentId = ContentId::new(57_737_991_648_764_666);
+/// Defect Tempest; preserves shop_card_content_id("TEMPEST").
+pub const TEMPEST_ANY_COLOR_ID: ContentId = ContentId::new(76_599_284_586);
+/// Silent Blur; preserves shop_card_content_id("BLUR").
+pub const BLUR_ANY_COLOR_ID: ContentId = ContentId::new(2_042_559);
+pub const FOREIGN_INFLUENCE_ANY_COLOR_ID: ContentId = ContentId::new(12_731_910_713_692_972_898);
+pub const MASTER_REALITY_ANY_COLOR_ID: ContentId = ContentId::new(15_067_411_501_744_210_859);
+pub const PERSEVERANCE_ANY_COLOR_ID: ContentId = ContentId::new(2_091_473_319_236_188_859);
 /// Curse granted by [crate::relic::Relic::Necronomicon] on equip. Unpurgeable.
 pub const NECRONOMICURSE_ID: ContentId = ContentId::new(74);
 pub const ETHEREAL_STRIKE_ID: ContentId = ContentId::new(8);
@@ -5261,6 +5278,7 @@ pub fn is_synthetic_any_color_content_id(id: ContentId) -> bool {
         id,
         CHARGE_BATTERY_ANY_COLOR_ID
             | EMPTY_BODY_ANY_COLOR_ID
+            | EMPTY_FIST_ANY_COLOR_ID
             | JUST_LUCKY_ANY_COLOR_ID
             | GO_FOR_THE_EYES_ANY_COLOR_ID
             | EQUILIBRIUM_ANY_COLOR_ID
@@ -5295,6 +5313,7 @@ pub fn is_synthetic_any_color_content_id(id: ContentId) -> bool {
             | EMPTY_MIND_ANY_COLOR_ID
             | TRANQUILITY_ANY_COLOR_ID
             | SKIM_ANY_COLOR_ID
+            | EXPERTISE_ANY_COLOR_ID
             | DOPPELGANGER_ANY_COLOR_ID
             | BEAM_CELL_ANY_COLOR_ID
             | FASTING_ANY_COLOR_ID
@@ -5305,6 +5324,7 @@ pub fn is_synthetic_any_color_content_id(id: ContentId) -> bool {
             | CRIPPLING_CLOUD_ANY_COLOR_ID
             | RIP_AND_TEAR_ANY_COLOR_ID
             | QUICK_SLASH_ANY_COLOR_ID
+            | FLYING_KNEE_ANY_COLOR_ID
             | NIRVANA_ANY_COLOR_ID
             | DEADLY_POISON_ANY_COLOR_ID
             | UNLOAD_ANY_COLOR_ID
@@ -5331,9 +5351,33 @@ pub fn is_synthetic_any_color_content_id(id: ContentId) -> bool {
             | STREAMLINE_ANY_COLOR_ID
             | FOLLOW_UP_ANY_COLOR_ID
             | STEAM_BARRIER_ANY_COLOR_ID
+            | STACK_ANY_COLOR_ID
+            | DISTRACTION_ANY_COLOR_ID
+            | TEMPEST_ANY_COLOR_ID
+            | BLUR_ANY_COLOR_ID
+            | FOREIGN_INFLUENCE_ANY_COLOR_ID
+            | MASTER_REALITY_ANY_COLOR_ID
+            | PERSEVERANCE_ANY_COLOR_ID
     ) || (get_card_definition(id).is_none()
         && crate::run::reward::any_color_reward_card_key(id).is_some())
 }
+
+pub static EMPTY_FIST_ANY_COLOR: CardDefinition = CardDefinition {
+    id: EMPTY_FIST_ANY_COLOR_ID,
+    key: "EMPTY_FIST",
+    name: "Empty Fist",
+    cost: 1,
+    card_type: CardType::Attack,
+    rarity: Some(CardRarity::Common),
+    upgrade: None,
+    target: TargetRequirement::Enemy,
+    values: CardValues {
+        damage: Some(9),
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
 
 pub static CHARGE_BATTERY_ANY_COLOR: CardDefinition = CardDefinition {
     id: CHARGE_BATTERY_ANY_COLOR_ID,
@@ -5373,6 +5417,40 @@ pub static SKIM_ANY_COLOR: CardDefinition = CardDefinition {
         retain: false,
         unplayable: false,
     },
+};
+
+pub static FLYING_KNEE_ANY_COLOR: CardDefinition = CardDefinition {
+    id: FLYING_KNEE_ANY_COLOR_ID,
+    key: "FLYING_KNEE",
+    name: "Flying Knee",
+    cost: 1,
+    card_type: CardType::Attack,
+    rarity: Some(CardRarity::Common),
+    upgrade: None,
+    target: TargetRequirement::Enemy,
+    values: CardValues {
+        damage: Some(8),
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
+
+pub static EXPERTISE_ANY_COLOR: CardDefinition = CardDefinition {
+    id: EXPERTISE_ANY_COLOR_ID,
+    key: "EXPERTISE",
+    name: "Expertise",
+    cost: 1,
+    card_type: CardType::Skill,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
 };
 
 pub static DOPPELGANGER_ANY_COLOR: CardDefinition = CardDefinition {
@@ -6596,6 +6674,100 @@ pub static STORM_OF_STEEL_ANY_COLOR: CardDefinition = CardDefinition {
     keywords: CARD_KEYWORDS_NONE,
 };
 
+pub static PERSEVERANCE_ANY_COLOR: CardDefinition = CardDefinition {
+    id: PERSEVERANCE_ANY_COLOR_ID,
+    key: "PERSEVERANCE",
+    name: "Perseverance",
+    cost: 1,
+    card_type: CardType::Skill,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: Some(5),
+        vulnerable: None,
+    },
+    keywords: CardKeywords {
+        retain: true,
+        ..CARD_KEYWORDS_NONE
+    },
+};
+
+pub static MASTER_REALITY_ANY_COLOR: CardDefinition = CardDefinition {
+    id: MASTER_REALITY_ANY_COLOR_ID,
+    key: "MASTER_REALITY",
+    name: "Master Reality",
+    cost: 1,
+    card_type: CardType::Power,
+    rarity: Some(CardRarity::Rare),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
+
+pub static FOREIGN_INFLUENCE_ANY_COLOR: CardDefinition = CardDefinition {
+    id: FOREIGN_INFLUENCE_ANY_COLOR_ID,
+    key: "FOREIGN_INFLUENCE",
+    name: "Foreign Influence",
+    cost: 0,
+    card_type: CardType::Skill,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CardKeywords {
+        exhaust: true,
+        ..CARD_KEYWORDS_NONE
+    },
+};
+
+pub static BLUR_ANY_COLOR: CardDefinition = CardDefinition {
+    id: BLUR_ANY_COLOR_ID,
+    key: "BLUR",
+    name: "Blur",
+    cost: 1,
+    card_type: CardType::Skill,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: Some(5),
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
+
+pub static TEMPEST_ANY_COLOR: CardDefinition = CardDefinition {
+    id: TEMPEST_ANY_COLOR_ID,
+    key: "TEMPEST",
+    name: "Tempest",
+    cost: -1,
+    card_type: CardType::Skill,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CardKeywords {
+        exhaust: true,
+        ..CARD_KEYWORDS_NONE
+    },
+};
+
 pub static STEAM_BARRIER_ANY_COLOR: CardDefinition = CardDefinition {
     id: STEAM_BARRIER_ANY_COLOR_ID,
     key: "STEAM_BARRIER",
@@ -6612,6 +6784,43 @@ pub static STEAM_BARRIER_ANY_COLOR: CardDefinition = CardDefinition {
         vulnerable: None,
     },
     keywords: CARD_KEYWORDS_NONE,
+};
+
+pub static STACK_ANY_COLOR: CardDefinition = CardDefinition {
+    id: STACK_ANY_COLOR_ID,
+    key: "STACK",
+    name: "Stack",
+    cost: 1,
+    card_type: CardType::Skill,
+    rarity: Some(CardRarity::Common),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: Some(0),
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
+
+pub static DISTRACTION_ANY_COLOR: CardDefinition = CardDefinition {
+    id: DISTRACTION_ANY_COLOR_ID,
+    key: "DISTRACTION",
+    name: "Distraction",
+    cost: 1,
+    card_type: CardType::Skill,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CardKeywords {
+        exhaust: true,
+        ..CARD_KEYWORDS_NONE
+    },
 };
 
 pub static FOLLOW_UP_ANY_COLOR: CardDefinition = CardDefinition {
@@ -6721,6 +6930,7 @@ pub static EXTRA_PUBLIC_CARD_DEFINITIONS: &[CardDefinition] = &[
     EMPTY_MIND_ANY_COLOR,
     TRANQUILITY_ANY_COLOR,
     SKIM_ANY_COLOR,
+    EXPERTISE_ANY_COLOR,
     DOPPELGANGER_ANY_COLOR,
     GO_FOR_THE_EYES_ANY_COLOR,
     BEAM_CELL_ANY_COLOR,
@@ -6732,6 +6942,7 @@ pub static EXTRA_PUBLIC_CARD_DEFINITIONS: &[CardDefinition] = &[
     CRIPPLING_CLOUD_ANY_COLOR,
     RIP_AND_TEAR_ANY_COLOR,
     QUICK_SLASH_ANY_COLOR,
+    FLYING_KNEE_ANY_COLOR,
     NIRVANA_ANY_COLOR,
     DEADLY_POISON_ANY_COLOR,
     UNLOAD_ANY_COLOR,
@@ -6740,6 +6951,7 @@ pub static EXTRA_PUBLIC_CARD_DEFINITIONS: &[CardDefinition] = &[
     HOLOGRAM_ANY_COLOR,
     JUST_LUCKY_ANY_COLOR,
     EMPTY_BODY_ANY_COLOR,
+    EMPTY_FIST_ANY_COLOR,
     CRUSH_JOINTS_ANY_COLOR,
     EVALUATE_ANY_COLOR,
     BOOT_SEQUENCE_ANY_COLOR,
@@ -6760,6 +6972,13 @@ pub static EXTRA_PUBLIC_CARD_DEFINITIONS: &[CardDefinition] = &[
     STREAMLINE_ANY_COLOR,
     FOLLOW_UP_ANY_COLOR,
     STEAM_BARRIER_ANY_COLOR,
+    STACK_ANY_COLOR,
+    DISTRACTION_ANY_COLOR,
+    TEMPEST_ANY_COLOR,
+    BLUR_ANY_COLOR,
+    FOREIGN_INFLUENCE_ANY_COLOR,
+    MASTER_REALITY_ANY_COLOR,
+    PERSEVERANCE_ANY_COLOR,
 ];
 
 pub fn public_card_definitions() -> impl Iterator<Item = &'static CardDefinition> {
@@ -6978,6 +7197,23 @@ pub fn ritual_dagger_card_growth(card: &CardInstance) -> Option<i32> {
 
 pub fn upgrade_card_instance(card: CardInstance) -> SimResult<Option<CardInstance>> {
     validate_searing_blow_metadata(&card)?;
+    if card.content_id == MASTER_REALITY_ANY_COLOR_ID && card.upgrades == 0 {
+        // MasterReality.upgradeBaseCost(0): costForTurn preserves its delta
+        // from the live written cost, not necessarily the printed base1.
+        let old_cost = card
+            .combat_cost_under_turn_override
+            .or_else(|| {
+                (!card.temp_cost_turn_only)
+                    .then_some(card.temp_cost)
+                    .flatten()
+            })
+            .unwrap_or(1);
+        let mut upgraded = card;
+        upgraded.upgrades = 1;
+        upgraded.temp_cost = card.temp_cost.map(|cost| cost.saturating_sub(old_cost));
+        upgraded.combat_cost_under_turn_override = card.combat_cost_under_turn_override.map(|_| 0);
+        return Ok(Some(upgraded));
+    }
     if (card.content_id == RITUAL_DAGGER_ID || card.content_id == INSIGHT_ID) && card.upgrades == 0
     {
         // Insight.upgrade() is upgradeMagicNumber(1); there is no plus ContentId.
@@ -7111,7 +7347,7 @@ mod tests {
     fn upgrade_card_instance_tracks_synthetic_pool_card_upgrades() {
         // Prismatic shard any-color cards use stable synthetic content ids
         // without a CardDefinition / upgrade ContentId pair.
-        let synthetic = crate::content::shop_pool::shop_card_content_id("FLYING_KNEE");
+        let synthetic = crate::content::shop_pool::shop_card_content_id("DODGE_AND_ROLL");
         assert!(get_card_definition(synthetic).is_none());
         let base = CardInstance::new(CardId::new(1), synthetic);
         let upgraded = upgrade_card_instance(base)
