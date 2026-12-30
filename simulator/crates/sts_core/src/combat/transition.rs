@@ -40,9 +40,10 @@ use crate::{
         PURITY_PLUS_ID, SENTINEL_ID, SENTINEL_PLUS_ID, WHIRLWIND_ID, WHIRLWIND_PLUS_ID,
     },
     content::monsters::{
-        apply_collector_death_escape, apply_gremlin_leader_death_escape,
-        apply_reptomancer_death_escape, awakened_one_is_half_dead, check_slime_boss_split,
-        get_monster_definition, guardian_accumulate_hp_damage, reduce_lagavulin_sleep_metallicize,
+        apply_bronze_automaton_death_escape, apply_collector_death_escape,
+        apply_gremlin_leader_death_escape, apply_reptomancer_death_escape,
+        awakened_one_is_half_dead, check_slime_boss_split, get_monster_definition,
+        guardian_accumulate_hp_damage, reduce_lagavulin_sleep_metallicize,
         release_stasis_card_on_death, wake_lagavulin_on_damage, AWAKENED_ONE_ID, GIANT_HEAD_ID,
         GUARDIAN_ID,
     },
@@ -2980,6 +2981,7 @@ fn apply_monster_death_non_stasis_hooks_with_escape_mode(
     }
     apply_reptomancer_death_escape(&mut state.monsters, monster_id);
     apply_collector_death_escape(&mut state.monsters, monster_id);
+    apply_bronze_automaton_death_escape(&mut state.monsters, &mut state.piles, monster_id);
     apply_spore_cloud_on_monster_death(state, monster_id)
 }
 
@@ -17677,6 +17679,120 @@ mod tests {
         assert_eq!(
             next.monsters[1].hp, 0,
             "second minion dies on hit 2 and EscapeMonster cleanly no-ops"
+        );
+    }
+
+    #[test]
+    fn killing_bronze_automaton_suicides_surviving_bronze_orbs_and_releases_stasis() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        let mut left_orb =
+            monster_state(&crate::content::monsters::BRONZE_ORB_A0, MonsterId::new(1));
+        left_orb.hp = 35;
+        left_orb.stasis_card = Some(CardInstance::new(CardId::new(99), BLUDGEON_ID));
+        let mut automaton = monster_state(
+            &crate::content::monsters::BRONZE_AUTOMATON_A0,
+            MonsterId::new(2),
+        );
+        automaton.hp = 5;
+        let mut right_orb =
+            monster_state(&crate::content::monsters::BRONZE_ORB_A0, MonsterId::new(3));
+        right_orb.hp = 24;
+        state.monsters = vec![left_orb, automaton, right_orb];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), STRIKE_R_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(MonsterId::new(2)),
+            },
+        )
+        .expect("Strike kills Bronze Automaton");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert!(!next.monsters[0].alive);
+        assert_eq!(next.monsters[0].hp, 0);
+        assert!(next.monsters[0].stasis_card.is_none());
+        assert!(!next.monsters[1].alive);
+        assert!(!next.monsters[2].alive);
+        assert_eq!(next.monsters[2].hp, 0);
+        assert!(
+            next.piles
+                .hand
+                .iter()
+                .any(|card| card.id == CardId::new(99) && card.content_id == BLUDGEON_ID),
+            "suiciding Bronze Orb releases its held stasis card via StasisPower.onDeath"
+        );
+        next.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn headbutt_killing_bronze_automaton_ends_combat_without_opening_grid() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        let mut orb = monster_state(&crate::content::monsters::BRONZE_ORB_A0, MonsterId::new(1));
+        orb.hp = 24;
+        let mut automaton = monster_state(
+            &crate::content::monsters::BRONZE_AUTOMATON_A0,
+            MonsterId::new(2),
+        );
+        automaton.hp = 5;
+        state.monsters = vec![orb, automaton];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HEADBUTT_ID)];
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(MonsterId::new(2)),
+            },
+        )
+        .expect("Headbutt kills Bronze Automaton");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert!(
+            next.discard_select().is_none(),
+            "BronzeAutomaton addToTops SuicideAction(orb) ahead of Headbutt's discard select"
+        );
+        assert!(!next.monsters[0].alive);
+        assert_eq!(next.monsters[0].hp, 0);
+    }
+
+    #[test]
+    fn double_tap_cleave_killing_bronze_automaton_suicides_orbs_before_copy() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.double_tap_pending = 1;
+        state.player.authority.relics = vec![Relic::Shuriken];
+        state.relic_counters.shuriken_attacks_this_turn = 1;
+        let mut orb = monster_state(&crate::content::monsters::BRONZE_ORB_A0, MonsterId::new(1));
+        orb.hp = 50;
+        let mut automaton = monster_state(
+            &crate::content::monsters::BRONZE_AUTOMATON_A0,
+            MonsterId::new(2),
+        );
+        automaton.hp = 5;
+        state.monsters = vec![orb, automaton];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), CLEAVE_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap Cleave kills Bronze Automaton");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert!(!next.monsters[0].alive);
+        assert_eq!(next.monsters[0].hp, 0);
+        assert!(!next.monsters[1].alive);
+        assert_eq!(
+            next.relic_counters.shuriken_attacks_this_turn, 2,
+            "Double Tap copy must not execute after Bronze Automaton and its orbs die"
         );
     }
 }

@@ -8794,6 +8794,27 @@ pub fn apply_collector_death_escape(monsters: &mut [MonsterState], monster_id: M
     }
 }
 
+pub fn apply_bronze_automaton_death_escape(
+    monsters: &mut [MonsterState],
+    piles: &mut CardPiles,
+    monster_id: MonsterId,
+) {
+    let killed_automaton = monsters
+        .iter()
+        .any(|monster| monster.id == monster_id && monster.content_id == BRONZE_AUTOMATON_ID);
+    if !killed_automaton {
+        return;
+    }
+
+    for monster in monsters.iter_mut() {
+        if monster.alive && monster.content_id == BRONZE_ORB_ID {
+            monster.hp = 0;
+            monster.alive = false;
+            release_stasis_card_on_death(monster, piles);
+        }
+    }
+}
+
 pub(crate) fn heal_monster_to_stored_cap(monster: &mut MonsterState, amount: i32) -> SimResult<()> {
     if amount < 0 {
         return Err(SimError::InvalidState("monster healing amount is negative"));
