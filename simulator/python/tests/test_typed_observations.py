@@ -32,11 +32,7 @@ from sts_sim import (
 )
 from sts_sim.observations import (
     FAIR_RUN_OBSERVATION_SCHEMA_VERSION,
-    INTENT_TYPES,
-    ORB_TYPES,
-    REST_OPTION_TYPES,
     ObservationKind,
-    RestOption,
     decode_observation,
 )
 
@@ -325,7 +321,7 @@ class TypedObservationRuntimeTest(unittest.TestCase):
         for _ in range(20):
             if observation.kind == "combat":
                 break
-            actions = state.legal_actions()
+            actions = state.decision().actions
             self.assertTrue(actions)
             observation = state.step(actions[0]).observation
         self.assertIsInstance(observation, CombatObservation)
@@ -640,27 +636,6 @@ class TypedObservationRuntimeTest(unittest.TestCase):
             observed_kinds.extend(get_args(kind_type))
         self.assertEqual(frozenset(observed_kinds), frozenset(get_args(ObservationKind)))
         self.assertEqual(len(OBSERVATION_TYPES), len(get_args(ObservationKind)))
-
-        rest_kinds = []
-        for cls in REST_OPTION_TYPES:
-            rest_kinds.extend(get_args(get_type_hints(cls)["kind"]))
-        self.assertEqual(
-            frozenset(rest_kinds),
-            {
-                "heal",
-                "open_smith",
-                "open_remove",
-                "smith",
-                "remove_card",
-                "lift",
-                "dig",
-                "recall",
-                "proceed",
-            },
-        )
-        self.assertEqual(len(REST_OPTION_TYPES), len(get_args(RestOption)))
-        self.assertEqual(len(ORB_TYPES), 3)
-        self.assertEqual(len(INTENT_TYPES), 3)
         self.assertEqual(
             {field.name for field in fields(CombatObservation)},
             {
@@ -677,17 +652,6 @@ class TypedObservationStaticTest(unittest.TestCase):
     def test_ty_accepts_discriminant_narrowing_and_nested_fields(self) -> None:
         result = subprocess.run(
             ["uv", "run", "ty", "check", "tests/typing/narrow_observations.py"],
-            cwd=PYTHON_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_ty_accepts_fair_simulator_demo(self) -> None:
-        demo = PYTHON_ROOT.parent.parent / "rl" / "examples" / "fair_simulator.py"
-        result = subprocess.run(
-            ["uv", "run", "ty", "check", str(demo)],
             cwd=PYTHON_ROOT,
             capture_output=True,
             text=True,

@@ -59,5 +59,4 @@ baseline and its reward/behavior metrics are documented in the
   Condition destination scores on player/deck context and retain all legal
   candidates. Use only visible map information, never hidden encounters or
   simulator futures. Require held-out clear-rate and route-behavior evidence
-  before adopting complexity. See the [current encoder](rl/run_training/model.py)
-  and [historical investigation](rl/docs/run_level_training.md).
+  before adopting complexity. See the [current encoder](rl/run_training/model.py).

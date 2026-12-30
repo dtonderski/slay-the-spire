@@ -17,7 +17,7 @@ use crate::{
         card_instance_id_is_supported, reserve_card_instance_id_range, CardId, ContentId,
         MapNodeId, MonsterId,
     },
-    map::{milestone8_fixture, MapRunState, RoomKind, TargetMapAct},
+    map::{MapRunState, RoomKind, TargetMapAct},
     potion::{Potion, MAX_POTIONS},
     relic::{
         apply_start_of_combat_relics, checked_add_relic_strength,
@@ -1423,8 +1423,6 @@ pub enum RunPhase {
     /// The terminal Spire Heart screen after the final event choice.
     Complete,
 }
-
-pub const REWARD_GOLD_AMOUNT: i32 = 20;
 
 fn default_card_rarity_factor() -> i32 {
     5
@@ -3069,21 +3067,25 @@ impl RunState {
         })
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn combat_fixture() -> Self {
         Self::combat_fixture_with_relics(Vec::new())
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn combat_fixture_with_relics(relics: Vec<Relic>) -> Self {
         Self::combat_fixture_with_options(relics, 0)
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn combat_fixture_with_ascension(ascension: u8) -> Self {
         Self::combat_fixture_with_options(Vec::new(), ascension)
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn combat_fixture_with_options(relics: Vec<Relic>, ascension: u8) -> Self {
         let deck = crate::content::deck::ironclad_starter_deck_for_ascension(ascension);
@@ -3314,10 +3316,11 @@ impl RunState {
 
     /// Explicit deterministic map fixture for tests and examples.
     /// Production runs must use [`Self::seeded_ironclad`].
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn map_fixture() -> Self {
         let mut run = Self::ironclad_run_base(0);
-        run.map = Some(milestone8_fixture());
+        run.map = Some(crate::map::milestone8_fixture());
         run
     }
 
@@ -3365,17 +3368,6 @@ impl RunState {
             self.emerald_key_node = Some(elite_nodes[index]);
         }
         Ok(())
-    }
-
-    /// Start a deterministic seeded Ironclad run with explicit profile boss history.
-    #[must_use]
-    pub fn seeded_ironclad_with_boss_unlocks(
-        seed: u64,
-        ascension: u8,
-        boss_unlocks: crate::content::encounters::BossUnlockState,
-    ) -> Self {
-        Self::try_seeded_ironclad_with_boss_unlocks(seed, ascension, boss_unlocks)
-            .expect("static target encounter pools are valid")
     }
 
     /// Fallible production constructor for a deterministic seeded Ironclad run.
@@ -3958,6 +3950,7 @@ impl RunState {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn increase_max_hp_without_healing(&mut self, amount: i32) -> SimResult<()> {
         if amount < 0 {
             return Err(SimError::IllegalAction("max HP gain cannot be negative"));
@@ -4666,6 +4659,7 @@ impl RunState {
         }
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn count_content_in_deck(&self, content_id: ContentId) -> usize {
         self.deck
             .iter()

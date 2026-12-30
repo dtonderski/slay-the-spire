@@ -240,15 +240,3 @@ def decode_potion_slot(value: object, path: str) -> PotionSlot:
         slot=_int(data["slot"], f"{path}.slot"),
         content_key=_optional_present_enum(data["content_key"], f"{path}.content_key", PotionKey),
     )
-
-
-def decode_card_key(value: object, path: str) -> CardKey:
-    return _enum(value, path, CardKey)
-
-
-def decode_relic_key(value: object, path: str) -> RelicKey:
-    return _enum(value, path, RelicKey)
-
-
-def decode_potion_key(value: object, path: str) -> PotionKey:
-    return _enum(value, path, PotionKey)

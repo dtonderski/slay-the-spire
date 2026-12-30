@@ -1,9 +1,8 @@
 use super::*;
 
-fn boundary(action: &TraceAction, category: &str, reason: impl Into<String>) -> SeedStartBoundary {
+fn boundary(action: &TraceAction, _category: &str, reason: impl Into<String>) -> SeedStartBoundary {
     SeedStartBoundary {
         path: format!("$.actions[step={}].command", action.step),
-        category: category.to_owned(),
         reason: reason.into(),
     }
 }

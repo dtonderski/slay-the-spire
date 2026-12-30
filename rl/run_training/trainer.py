@@ -46,8 +46,6 @@ from run_training.metrics import behavior_scores
 from run_training.model import (
     FEATURE_VERSION,
     FORWARD_PROTOCOL,
-    HEALTH_FEATURE_VERSION,
-    HealthMacroModel,
     MacroModel,
     MacroPolicy,
 )
@@ -169,7 +167,6 @@ def load_warm_start(
     path: Path,
     settings: dict,
     *,
-    adapt_legacy_map: bool = False,
     policy_only: bool = False,
 ) -> dict:
     """Explicit weights-only transfer, not resume. Policy-only requires a fresh target critic."""
@@ -178,32 +175,7 @@ def load_warm_start(
     # #93 predates the encoder option and only implements the hashed model.
     if config.get("encoder", "hashed") != settings.get("encoder", "hashed"):
         raise ValueError("Run warm-start mismatch: encoder")
-    version = config.get("feature_version")
-    encoder = config.get("encoder", "hashed")
-    legacy_map = (
-        adapt_legacy_map
-        and config.get("observation_schema") == 8
-        and settings.get("observation_schema") == 9
-        and (
-            (
-                encoder == "hashed"
-                and (
-                    version == 2 or (version == 3 and config.get("encoder") == "hashed")
-                )
-                and settings.get("feature_version") == FEATURE_VERSION
-            )
-            or (
-                encoder == "health"
-                and version == 3
-                and settings.get("feature_version") == HEALTH_FEATURE_VERSION
-            )
-        )
-    )
-    if adapt_legacy_map and not legacy_map:
-        raise ValueError(
-            "Legacy map adapter requires a supported schema-8 checkpoint and schema-9 target"
-        )
-    if not legacy_map and version != settings.get("feature_version"):
+    if config.get("feature_version") != settings.get("feature_version"):
         raise ValueError("Run warm-start mismatch: feature_version")
     for key in (
         "protocol",
@@ -214,8 +186,6 @@ def load_warm_start(
         "gamma",
         "combat_sha256",
     ):
-        if key == "observation_schema" and legacy_map:
-            continue
         if source["config"].get(key) != settings.get(key):
             raise ValueError(f"Run warm-start mismatch: {key}")
     if not policy_only:
@@ -225,12 +195,10 @@ def load_warm_start(
     fresh_critic = {
         key: value.clone()
         for key, value in model.state_dict().items()
-        if key.startswith(("value.", "health_value."))
+        if key.startswith("value.")
     }
     if policy_only and any(
-        torch.count_nonzero(value)
-        for key, value in fresh_critic.items()
-        if key.startswith(("value.", "health_value.2."))
+        torch.count_nonzero(value) for value in fresh_critic.values()
     ):
         raise ValueError(
             "Policy-only transfer requires a fresh zero-output target critic"
@@ -243,9 +211,6 @@ def load_warm_start(
         weights.update(fresh_critic)
         model.load_state_dict(weights, strict=True)
     return {
-        "parent_map_adapter": "schema8_map_history_to_schema9_context_weights_only"
-        if legacy_map
-        else None,
         "parent_macro_forward_protocol": config.get(
             "macro_forward_protocol", "legacy_cohort_shaped_fp32"
         ),
@@ -710,7 +675,7 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument(
         "--encoder",
-        choices=("hashed", "health", "tokens"),
+        choices=("hashed", "tokens"),
         default="hashed",
         help="tokens: position-free card/relic/potion/map/candidate tokens through a small transformer",
     )
@@ -735,11 +700,6 @@ def parser() -> argparse.ArgumentParser:
         "--root-eval-hp", type=float, nargs="+", default=[0.15, 0.5, 0.85]
     )
     result.add_argument("--model-width", type=int, default=64)
-    result.add_argument(
-        "--adapt-legacy-map-checkpoint",
-        action="store_true",
-        help="Explicit weights-only transfer from the previous map-history input protocol",
-    )
     result.add_argument(
         "--raw-navigation",
         action="store_true",
@@ -886,9 +846,7 @@ def main(argv: list[str] | None = None) -> None:
     torch.set_num_threads(1)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
-    model_type = {"health": HealthMacroModel, "tokens": TokenMacroModel}.get(
-        args.encoder, MacroModel
-    )
+    model_type = TokenMacroModel if args.encoder == "tokens" else MacroModel
     model = model_type(args.model_width).to(args.device)
     combat_bytes = args.combat_checkpoint.read_bytes()
     combat = FrozenCombat(
@@ -974,8 +932,6 @@ def main(argv: list[str] | None = None) -> None:
         else "abort",
         feature_version=TOKEN_FEATURE_VERSION
         if args.encoder == "tokens"
-        else HEALTH_FEATURE_VERSION
-        if args.encoder == "health"
         else FEATURE_VERSION,
         smith_protocol=DIRECT_SMITH_PROTOCOL
         if args.direct_smith
@@ -1003,17 +959,12 @@ def main(argv: list[str] | None = None) -> None:
     skipped_batches = 0
     consecutive_skips = 0
     committed_iteration = None
-    if args.adapt_legacy_map_checkpoint and not (
-        args.warm_start or args.warm_start_policy_only
-    ):
-        cli.error("--adapt-legacy-map-checkpoint requires a weights-only warm start")
     if args.warm_start or args.warm_start_policy_only:
         settings.update(
             load_warm_start(
                 model,
                 args.warm_start or args.warm_start_policy_only,
                 settings,
-                adapt_legacy_map=args.adapt_legacy_map_checkpoint,
                 policy_only=args.warm_start_policy_only is not None,
             )
         )
@@ -1032,7 +983,6 @@ def main(argv: list[str] | None = None) -> None:
             "collection_workers",
             "collection_overlap_inference",
             "warm_start",
-            "adapt_legacy_map_checkpoint",
             "warm_start_policy_only",
             "initialization",
             "parent_checkpoint_sha256",

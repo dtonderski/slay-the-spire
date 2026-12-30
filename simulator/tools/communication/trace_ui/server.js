@@ -10,8 +10,6 @@ const root = __dirname;
 const sessionDir = process.env.TRACE_SESSION_DIR
   ? path.resolve(process.env.TRACE_SESSION_DIR)
   : path.resolve(root, "..", "session");
-const commandPath = path.join(sessionDir, "next_command.txt");
-const commandMetaPath = path.join(sessionDir, "next_command.json");
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -160,28 +158,14 @@ async function sendCommandViaControl(command, status, summary) {
   };
 }
 
-function sendCommandViaFiles(command, summary) {
-  fs.mkdirSync(sessionDir, { recursive: true });
-  const commandId = crypto.randomUUID();
-  const commandMeta = {
-    command_id: commandId,
-    command,
-    source_state_id: summary?.state_id || null,
-    source_state_seq: summary?.state_seq ?? null,
-    submitted_at: Date.now() / 1000,
-    metadata: { source: "trace_ui" },
-  };
-  fs.writeFileSync(commandMetaPath, `${JSON.stringify(commandMeta)}\n`);
-  fs.writeFileSync(commandPath, `${command}\n`);
-  return { ok: true, transport: "file", command_id: commandId, command };
-}
-
 async function sendCommandToBridge(command) {
   const status = readJson("status.json");
   const summary = readJson("summary.json");
   const tcpResult = await sendCommandViaControl(command, status, summary);
-  if (tcpResult) return tcpResult;
-  return sendCommandViaFiles(command, summary);
+  if (!tcpResult) {
+    throw new Error("bridge control socket is unavailable in status.json");
+  }
+  return tcpResult;
 }
 
 async function handleApi(req, res, pathname) {

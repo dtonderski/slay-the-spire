@@ -207,47 +207,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Slay the Spire-style vulnerable bonus: attack damage is increased by 50%, floored.
-#[must_use]
-pub fn attack_damage_with_vulnerable(base: i32, vulnerable: i32) -> i32 {
-    attack_damage_with_vulnerable_bonus(base, vulnerable, 1, 2)
-}
-
-#[must_use]
-pub fn attack_damage_with_vulnerable_bonus(
-    base: i32,
-    vulnerable: i32,
-    bonus_numerator: i32,
-    bonus_denominator: i32,
-) -> i32 {
-    if vulnerable > 0 {
-        base + base * bonus_numerator / bonus_denominator
-    } else {
-        base
-    }
-}
-
-/// Player attack modifiers applied before target vulnerable:
-/// 1. add strength, temp strength, and vigor
-/// 2. if weak, multiply by 0.75 and floor via integer `base * 3 / 4`
-/// 3. apply target vulnerable
-#[must_use]
-pub fn calculate_attack_damage(
-    base: i32,
-    player: PlayerPowers,
-    temp_strength: i32,
-    target_vulnerable: i32,
-) -> i32 {
-    let with_strength = (base + player.strength + temp_strength + player.vigor).max(0);
-    let with_weak = if player.weak > 0 {
-        with_strength * 3 / 4
-    } else {
-        with_strength
-    };
-
-    attack_damage_with_vulnerable(with_weak, target_vulnerable)
-}
-
 /// Block from cards: add dexterity, then apply frail reduction (25%, floored).
 #[must_use]
 pub fn calculate_block(base: i32, player: PlayerPowers) -> i32 {
@@ -349,6 +308,7 @@ pub fn apply_player_draw_reduction(powers: &mut PlayerPowers, amount: i32) -> Si
     })
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn reduce_player_strength(powers: &mut PlayerPowers, amount: i32) -> SimResult<bool> {
     reduce_player_strength_with_temporary(powers, 0, amount)
 }

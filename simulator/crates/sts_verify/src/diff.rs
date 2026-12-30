@@ -2,9 +2,7 @@
 
 use serde_json::Value;
 
-/// Compare already typed JSON values without serializing and parsing them
-/// again. This preserves the exact canonical path and rendering contract used
-/// by [`canonical_diff`].
+/// Compare already typed JSON values without serializing and parsing them again.
 pub fn canonical_value_diff(left: &Value, right: &Value) -> Vec<String> {
     let mut diffs = Vec::new();
     diff_values("", left, right, &mut diffs);

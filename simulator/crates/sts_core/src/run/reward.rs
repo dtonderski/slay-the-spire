@@ -373,6 +373,7 @@ fn reward_rarity_chances_for_run(
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 #[must_use]
 pub fn target_card_reward_choices(
     rng: &mut StsRng,
@@ -382,6 +383,7 @@ pub fn target_card_reward_choices(
     target_card_reward_choices_with_count(rng, card_rarity_factor, next_card_id, REWARD_CARD_COUNT)
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 #[must_use]
 pub fn target_card_reward_choices_with_count(
     rng: &mut StsRng,
@@ -444,25 +446,6 @@ pub fn target_library_card_choices(
     choices
 }
 
-#[must_use]
-pub fn target_colorless_card_reward_choices_with_count(
-    rng: &mut StsRng,
-    card_rarity_factor: &mut i32,
-    next_card_id: u64,
-    choice_count: usize,
-) -> Vec<CardInstance> {
-    target_card_reward_choices_with_count_and_pool(
-        rng,
-        card_rarity_factor,
-        next_card_id,
-        choice_count,
-        RewardCardPoolKind::Colorless,
-        NORMAL_REWARD_RARITY_CHANCES,
-        None,
-        true,
-    )
-}
-
 /// Target `AbstractDungeon.getColorlessRewardCards` rolls only rare or
 /// uncommon cards, using the dungeon's fixed 30% rare chance. Its pool lookup
 /// then selects from the card-ID-sorted rarity pool and retries duplicates
@@ -506,7 +489,6 @@ pub fn target_colorless_event_card_reward_choices_with_count(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RewardCardPoolKind {
     Ironclad,
-    Colorless,
     AnyColor,
 }
 
@@ -533,7 +515,7 @@ fn target_card_reward_choices_with_count_and_pool(
         let requested = forced_requested_rarity.unwrap_or(rolled);
         let rarity = match pool_kind {
             RewardCardPoolKind::Ironclad => resolve_rarity(requested, IRONCLAD_REWARD_ENTRIES),
-            RewardCardPoolKind::Colorless | RewardCardPoolKind::AnyColor => requested,
+            RewardCardPoolKind::AnyColor => requested,
         };
         match requested {
             CardRarity::Common => *card_rarity_factor = (*card_rarity_factor - 1).max(-40),
@@ -554,7 +536,6 @@ fn target_card_reward_choices_with_count_and_pool(
                     let pick = rng.random_int((candidate_indices.len() - 1) as i32) as usize;
                     IRONCLAD_REWARD_ENTRIES[candidate_indices[pick]].content_id
                 }
-                RewardCardPoolKind::Colorless => random_colorless_from_pool(rng, rarity),
                 RewardCardPoolKind::AnyColor => any_color_reward_content_id(rng, rarity),
             };
             if !choices
@@ -1109,62 +1090,6 @@ fn target_matryoshka_relic_tier(relic_rng: &mut StsRng) -> RelicTier {
     }
 }
 
-pub fn enter_relic_reward_screen(run: &mut RunState, kind: CombatRewardKind) -> SimResult<()> {
-    run.transactional(|next| enter_relic_reward_screen_inner(next, kind))
-}
-
-fn enter_relic_reward_screen_inner(run: &mut RunState, kind: CombatRewardKind) -> SimResult<()> {
-    let continuation = combat_reward_continuation(run);
-    run.ensure_ironclad_relic_pools();
-    let mut relic_rng = run.rng_for_stream(RunRngStream::Relic);
-    let tier = match kind {
-        CombatRewardKind::Elite => target_elite_relic_tier(&mut relic_rng),
-        CombatRewardKind::Chest | CombatRewardKind::Boss => {
-            target_relic_tier(&mut relic_rng, run.current_act)
-        }
-        CombatRewardKind::Normal => unreachable!("normal combat rewards do not offer relics"),
-    };
-    run.store_rng_counter(RunRngStream::Relic, &relic_rng);
-
-    let relic_offer = Some(roll_relic_reward(run, tier));
-    let pending_relic_offer = (kind == CombatRewardKind::Elite
-        && run.relics.contains(&Relic::BlackStar))
-    .then(|| roll_bonus_relic_offer(run));
-
-    if run.can_gain_potions() {
-        let mut potion_rng = run.rng_for_stream(RunRngStream::Potion);
-        let potion_capacity = run.potion_capacity();
-        let has_white_beast_statue = run.relics.contains(&Relic::WhiteBeastStatue);
-        let _elite_potion_roll = target_potion_reward_offer(
-            &mut potion_rng,
-            &mut run.potion_chance,
-            2,
-            run.potions.len(),
-            potion_capacity,
-            has_white_beast_statue,
-        )?;
-        run.store_rng_counter(RunRngStream::Potion, &potion_rng);
-    }
-
-    run.phase = RunPhase::Reward;
-    run.leave_combat_if_active();
-    run.reward = Some(RewardScreen {
-        continuation,
-        choices: Vec::new(),
-        queued_card_rewards: Vec::new(),
-        gold_offer: 0,
-        stolen_gold_offer: 0,
-        potion_offer: None,
-        potion_offers: Vec::new(),
-        relic_offer,
-        pending_relic_offer,
-        queued_relic_offers: Vec::new(),
-        boss_relic_choices: Vec::new(),
-        card_reward_flow: crate::run::CardRewardFlow::None,
-    });
-    Ok(())
-}
-
 pub fn enter_boss_relic_reward_screen(run: &mut RunState) {
     reserve_boss_relic_choices(run);
     let boss_relic_choices = run.pending_boss_relic_choices.clone();
@@ -1229,15 +1154,6 @@ pub(crate) fn enter_calling_bell_reward_screen(run: &mut RunState) {
         boss_relic_choices: Vec::new(),
         card_reward_flow: crate::run::CardRewardFlow::None,
     });
-}
-
-/// Target-style combat entry advances `cardRng` three times before the next reward card roll.
-pub fn advance_card_rng_for_combat_entry(run: &mut RunState) {
-    let mut card_rng = run.rng_for_stream(RunRngStream::CardReward);
-    for _ in 0..3 {
-        let _ = card_rng.random_int(99);
-    }
-    run.store_rng_counter(RunRngStream::CardReward, &card_rng);
 }
 
 /// Consume a card RewardItem that target `CombatRewardScreen.setupItemReward`
@@ -1863,10 +1779,6 @@ pub(crate) fn advance_card_rng_for_dungeon_transition(run: &mut RunState) {
     }
 }
 
-pub fn enter_elite_relic_reward_screen(run: &mut RunState) -> SimResult<()> {
-    enter_relic_reward_screen(run, CombatRewardKind::Elite)
-}
-
 pub fn enter_chest_relic_reward_screen(run: &mut RunState) -> SimResult<()> {
     run.transactional(enter_chest_relic_reward_screen_inner)
 }
@@ -1960,6 +1872,7 @@ fn apply_cursed_key_chest_curse(run: &mut RunState) -> SimResult<()> {
     })
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_combat_action_on_run(run: &RunState, action: CombatAction) -> SimResult<RunState> {
     crate::run::decision::validate_run_decision_action(
         run,
@@ -2381,6 +2294,7 @@ pub(crate) fn enter_final_boss_victory(run: &mut RunState) -> SimResult<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_run_action(run: &RunState, action: RunAction) -> SimResult<RunState> {
     crate::run::decision::validate_run_action(run, action)?;
     apply_validated_run_action_owned(run.clone(), action)
@@ -2513,11 +2427,6 @@ pub fn validate_treasure_action(run: &RunState, action: RunAction) -> SimResult<
         }
         _ => Err(SimError::IllegalAction("not a treasure action")),
     }
-}
-
-pub fn apply_treasure_action(run: &RunState, action: RunAction) -> SimResult<RunState> {
-    validate_treasure_action(run, action)?;
-    apply_validated_treasure_action_owned(run.clone(), action)
 }
 
 fn apply_validated_treasure_action_owned(

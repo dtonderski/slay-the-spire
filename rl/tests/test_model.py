@@ -9,9 +9,7 @@ import torch
 from sts_sim import Action, State
 
 from encoders.numeric import (
-    ACTION_HAND,
     ACTION_KIND,
-    ACTION_OPTION,
     ACTION_OWNER,
     ACTION_POTION,
     ACTION_TARGET,
@@ -42,9 +40,9 @@ def candidates_from_rows(groups: list[np.ndarray]) -> np.ndarray:
                 (
                     np.full(len(rows), owner, dtype=np.int64),
                     rows[:, ACTION_KIND],
-                    rows[:, ACTION_HAND],
+                    rows[:, 3],
                     rows[:, ACTION_POTION],
-                    rows[:, ACTION_OPTION],
+                    rows[:, 5],
                     rows[:, ACTION_TARGET],
                 )
             )

@@ -21,7 +21,7 @@ while decision := state.decision():
 ```
 
 `State` exposes `new`, `clone`, `revision`, `decision`, `observation`,
-`legal_actions`, and `step`. `Decision` atomically carries a schema version,
+`step`. `Decision` atomically carries a schema version,
 revision, fair observation, and an immutable tuple of decision-local actions.
 Actions expose only stable kinds and visible slots and are rejected when stale.
 `State.advance(action)` applies the same transition as `step` but returns an
@@ -212,12 +212,9 @@ See [`research.md`](research.md#process-global-rng).
 For explicitly synthetic experiments only, `State.new_synthetic(seed, ascension=0,
 hp=10000, final_act=False)` initializes both HP and maximum HP. Set `final_act=True`
 to enable the existing pre-run Act 4 profile; this selects a burning elite using
-the simulator's named map RNG. It does not grant any keys. On a combat state,
-`state.synthetic_combat_root(hp=100)` returns an independent clone with HP and
-maximum HP replaced and an advanced decision revision; the source is unchanged.
-HP must be positive. HP normalization does not consume RNG or rerun combat-start
-effects. They are scenario construction tools, never trace hydration, replay
-repair, or policy inputs. Default `State.new` and verifier replay are unaffected.
+the simulator's named map RNG. It does not grant any keys. They are scenario
+construction tools, never trace hydration, replay repair, or policy inputs.
+Default `State.new` and verifier replay are unaffected.
 
 `state.synthetic_rest_root(hp)` starts an independent synthetic episode at an
 unused A0 Act-1 campfire. It changes **current HP only**, within `[1, max_hp]`,
@@ -356,10 +353,3 @@ The generator exports catalogs from authoritative Rust definitions via
 The policy package deliberately has no full-state view, raw simulator IDs,
 state JSON serialization, or JSON restoration. Privileged replay and snapshots
 belong to verifier/debug tooling, not this API.
-
-Run the interactive example with:
-
-```bash
-cd simulator/python
-uv run python examples/showcase.py
-```

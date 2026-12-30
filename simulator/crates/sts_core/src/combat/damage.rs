@@ -289,16 +289,6 @@ fn transient_shifting_on_hp_damage(monster: &mut MonsterState, hp_damage: i32) {
     monster.temp_strength_down += hp_damage;
 }
 
-pub fn deal_damage_info_to_monster(
-    monster: &mut MonsterState,
-    info: DamageInfo,
-    player: PlayerPowers,
-    temp_strength: i32,
-    relics: &[Relic],
-) -> i32 {
-    deal_damage_info_to_monster_with_result(monster, info, player, temp_strength, relics).hp_damage
-}
-
 pub fn deal_damage_info_to_monster_with_result(
     monster: &mut MonsterState,
     info: DamageInfo,

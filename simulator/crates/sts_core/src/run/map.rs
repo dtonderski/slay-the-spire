@@ -109,6 +109,7 @@ pub fn validate_map_action_on_run(run: &RunState, action: MapAction) -> SimResul
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_map_action_on_run(run: &RunState, action: MapAction) -> SimResult<RunState> {
     validate_map_action_on_run(run, action)?;
     apply_validated_map_action_on_run(run.clone(), action)

@@ -95,6 +95,7 @@ pub fn apply_combat_action(state: &CombatState, action: CombatAction) -> SimResu
     Ok(apply_combat_action_impl(state, action, false)?.state)
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_combat_action_with_events(
     state: &CombatState,
     action: CombatAction,
@@ -206,6 +207,7 @@ fn end_turn_ethereal_hand_card_ids(state: &CombatState) -> Vec<CardId> {
         .collect()
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_play_top_draw_card_action(
     state: &CombatState,
     target: Option<MonsterId>,
@@ -221,6 +223,7 @@ pub fn apply_play_top_draw_card_action(
     .state)
 }
 
+#[cfg(test)]
 pub fn apply_play_top_draw_card_to_state(
     state: &mut CombatState,
     target: Option<MonsterId>,
@@ -241,6 +244,7 @@ pub fn apply_play_top_draw_card_to_state(
 /// cards' `use()` follow-ups (`addToBot`). Deep Breath therefore shuffles
 /// after the remaining PlayTops have already taken their cards off the pile
 /// (FIDL01709: Mayhem 2 plays the pre-shuffle Dramatic Entrance).
+#[cfg(test)]
 pub fn apply_mayhem_play_top_cards(
     state: &mut CombatState,
     targets: &[Option<MonsterId>],
@@ -4755,17 +4759,13 @@ fn settle_delayed_source_without_bot_exhaust_powers(
     Ok(())
 }
 
-/// Public settle for seed-start when a lag CONFIRM deferred Time Warp end-turn.
-pub fn settle_time_warp_end_turn_if_ready_public(state: &mut CombatState) -> SimResult<()> {
-    settle_time_warp_end_turn_if_ready(state)
-}
-
 /// Drain a leftover `EndTurnAction` after CommunicationMod rejects a PLAY.
 ///
 /// Colosseum fight-two opening `END` and Nilry's Codex SKIP can publish a
 /// ready hand while the action manager still has EndTurn queued. The next
 /// PLAY errors; later STATE polls show the discarded hand, then the next
 /// turn (FIDL01505 / FIDL01772).
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn settle_queued_end_turn_discard_after_rejected_command(
     state: &mut CombatState,
 ) -> SimResult<()> {
@@ -4775,6 +4775,7 @@ pub fn settle_queued_end_turn_discard_after_rejected_command(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 fn settle_queued_end_turn_discard_in_place(state: &mut CombatState) -> SimResult<()> {
     if state.decision.is_some()
         && (state.opening_end_turn_pending || state.resume_end_turn_after_nilrys_codex)
@@ -4819,6 +4820,7 @@ fn settle_queued_end_turn_discard_in_place(state: &mut CombatState) -> SimResult
 /// Resolve the target's observable pre-monster portion of a forced Time Warp
 /// END. The game can publish after hand discard while the queued monster turn
 /// is still pending; the next explicit END resumes from this marker.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn settle_time_warp_pre_discard_if_ready_public(state: &mut CombatState) -> SimResult<()> {
     if state.time_warp_end_turn
         && !state.time_warp_end_turn_pre_discard_settled
@@ -5603,6 +5605,7 @@ fn move_delayed_played_source(
     Ok(Some(destination))
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn close_discovery_card_reward_source(state: &mut CombatState) -> SimResult<()> {
     let (source, force_exhaust) = {
         let Some(CombatDecisionState::DiscoveryCardReward {
@@ -5616,13 +5619,6 @@ pub fn close_discovery_card_reward_source(state: &mut CombatState) -> SimResult<
         (source_card.take(), *source_card_force_exhaust)
     };
     close_discovery_source_card_with_force_exhaust(state, source, force_exhaust)
-}
-
-pub fn close_discovery_source_card(
-    state: &mut CombatState,
-    source: Option<CardInstance>,
-) -> SimResult<()> {
-    close_discovery_source_card_with_force_exhaust(state, source, false)
 }
 
 pub fn close_discovery_source_card_with_force_exhaust(
@@ -6617,11 +6613,13 @@ fn exhaust_select_visible_hand_indices(state: &CombatState) -> Vec<usize> {
         .collect()
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn confirm_exhaust_select(state: &mut CombatState) -> SimResult<()> {
     confirm_exhaust_select_with_time_warp_policy(state, true)
 }
 
 /// Like [`confirm_exhaust_select`], with optional Time Warp end-turn settle.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn confirm_exhaust_select_with_time_warp_policy(
     state: &mut CombatState,
     settle_time_warp: bool,

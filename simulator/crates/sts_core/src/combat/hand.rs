@@ -52,6 +52,7 @@ pub(crate) fn resolve_end_of_turn_hand_with_queued_autoplay(
 }
 
 /// Publish hand settlement without executing addToBot block/draw/card actions.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) fn resolve_end_of_turn_hand_with_deferred_callbacks(
     state: &mut CombatState,
 ) -> SimResult<EndOfTurnHandResolution> {

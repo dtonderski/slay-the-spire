@@ -416,11 +416,6 @@ fn require_hand_index(combat: &CombatState, index: usize) -> SimResult<()> {
     Ok(())
 }
 
-pub fn apply_hand_select_choice(run: &RunState, index: usize) -> SimResult<RunState> {
-    validate_hand_select_choice(run, index)?;
-    apply_validated_hand_select_choice_owned(run.clone(), index)
-}
-
 pub(crate) fn apply_validated_hand_select_choice_owned(
     mut next: RunState,
     index: usize,
@@ -428,11 +423,6 @@ pub(crate) fn apply_validated_hand_select_choice_owned(
     let combat = next.combat.as_mut().expect("validated combat");
     choose_hand_select(combat, index)?;
     Ok(next)
-}
-
-pub fn apply_hand_select_confirm(run: &RunState) -> SimResult<RunState> {
-    validate_hand_select_confirm(run)?;
-    apply_validated_hand_select_confirm_owned(run.clone())
 }
 
 pub(crate) fn apply_validated_hand_select_confirm_owned(mut next: RunState) -> SimResult<RunState> {
@@ -452,11 +442,6 @@ pub(crate) fn apply_validated_hand_select_confirm_owned(mut next: RunState) -> S
     settle_run_after_select_confirm(next, combat)
 }
 
-pub fn apply_hand_select_confirm_without_retrieval(run: &RunState) -> SimResult<RunState> {
-    validate_hand_select_confirm(run)?;
-    apply_validated_hand_select_confirm_without_retrieval_owned(run.clone())
-}
-
 pub(crate) fn apply_validated_hand_select_confirm_without_retrieval_owned(
     mut next: RunState,
 ) -> SimResult<RunState> {
@@ -474,11 +459,6 @@ pub(crate) fn apply_validated_hand_select_confirm_without_retrieval_owned(
         exhaust_count.saturating_sub(handled_dead_branch_count),
     )?;
     settle_run_after_select_confirm(next, combat)
-}
-
-pub fn apply_draw_select_choice(run: &RunState, index: usize) -> SimResult<RunState> {
-    validate_draw_select_choice(run, index)?;
-    apply_validated_draw_select_choice_owned(run.clone(), index)
 }
 
 pub(crate) fn apply_validated_draw_select_choice_owned(
@@ -511,11 +491,6 @@ pub(crate) fn apply_validated_draw_select_choice_owned(
     settle_run_after_select_confirm(next, combat)
 }
 
-pub fn apply_draw_select_confirm(run: &RunState) -> SimResult<RunState> {
-    validate_draw_select_confirm(run)?;
-    apply_validated_draw_select_confirm_owned(run.clone())
-}
-
 pub(crate) fn apply_validated_draw_select_confirm_owned(mut next: RunState) -> SimResult<RunState> {
     let mut combat = next.combat.as_ref().expect("validated combat").clone();
     let exhaust_before = combat.piles.exhaust_pile.len();
@@ -533,6 +508,7 @@ pub(crate) fn apply_validated_draw_select_confirm_owned(mut next: RunState) -> S
     settle_run_after_select_confirm(next, combat)
 }
 
+#[cfg(test)]
 pub fn apply_discard_select_choice(run: &RunState, index: usize) -> SimResult<RunState> {
     validate_discard_select_choice(run, index)?;
     apply_validated_discard_select_choice_owned(run.clone(), index)
@@ -578,6 +554,7 @@ pub(crate) fn apply_validated_discard_select_choice_owned(
     settle_run_after_select_confirm(next, combat)
 }
 
+#[cfg(test)]
 pub fn apply_discard_select_confirm(run: &RunState) -> SimResult<RunState> {
     validate_discard_select_confirm(run)?;
     apply_validated_discard_select_confirm_owned(run.clone())
@@ -603,6 +580,7 @@ pub(crate) fn apply_validated_discard_select_confirm_owned(
     settle_run_after_select_confirm(next, combat)
 }
 
+#[cfg(test)]
 pub fn apply_exhaust_select_choice(run: &RunState, index: usize) -> SimResult<RunState> {
     validate_exhaust_select_choice(run, index)?;
     apply_validated_exhaust_select_choice_owned(run.clone(), index)
@@ -639,6 +617,7 @@ pub(crate) fn apply_validated_exhaust_select_choice_owned(
     Ok(next)
 }
 
+#[cfg(test)]
 pub fn apply_exhaust_select_confirm(run: &RunState) -> SimResult<RunState> {
     validate_exhaust_select_confirm(run)?;
     apply_validated_exhaust_select_confirm_owned(run.clone())
@@ -666,28 +645,7 @@ pub(crate) fn apply_validated_exhaust_select_confirm_owned(
 
 /// Attach post-select combat and open rewards when selection settlement won.
 /// Both explicit CONFIRM and single-choice auto-confirm use this boundary.
-fn settle_run_after_select_confirm(
-    mut next: RunState,
-    mut combat: CombatState,
-) -> SimResult<RunState> {
-    if combat.decision.is_none()
-        && combat.monsters.iter().any(|monster| {
-            monster.alive && monster.content_id == crate::content::monsters::CORRUPT_HEART_ID
-        })
-    {
-        let triggers = std::mem::take(&mut combat.pending_beat_of_death_triggers);
-        let amount = combat
-            .monsters
-            .iter()
-            .find(|monster| {
-                monster.alive && monster.content_id == crate::content::monsters::CORRUPT_HEART_ID
-            })
-            .map(|monster| monster.powers.beat_of_death)
-            .unwrap_or(0);
-        for _ in 0..triggers {
-            crate::combat::turn::deal_thorns_damage_to_player(&mut combat, amount)?;
-        }
-    }
+fn settle_run_after_select_confirm(mut next: RunState, combat: CombatState) -> SimResult<RunState> {
     next.store_rng_counter(RunRngStream::CardRandom, &combat.rng.card_random_rng);
     let won = combat.phase == CombatPhase::Won;
     next.combat = Some(combat);
@@ -778,6 +736,7 @@ fn settle_foreign_influence_source(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn apply_combat_card_reward_choice(run: &RunState, index: usize) -> SimResult<RunState> {
     validate_combat_card_reward_choice(run, index)?;
     apply_validated_combat_card_reward_choice_owned(run.clone(), index)
@@ -997,11 +956,6 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
     } else {
         resume_nilry_end_turn_if_idle_owned(next)
     }
-}
-
-pub fn apply_combat_card_reward_skip(run: &RunState) -> SimResult<RunState> {
-    validate_combat_card_reward_skip(run)?;
-    apply_validated_combat_card_reward_skip_owned(run.clone())
 }
 
 pub(crate) fn apply_validated_combat_card_reward_skip_owned(
@@ -1267,6 +1221,7 @@ fn blood_potion_heal(max_hp: i32, multiplier: i32) -> SimResult<i32> {
     i32::try_from(heal).map_err(|_| SimError::InvalidState("Blood Potion heal exceeds i32"))
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_potion_action(run: &RunState, action: RunAction) -> SimResult<RunState> {
     validate_potion_action(run, action)?;
     apply_validated_potion_action_owned(run.clone(), action)

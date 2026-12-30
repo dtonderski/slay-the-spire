@@ -16,8 +16,8 @@ use sts_env::{
 
 type Tables = BTreeMap<String, (usize, Py<PyBytes>)>;
 type Batch = (u32, Vec<String>, Tables, Vec<usize>);
-pub const NUMERIC_VERSION: u32 = 3;
-pub const ACTION_ROW_WIDTH: usize = 12;
+pub(crate) const NUMERIC_VERSION: u32 = 3;
+pub(crate) const ACTION_ROW_WIDTH: usize = 12;
 /// Fixed public kind order. Codes are vocabulary indices, not batch symbol positions.
 pub const ACTION_KINDS: &[&str] = &[
     "play_hand_slot",
@@ -800,8 +800,12 @@ mod tests {
 
     #[test]
     fn public_fixture_stasis_selection_and_dead_slots_keep_their_references() {
-        let mut env =
-            FairEnvironment::new_ironclad(sts_env::parse_seed("HUMAN1").unwrap(), 0).unwrap();
+        let mut env = FairEnvironment::new_ironclad_with_final_act(
+            sts_env::parse_seed("HUMAN1").unwrap(),
+            0,
+            false,
+        )
+        .unwrap();
         let mut decision = env.decision().unwrap();
         for _ in 0..100 {
             if matches!(decision.observation.screen, FairRunScreen::Combat(_)) {
@@ -851,7 +855,7 @@ mod tests {
         let mut environments = Vec::new();
         let mut decisions = Vec::new();
         for seed in 1..=12_u64 {
-            let mut env = FairEnvironment::new_ironclad(seed, 0).unwrap();
+            let mut env = FairEnvironment::new_ironclad_with_final_act(seed, 0, false).unwrap();
             let mut decision = env.decision().unwrap();
             for step in 0..steps {
                 decisions.push(decision.clone());

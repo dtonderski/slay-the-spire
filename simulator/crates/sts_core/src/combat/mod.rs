@@ -26,13 +26,15 @@ pub use state::{
     MonsterState, PlayerState, PotionCardRewardKind, SlimeSize, BASE_PLAYER_ENERGY,
 };
 pub use transition::{
-    add_generated_card_to_draw_pile_random_spot_public, apply_combat_action,
-    apply_combat_action_with_events, choose_draw_select, choose_exhaust_select, choose_hand_select,
-    close_discovery_source_card, close_discovery_source_card_with_force_exhaust,
+    add_generated_card_to_draw_pile_random_spot_public, apply_combat_action, choose_draw_select,
+    choose_exhaust_select, choose_hand_select, close_discovery_source_card_with_force_exhaust,
     confirm_draw_select, confirm_hand_select, confirm_hand_select_without_retrieval,
     draw_select_ui_to_draw_index, hand_select_ui_to_hand_index, open_gambling_chip_select,
-    settle_queued_end_turn_discard_after_rejected_command,
-    settle_time_warp_end_turn_if_ready_public, settle_time_warp_pre_discard_if_ready_public,
     CombatTransition,
+};
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use transition::{
+    apply_combat_action_with_events, settle_queued_end_turn_discard_after_rejected_command,
+    settle_time_warp_pre_discard_if_ready_public,
 };
 pub use turn::{end_player_turn, finish_monster_turn_after_player_revival, start_player_turn};

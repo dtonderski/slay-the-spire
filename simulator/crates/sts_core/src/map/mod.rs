@@ -190,6 +190,7 @@ pub fn apply_map_action(state: &MapRunState, action: MapAction) -> SimResult<Map
 }
 
 /// Seven-node act-1 fixture: combat start, branch, merge, rest, combat, boss.
+#[cfg(any(test, feature = "test-fixtures"))]
 #[must_use]
 fn milestone8_map() -> FixedMap {
     FixedMap {
@@ -240,6 +241,7 @@ fn milestone8_map() -> FixedMap {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 #[must_use]
 pub(crate) fn milestone8_fixture() -> MapRunState {
     MapRunState {
@@ -251,12 +253,6 @@ pub(crate) fn milestone8_fixture() -> MapRunState {
 }
 
 pub use target::{
-    city_room_kinds_on_path, exordium_room_kinds_on_path, generate_city_fixed_map,
-    generate_city_map_choices_after_path, generate_city_map_topology, generate_exordium_fixed_map,
-    generate_exordium_map_choices_after_path, generate_exordium_map_topology,
-    generate_target_fixed_map, generate_target_map_choices_after_path,
-    generate_target_map_topology, target_room_kinds_on_path, CityMapChoiceStep, CityMapTopology,
-    ExordiumFixedRoomRow, ExordiumMapChoiceStep, ExordiumMapTopology, TargetAssignedRoom,
-    TargetFixedRoomRow, TargetMapAct, TargetMapChild, TargetMapChoiceStep, TargetMapTopology,
-    TargetRoomTypeCounts,
+    generate_target_map_topology, TargetAssignedRoom, TargetMapAct, TargetMapChild,
+    TargetMapTopology, TargetRoomTypeCounts,
 };

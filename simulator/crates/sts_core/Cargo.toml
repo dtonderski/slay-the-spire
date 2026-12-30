@@ -7,10 +7,12 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+test-fixtures = []
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 
-[[bench]]
-name = "lean_hotspots"
-harness = false
+[dev-dependencies]
+serde_json = "1.0"
+sts_core = { path = ".", features = ["test-fixtures"] }

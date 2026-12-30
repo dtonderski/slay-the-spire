@@ -15,3 +15,6 @@ path = "src/bin/sts_verify.rs"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sts_core = { path = "../sts_core" }
+
+[dev-dependencies]
+sts_core = { path = "../sts_core", features = ["test-fixtures"] }

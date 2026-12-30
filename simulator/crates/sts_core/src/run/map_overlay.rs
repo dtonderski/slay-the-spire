@@ -87,7 +87,6 @@ pub(crate) fn validate_suspended_room(run: &RunState) -> SimResult<()> {
 mod tests {
     use super::*;
     use crate::run::{CardRewardFlow, RewardContinuation};
-    use crate::snapshot::{restore_run_snapshot_json, Snapshot, SNAPSHOT_SCHEMA_VERSION};
     use crate::{
         adapter_internals::{
             apply_run_action, apply_run_decision_action, legal_run_decision_actions,
@@ -159,20 +158,17 @@ mod tests {
     fn snapshot_restore_preserves_suspended_owner_and_future_actions() {
         let run = reward_owner();
         let map = apply_run_action(&run, RunAction::Proceed).unwrap();
-        let snapshot = Snapshot {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            state: map.clone(),
-        };
-        let json = snapshot.canonical_json().unwrap();
-        let restored = restore_run_snapshot_json(&json).unwrap();
-        assert_eq!(snapshot.hash().unwrap(), restored.hash().unwrap());
+        let json = serde_json::to_string(&map).unwrap();
+        let restored: RunState = serde_json::from_str(&json).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(json, serde_json::to_string(&restored).unwrap());
         assert_eq!(
             legal_run_decision_actions(&map).unwrap(),
-            legal_run_decision_actions(&restored.state).unwrap()
+            legal_run_decision_actions(&restored).unwrap()
         );
         assert_eq!(
             apply_run_decision_action(&map, RunDecisionAction::MapReturn).unwrap(),
-            apply_run_decision_action(&restored.state, RunDecisionAction::MapReturn).unwrap()
+            apply_run_decision_action(&restored, RunDecisionAction::MapReturn).unwrap()
         );
     }
 

@@ -55,6 +55,7 @@ impl DrawPilePublicKnowledge {
         self.sort();
     }
 
+    #[cfg(test)]
     pub fn insert_known_prefix(&mut self, card_ids: &[CardId]) {
         for card_id in card_ids {
             self.forget_card(*card_id);

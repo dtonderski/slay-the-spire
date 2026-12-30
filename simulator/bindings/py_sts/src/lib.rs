@@ -8,7 +8,7 @@ mod vocabulary;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use pyo3::IntoPyObjectExt;
@@ -18,65 +18,18 @@ use sts_env::{
     FairRunOutcome, FairRunScreen, PublicChoice, PublicChoiceRequest,
 };
 
-#[pyclass(name = "Record", frozen)]
-#[derive(Clone)]
-pub struct PyRecord {
-    fields: Map<String, Value>,
-}
-
-#[pymethods]
-impl PyRecord {
-    fn __getattr__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
-        self.fields
-            .get(name)
-            .cloned()
-            .ok_or_else(|| PyAttributeError::new_err(name.to_owned()))
-            .and_then(|value| value_to_python(py, value))
-    }
-
-    fn __repr__(&self) -> String {
-        let names = self.fields.keys().cloned().collect::<Vec<_>>().join(", ");
-        format!("Record({names})")
-    }
-
-    fn _to_mapping(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        json_to_mapping(py, Value::Object(self.fields.clone()))
-    }
-}
-
 #[pyclass(name = "Observation", frozen)]
 #[derive(Clone)]
 pub struct PyObservation {
     schema_version: u32,
     phase: String,
     kind: String,
-    context: PyRecord,
-    screen: Option<PyRecord>,
+    context: Map<String, Value>,
+    screen: Option<Map<String, Value>>,
 }
 
 #[pymethods]
 impl PyObservation {
-    #[getter]
-    fn schema_version(&self) -> u32 {
-        self.schema_version
-    }
-    #[getter]
-    fn phase(&self) -> &str {
-        &self.phase
-    }
-    #[getter]
-    fn kind(&self) -> &str {
-        &self.kind
-    }
-    #[getter]
-    fn context(&self) -> PyRecord {
-        self.context.clone()
-    }
-    #[getter]
-    fn screen(&self) -> Option<PyRecord> {
-        self.screen.clone()
-    }
-
     fn _to_mapping(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.clone().into_mapping(py)
     }
@@ -89,13 +42,10 @@ impl PyObservation {
         dict.set_item("schema_version", self.schema_version)?;
         dict.set_item("phase", self.phase.as_str())?;
         dict.set_item("kind", self.kind.as_str())?;
-        dict.set_item(
-            "context",
-            json_to_mapping(py, Value::Object(self.context.fields))?,
-        )?;
+        dict.set_item("context", json_to_mapping(py, Value::Object(self.context))?)?;
         match self.screen {
             Some(screen) => {
-                dict.set_item("screen", json_to_mapping(py, Value::Object(screen.fields))?)?;
+                dict.set_item("screen", json_to_mapping(py, Value::Object(screen))?)?;
             }
             None => dict.set_item("screen", py.None())?,
         }
@@ -268,15 +218,6 @@ impl PyState {
         Ok(Self { env })
     }
 
-    fn synthetic_combat_root(&self, hp: i32) -> PyResult<Self> {
-        Ok(Self {
-            env: self
-                .env
-                .synthetic_combat_root(hp)
-                .map_err(|error| PyValueError::new_err(error.to_string()))?,
-        })
-    }
-
     fn synthetic_rest_root(&self, hp: i32) -> PyResult<Self> {
         Ok(Self {
             env: self
@@ -305,19 +246,6 @@ impl PyState {
     /// Public context HP, without building a typed observation.
     fn player_hp(&self) -> i32 {
         self.env.public_player_hp()
-    }
-
-    fn legal_actions(&self) -> PyResult<Vec<PyAction>> {
-        let revision = self.env.revision();
-        self.env
-            .legal_choices()
-            .map_err(public_runtime_error)
-            .map(|choices| {
-                choices
-                    .into_iter()
-                    .map(|choice| py_action(choice, revision))
-                    .collect()
-            })
     }
 
     fn decision(&self) -> PyResult<PyDecision> {
@@ -397,17 +325,12 @@ impl PyState {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(numeric::action_kind_vocabulary, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        vocabulary::content_vocabulary_version,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(numeric::numeric_decisions, module)?)?;
     module.add_function(wrap_pyfunction!(numeric::numeric_steps, module)?)?;
     module.add_class::<PyState>()?;
     module.add_class::<PyAction>()?;
     module.add_class::<PyDecision>()?;
     module.add_class::<PyObservation>()?;
-    module.add_class::<PyRecord>()?;
     Ok(())
 }
 
@@ -432,16 +355,16 @@ fn py_observation(observation: FairRunObservation) -> PyResult<PyObservation> {
         .ok_or_else(|| PyRuntimeError::new_err("invalid fair observation phase"))?;
     let kind = observation.screen.kind().to_owned();
     let context =
-        value_to_record(serde_json::to_value(observation.context).map_err(public_runtime_error)?)?;
+        value_to_map(serde_json::to_value(observation.context).map_err(public_runtime_error)?)?;
     let screen = match observation.screen {
-        FairRunScreen::Combat(value) => some_record(value)?,
-        FairRunScreen::Map(value) => some_record(value)?,
-        FairRunScreen::Event(value) => some_record(value)?,
-        FairRunScreen::Reward(value) => some_record(value)?,
-        FairRunScreen::Treasure(value) => some_record(value)?,
-        FairRunScreen::Rest(value) => some_record(value)?,
-        FairRunScreen::Shop(value) => some_record(value)?,
-        FairRunScreen::Grid(value) => some_record(value)?,
+        FairRunScreen::Combat(value) => some_map(value)?,
+        FairRunScreen::Map(value) => some_map(value)?,
+        FairRunScreen::Event(value) => some_map(value)?,
+        FairRunScreen::Reward(value) => some_map(value)?,
+        FairRunScreen::Treasure(value) => some_map(value)?,
+        FairRunScreen::Rest(value) => some_map(value)?,
+        FairRunScreen::Shop(value) => some_map(value)?,
+        FairRunScreen::Grid(value) => some_map(value)?,
         FairRunScreen::Idle | FairRunScreen::Complete => None,
     };
     Ok(PyObservation {
@@ -509,34 +432,17 @@ fn public_runtime_error(error: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
 }
 
-fn some_record<T: serde::Serialize>(value: T) -> PyResult<Option<PyRecord>> {
+fn some_map<T: serde::Serialize>(value: T) -> PyResult<Option<Map<String, Value>>> {
     serde_json::to_value(value)
         .map_err(public_runtime_error)
-        .and_then(value_to_record)
+        .and_then(value_to_map)
         .map(Some)
 }
 
-fn value_to_record(value: Value) -> PyResult<PyRecord> {
+fn value_to_map(value: Value) -> PyResult<Map<String, Value>> {
     match value {
-        Value::Object(fields) => Ok(PyRecord { fields }),
+        Value::Object(fields) => Ok(fields),
         _ => Err(PyRuntimeError::new_err("expected a typed record")),
-    }
-}
-
-fn value_to_python(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
-    match value {
-        Value::Null => Ok(py.None()),
-        Value::Bool(value) => value.into_py_any(py),
-        Value::Number(value) => number_to_python(py, value),
-        Value::String(value) => value.into_py_any(py),
-        Value::Array(values) => {
-            let values = values
-                .into_iter()
-                .map(|value| value_to_python(py, value))
-                .collect::<PyResult<Vec<_>>>()?;
-            Ok(PyTuple::new(py, values)?.into_any().unbind())
-        }
-        Value::Object(fields) => Py::new(py, PyRecord { fields }).map(|value| value.into_any()),
     }
 }
 

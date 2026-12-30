@@ -95,26 +95,11 @@ impl TargetMapAct {
 pub struct TargetMapTopology {
     pub first_row_choices: Vec<i32>,
     pub first_row_room_kind: RoomKind,
-    pub fixed_room_rows: Vec<TargetFixedRoomRow>,
     pub room_type_counts: TargetRoomTypeCounts,
     pub pre_shuffle_room_list: Vec<RoomKind>,
     pub shuffled_room_list: Vec<RoomKind>,
     pub assigned_rooms: Vec<TargetAssignedRoom>,
-    pub map_rng_counter: u32,
     pub(crate) map_rng: StsRng,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TargetMapChoiceStep {
-    pub floor: usize,
-    pub x: i32,
-    pub next_choices: Vec<i32>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TargetFixedRoomRow {
-    pub row: usize,
-    pub room_kind: RoomKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,15 +127,6 @@ pub struct TargetMapChild {
     pub x: i32,
 }
 
-pub type ExordiumMapTopology = TargetMapTopology;
-pub type ExordiumMapChoiceStep = TargetMapChoiceStep;
-pub type ExordiumFixedRoomRow = TargetFixedRoomRow;
-pub type ExordiumRoomTypeCounts = TargetRoomTypeCounts;
-pub type ExordiumAssignedRoom = TargetAssignedRoom;
-pub type ExordiumMapChild = TargetMapChild;
-pub type CityMapTopology = TargetMapTopology;
-pub type CityMapChoiceStep = TargetMapChoiceStep;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TopologyNode {
     x: i32,
@@ -169,37 +145,12 @@ struct TopologyEdge {
 }
 
 #[must_use]
-pub fn generate_exordium_map_topology(seed: i64) -> ExordiumMapTopology {
-    generate_target_map_topology(seed, TargetMapAct::Exordium)
-}
-
-#[must_use]
-pub fn generate_city_map_topology(seed: i64) -> CityMapTopology {
-    generate_target_map_topology(seed, TargetMapAct::City)
-}
-
-#[must_use]
 pub fn generate_target_map_topology(seed: i64, act: TargetMapAct) -> TargetMapTopology {
     let config = act.config();
     let mut generator = TargetMapGenerator::new(seed + config.seed_offset, config);
     generator.create_paths(config.paths);
     generator.filter_redundant_edges_from_first_row();
     generator.topology()
-}
-
-#[must_use]
-pub fn generate_exordium_fixed_map(seed: i64) -> MapRunState {
-    generate_target_fixed_map(seed, TargetMapAct::Exordium)
-}
-
-#[must_use]
-pub fn generate_city_fixed_map(seed: i64) -> MapRunState {
-    generate_target_fixed_map(seed, TargetMapAct::City)
-}
-
-#[must_use]
-pub fn generate_target_fixed_map(seed: i64, act: TargetMapAct) -> MapRunState {
-    generate_target_fixed_map_with_rng(seed, act).0
 }
 
 pub(crate) fn generate_target_fixed_map_with_rng(
@@ -258,61 +209,6 @@ pub(crate) fn generate_target_fixed_map_with_rng(
         },
         map_rng,
     )
-}
-
-#[must_use]
-pub fn generate_exordium_map_choices_after_path(
-    seed: i64,
-    path_xs: &[i32],
-) -> Vec<ExordiumMapChoiceStep> {
-    generate_target_map_choices_after_path(seed, TargetMapAct::Exordium, path_xs)
-}
-
-#[must_use]
-pub fn generate_city_map_choices_after_path(seed: i64, path_xs: &[i32]) -> Vec<CityMapChoiceStep> {
-    generate_target_map_choices_after_path(seed, TargetMapAct::City, path_xs)
-}
-
-#[must_use]
-pub fn generate_target_map_choices_after_path(
-    seed: i64,
-    act: TargetMapAct,
-    path_xs: &[i32],
-) -> Vec<TargetMapChoiceStep> {
-    let config = act.config();
-    let mut generator = TargetMapGenerator::new(seed + config.seed_offset, config);
-    generator.create_paths(config.paths);
-    generator.filter_redundant_edges_from_first_row();
-    generator.choices_after_path(path_xs)
-}
-
-/// Returns the room kind assigned to each node along a captured Exordium path prefix.
-#[must_use]
-pub fn exordium_room_kinds_on_path(seed: i64, path_xs: &[i32]) -> Vec<RoomKind> {
-    target_room_kinds_on_path(seed, TargetMapAct::Exordium, path_xs)
-}
-
-/// Returns the room kind assigned to each node along a captured City path prefix.
-#[must_use]
-pub fn city_room_kinds_on_path(seed: i64, path_xs: &[i32]) -> Vec<RoomKind> {
-    target_room_kinds_on_path(seed, TargetMapAct::City, path_xs)
-}
-
-#[must_use]
-pub fn target_room_kinds_on_path(seed: i64, act: TargetMapAct, path_xs: &[i32]) -> Vec<RoomKind> {
-    use crate::map::{apply_map_action, MapAction};
-
-    let config = act.config();
-    let mut state = generate_target_fixed_map(seed, act);
-    let mut kinds = Vec::with_capacity(path_xs.len());
-    for (row, x) in path_xs.iter().copied().enumerate() {
-        let node_id = target_map_node_id(config, row, x);
-        let room_kind = state.map.node(node_id).expect("path node exists").room_kind;
-        kinds.push(room_kind);
-        state = apply_map_action(&state, MapAction::ChooseNode { node_id })
-            .expect("path node is reachable");
-    }
-    kinds
 }
 
 struct TargetMapGenerator {
@@ -577,12 +473,10 @@ impl TargetMapGenerator {
         TargetMapTopology {
             first_row_choices,
             first_row_room_kind: self.config.first_row_room_kind,
-            fixed_room_rows: target_fixed_room_rows(self.config),
             room_type_counts,
             pre_shuffle_room_list,
             shuffled_room_list: shuffled_room_list_report,
             assigned_rooms,
-            map_rng_counter: self.rng.counter(),
             map_rng: self.rng,
         }
     }
@@ -632,26 +526,6 @@ impl TargetMapGenerator {
                     .filter(|node| node.has_edges() && node.room_kind.is_none())
             })
             .count()
-    }
-
-    fn choices_after_path(&self, path_xs: &[i32]) -> Vec<TargetMapChoiceStep> {
-        let mut steps = Vec::with_capacity(path_xs.len());
-        for (floor, x) in path_xs.iter().copied().enumerate() {
-            let Some(node) = self
-                .grid
-                .get(floor)
-                .and_then(|row| row.iter().find(|node| node.x == x))
-            else {
-                break;
-            };
-            let next_choices = node.edges.iter().map(|edge| edge.dst_x).collect();
-            steps.push(TargetMapChoiceStep {
-                floor: floor + 1,
-                x,
-                next_choices,
-            });
-        }
-        steps
     }
 
     fn rand_range(&mut self, min_inclusive: i32, max_inclusive: i32) -> i32 {
@@ -818,23 +692,6 @@ impl TopologyNode {
 
 fn java_round(value: f32) -> usize {
     value.round() as usize
-}
-
-fn target_fixed_room_rows(config: TargetMapConfig) -> Vec<TargetFixedRoomRow> {
-    vec![
-        TargetFixedRoomRow {
-            row: 0,
-            room_kind: config.first_row_room_kind,
-        },
-        TargetFixedRoomRow {
-            row: 8,
-            room_kind: RoomKind::Treasure,
-        },
-        TargetFixedRoomRow {
-            row: config.rows - 1,
-            room_kind: RoomKind::Rest,
-        },
-    ]
 }
 
 fn pre_shuffle_room_list(counts: TargetRoomTypeCounts) -> Vec<RoomKind> {

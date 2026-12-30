@@ -11,7 +11,7 @@ from unittest.mock import patch
 import torch
 from run_training.collector import task_result
 from run_training.contracts import PolicyAction
-from run_training.model import HealthMacroModel, MacroModel, encode
+from run_training.model import MacroModel, encode
 from run_training.rewards import succeeded, terminal_parts
 from run_training.roots import (
     ROOT_PROTOCOL,
@@ -47,14 +47,11 @@ class RootCurriculumTests(unittest.TestCase):
         path.write_text(json.dumps(manifest))
         return RootBank(path, final_act=True)
 
-    def test_every_current_prefix_and_obsolete_preview_rejection(self):
+    def test_every_current_prefix(self):
         for case in self.cases:
             state, _, _ = reconstruct(FIXTURES / case["journal"], case["stop_step"])
             self.assertEqual(state.observation().context.floor, 15)
             self.assertEqual(state.observation().kind, "rest")
-        legacy = json.loads((FIXTURES / "metadata.json").read_text())[1]
-        with self.assertRaisesRegex(ValueError, "action index unavailable"):
-            reconstruct(FIXTURES / legacy["journal"], legacy["stop_step"])
 
     def test_split_by_source_seed_and_journal_integrity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -168,27 +165,10 @@ class RootCurriculumTests(unittest.TestCase):
         high = encode(high_ob, actions, previous=previous)
         self.assertNotEqual(low.health, high.health)
         self.assertEqual(low.candidates, high.candidates)
-        model = HealthMacroModel(8)
         base = MacroModel(8)
-        for m in (model, base):
-            logits, value = m(low)
-            torch.testing.assert_close(logits, torch.zeros_like(logits), atol=0, rtol=0)
-            self.assertEqual(float(value.detach()), 0)
-        # Explicit path can express HP sensitivity without changing hashed features.
-        with torch.no_grad():
-            first, last = model.health_value[0], model.health_value[-1]
-            assert isinstance(first, torch.nn.Linear) and isinstance(
-                last, torch.nn.Linear
-            )
-            first.weight.zero_()
-            first.bias.zero_()
-            first.weight[0, 0] = 1
-            last.weight.zero_()
-            last.bias.zero_()
-            last.weight[0, 0] = 1
-        self.assertGreater(
-            float(model(high)[1].detach()), float(model(low)[1].detach())
-        )
+        logits, value = base(low)
+        torch.testing.assert_close(logits, torch.zeros_like(logits), atol=0, rtol=0)
+        self.assertEqual(float(value.detach()), 0)
 
 
 if __name__ == "__main__":

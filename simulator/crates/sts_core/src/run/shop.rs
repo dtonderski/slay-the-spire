@@ -70,10 +70,6 @@ fn default_shop_remove_available() -> bool {
     true
 }
 
-pub fn shop_card_rarity_roll(rng: &mut StsRng, card_rarity_factor: i32) -> CardRarity {
-    roll_card_rarity_shop(rng, card_rarity_factor)
-}
-
 pub fn shop_relic_tier_roll(rng: &mut StsRng) -> RelicTier {
     let roll = rng.random_int(99);
     if roll < 48 {
@@ -137,6 +133,7 @@ fn potion_price(potion: Potion, merchant_rng: &mut StsRng) -> i32 {
     (potion_base_price(potion) as f32 * factor).round() as i32
 }
 
+#[cfg(test)]
 pub fn shop_remove_cost_for_run(run: &RunState) -> SimResult<i32> {
     shop_remove_cost_for_count(run, run.shop_remove_count)
 }
@@ -542,6 +539,7 @@ pub fn open_shop_merchant(run: &mut RunState) -> SimResult<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn enter_shop_screen(run: &mut RunState) -> SimResult<()> {
     open_shop_merchant(run)
 }
@@ -709,6 +707,7 @@ pub fn validate_shop_action(run: &RunState, action: RunAction) -> SimResult<()> 
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_shop_action(run: &RunState, action: RunAction) -> SimResult<RunState> {
     validate_shop_action(run, action)?;
     apply_validated_shop_action_owned(run.clone(), action)
@@ -992,16 +991,12 @@ mod tests {
         enter_shop_room(&mut run).unwrap();
         run.shop_merchant_open = true;
         let purchased = apply_shop_action(&run, RunAction::BuyShopPotion { slot: 0 }).unwrap();
-        let snapshot = crate::snapshot::Snapshot {
-            schema_version: crate::snapshot::SNAPSHOT_SCHEMA_VERSION,
-            state: purchased.clone(),
-        };
-        let restored =
-            crate::snapshot::restore_run_snapshot_json(&snapshot.canonical_json().unwrap())
-                .unwrap();
-        assert_eq!(restored.state, purchased);
+        let restored: RunState =
+            serde_json::from_str(&serde_json::to_string(&purchased).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored, purchased);
         assert_eq!(
-            apply_shop_action(&restored.state, RunAction::BuyShopPotion { slot: 1 }).unwrap(),
+            apply_shop_action(&restored, RunAction::BuyShopPotion { slot: 1 }).unwrap(),
             apply_shop_action(&purchased, RunAction::BuyShopPotion { slot: 1 }).unwrap()
         );
     }

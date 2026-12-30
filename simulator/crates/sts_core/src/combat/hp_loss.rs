@@ -100,7 +100,6 @@ pub(crate) fn apply_player_card_hp_loss_hooks_queued_follow_ups(
     )
 }
 
-#[allow(dead_code)]
 /// Reflected damage retains nominal HP-loss draws through the zero-HP frame.
 /// Draw-generated actions return to the owning card/action queue after revival.
 pub(crate) fn apply_reflected_hp_loss_hooks_with_revival(

@@ -9,16 +9,6 @@ const STRIKE_COUNT: usize = 5;
 const DEFEND_COUNT: usize = 4;
 const BASH_COUNT: usize = 1;
 
-/// Canonical Ironclad starter deck composition for ascension 0:
-/// 5 `Strike_R`, 4 `Defend_R`, 1 `Bash`.
-///
-/// Card instances receive stable sequential IDs in that order.
-/// Ascension 10+ adds one [ASCENDERS_BANE_ID].
-#[must_use]
-pub fn ironclad_starter_deck() -> Vec<CardInstance> {
-    ironclad_starter_deck_for_ascension(0)
-}
-
 #[must_use]
 pub fn ironclad_starter_deck_for_ascension(ascension: u8) -> Vec<CardInstance> {
     let mut deck = Vec::with_capacity(STRIKE_COUNT + DEFEND_COUNT + BASH_COUNT + 1);

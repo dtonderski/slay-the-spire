@@ -27,8 +27,6 @@ the existing combat loop. `--task run` dispatches to a separate implementation:
 - `restrictions.py`: declared policy eligibility for navigation commitments,
   optional visible Prismatic avoidance, direct smith and final card-reward
   closes; native legal choices remain unchanged.
-- `targets.py`: tested reference GAE for later nonterminal fragment bootstrapping;
-  **not used** by the initial completed-episode trainer.
 
 ## Bounded pilot
 
@@ -324,18 +322,10 @@ hash changes are allowed and parent checkpoint/native hashes are recorded. The
 optimizer, sampler and local iteration counters start fresh. This is not exact
 resume and does not restore simulator states or unfinished episodes.
 
-The current-map input uses hashed feature version **4** and health version **5**.
+The current-map input uses hashed feature version **4**.
 Earlier map-history checkpoints are not exact resumes or automatically compatible
-warm starts. For intentional **weights-only** transfer, use
-`--warm-start OLD.pt --adapt-legacy-map-checkpoint` (or the explicit
-`--warm-start-policy-only` option when also changing objectives). This narrowly accepts schema-8
-hashed v2 (including missing legacy encoder), explicitly tagged hashed v3, or
-health v3 into the corresponding schema-9 encoder. It preserves parameter values,
-not predictions, optimizer moments, sampler state or the former policy. All other
-architecture/reward/objective/frozen-combat checks remain enforced. The parent
-schema/feature adapter is recorded; unsupported combinations fail closed. Use a
-new run ID and a fresh training seed for this weights-only transfer so resetting
-the sampler does not repeat the old run's initial training sequence.
+warm starts. Use a new run ID and a fresh training seed when restarting on the
+current schema.
 
 Checkpoints commit before telemetry publishing, so a W&B connection failure cannot
 lose an already processed optimizer update. For a manual graceful stop, send
@@ -702,19 +692,9 @@ uv run --project rl --no-sync python rl/train.py --task run \
 `--root-eval-hp` values must yield distinct rounded-percent metric names; e.g.
 0.149 and 0.151 are rejected because both would write `root_hp_15`.
 
-Repeat with a new run ID and `--encoder health` for a matched ablation. Both use
-fresh weights, the same initialization seed, root/HP sampling and frozen combat;
-neither installs a healing heuristic or removes legal candidates. `health` adds
-zero-initialized-output ReLU residual paths using normalized public HP/max-HP for
-value and candidate scoring, bypassing the pooled tanh context. It adds parameters
-and explicit HP access, so it is a feature/architecture ablation, not proof about
-saturation alone. `health` is retained only as an opt-in research ablation for
-controlled critic/representation follow-ups, not as a recommended training recipe;
-the negative pilot below did not establish a benefit. `hashed` remains the default,
-ignores the extra health tuple and retains the original
-mathematical encoder. Feature version changes make old checkpoints incompatible
-with strict continuation. Existing natural-run checkpoints remain preserved;
-exact resume requires restoring their original source and matching native build.
+`hashed` remains the default encoder and ignores the extra health tuple.
+Existing natural-run checkpoints remain preserved; exact resume requires
+restoring their original source and matching native build.
 
 ### Token encoder
 
@@ -854,24 +834,13 @@ are not exact continuations; strict resume rejects them. The combat policy,
 complete legal-candidate coverage, macro feature encoder and loss normalization
 are unchanged. No heuristic healing/reward-collection overrides are installed.
 
-## Research utilities
-
-Historical investigation: [`../docs/run_level_training.md`](../docs/run_level_training.md).
-Its original measurements predate the merged API prerequisites and this trainer.
-`probe.py` and `replay.py` remain separate non-learning research utilities:
+## Tests
 
 ```bash
 PYTHONPATH=rl uv run --project rl --no-sync python -m unittest discover \
   -s rl/tests -p 'test_run_training_*.py' -q
-uv run --project simulator/python python rl/run_training/probe.py \
-  --mode natural --ascension 0 --style exercise --count 32 \
-  --out tmp/my-run-interface-probe
-PYTHONPATH=rl uv run --project simulator/python python -m run_training.replay \
-  tmp/my-run-interface-probe/case-0.jsonl
 ```
 
-Research probe journals and trainer journals have different formats; `replay.py`
-currently handles **probe** journals only and refuses native hash mismatch. Both
-are simulator diagnostics, **not real-game traces**. Unit tests, successful pilot
-updates and synthetic fixtures do not establish real-game parity or playing
-strength. The reviewed real-game corpus remains the gameplay regression evidence.
+Unit tests, successful pilot updates and synthetic fixtures do not establish
+real-game parity or playing strength. The reviewed real-game corpus remains the
+gameplay regression evidence.

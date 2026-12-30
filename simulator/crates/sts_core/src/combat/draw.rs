@@ -10,7 +10,7 @@ use crate::{
         },
     },
     ids::{ContentId, MonsterId},
-    rng::{JavaRng, StsRng},
+    rng::JavaRng,
     CardInstance, Relic, SimResult,
 };
 
@@ -40,90 +40,6 @@ impl DrawFollowUp {
             Self::LoseEnergy { amount } => InternalAction::LoseEnergy { amount },
         }
     }
-}
-
-pub fn draw_cards_with_sts_rng(
-    state: &mut CombatState,
-    count: usize,
-    rng: &mut StsRng,
-) -> SimResult<()> {
-    let mut next = state.clone();
-    let mut next_rng = rng.clone();
-    let mut pending = std::collections::VecDeque::from(draw_cards_with_sts_rng_batch_deferred(
-        &mut next,
-        count,
-        &mut next_rng,
-    )?);
-    while let Some(follow_up) = pending.pop_front() {
-        match follow_up {
-            DrawFollowUp::DrawCards { count } => pending.extend(
-                draw_cards_with_sts_rng_batch_deferred(&mut next, count, &mut next_rng)?,
-            ),
-            DrawFollowUp::FireBreathingDamage { amount } => {
-                apply_fire_breathing_damage(&mut next, amount)?;
-            }
-            DrawFollowUp::GainBlockDirect { amount } => {
-                crate::combat::transition::apply_player_direct_block_gain(&mut next, amount)?;
-            }
-            DrawFollowUp::GainEnergy { amount } => {
-                next.player.energy =
-                    next.player
-                        .energy
-                        .checked_add(amount)
-                        .ok_or(crate::SimError::InvalidState(
-                            "combat integer addition overflows i32",
-                        ))?;
-            }
-            DrawFollowUp::LoseEnergy { amount } => {
-                next.player.energy = (next.player.energy - amount).max(0);
-            }
-        }
-    }
-    crate::content::monsters::resolve_deferred_guardian_mode_shifts(&mut next.monsters);
-    *state = next;
-    *rng = next_rng;
-    Ok(())
-}
-
-fn draw_cards_with_sts_rng_batch_deferred(
-    state: &mut CombatState,
-    count: usize,
-    rng: &mut StsRng,
-) -> SimResult<Vec<DrawFollowUp>> {
-    let mut deferred_follow_ups = Vec::new();
-    for _ in 0..count {
-        if state.piles.hand.len() >= MAX_HAND_SIZE {
-            break;
-        }
-        if state.piles.draw_pile.is_empty() {
-            // EmptyDeckShuffleAction no-ops when the battle is already ending
-            // (last enemy dead mid-card). DrawCardAction still runs for any
-            // cards already on the draw pile.
-            if !combat_has_living_monster(state) {
-                break;
-            }
-            deferred_follow_ups.extend(shuffle_follow_ups_from_actions(
-                shuffle_discard_into_draw_sts(state, rng)?,
-            )?);
-        }
-
-        if state.piles.draw_pile.is_empty() {
-            break;
-        }
-
-        if let Some(mut card) = draw_card_from_pile_top(state) {
-            let content_id = card.content_id;
-            let extra_draws = evolve_extra_draw_count(state, content_id);
-            apply_on_card_draw_cost_effects(state, &mut card)?;
-            state.piles.hand.push(card);
-            if content_id == VOID_ID {
-                // VoidCard.triggerWhenDrawn addToBot's LoseEnergyAction.
-                deferred_follow_ups.push(DrawFollowUp::LoseEnergy { amount: 1 });
-            }
-            deferred_follow_ups.extend(draw_follow_ups_for_card(state, content_id, extra_draws)?);
-        }
-    }
-    Ok(deferred_follow_ups)
 }
 
 /// Draw `count` cards, matching one target-game `DrawCardAction`.
@@ -575,21 +491,6 @@ fn shuffle_follow_ups_from_actions(actions: Vec<InternalAction>) -> SimResult<Ve
         .collect()
 }
 
-pub(crate) fn shuffle_discard_into_draw_sts(
-    state: &mut CombatState,
-    rng: &mut StsRng,
-) -> SimResult<Vec<InternalAction>> {
-    if state.piles.discard_pile.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    state.piles.draw_pile.append(&mut state.piles.discard_pile);
-    let shuffle_seed = rng.random_long();
-    JavaRng::new(shuffle_seed).collections_shuffle(&mut state.piles.draw_pile);
-    state.piles.invalidate_draw_order();
-    crate::relic::apply_shuffle_relics(state)
-}
-
 pub(crate) fn shuffle_discard_into_draw_with_combat_rng(
     state: &mut CombatState,
 ) -> SimResult<Vec<InternalAction>> {
@@ -645,7 +546,7 @@ mod tests {
         card.temp_cost = Some(3);
         state.piles.hand.clear();
         state.piles.draw_pile = vec![card];
-        state.rng.card_random_rng = StsRng::new(3);
+        state.rng.card_random_rng = crate::rng::StsRng::new(3);
 
         draw_cards_with_combat_rng(&mut state, 1).expect("draw without Confusion");
 
@@ -660,7 +561,7 @@ mod tests {
         let mut state = CombatState::initial_fixture();
         state.player.powers.confusion = 1;
         state.player.powers.corruption = 1;
-        state.rng.card_random_rng = StsRng::new(1);
+        state.rng.card_random_rng = crate::rng::StsRng::new(1);
         let mut havoc = CardInstance::new(CardId::new(1), crate::content::cards::HAVOC_ID);
         apply_on_card_draw_cost_effects(&mut state, &mut havoc).expect("draw cost effects resolve");
         assert_eq!(havoc.temp_cost, Some(0));

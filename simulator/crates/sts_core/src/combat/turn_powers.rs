@@ -4,10 +4,7 @@ use crate::content::monsters::{
     awakened_one_is_half_dead, check_slime_boss_split, reduce_lagavulin_sleep_metallicize,
     wake_lagavulin_on_damage,
 };
-use crate::relic::{
-    apply_hand_drill_if_broke_block, heal_combat_player_with_relics,
-    heal_player_in_combat_with_relics, Relic,
-};
+use crate::relic::{apply_hand_drill_if_broke_block, heal_combat_player_with_relics, Relic};
 use crate::{MonsterId, SimError, SimResult};
 
 /// `DemonFormPower.atStartOfTurnPostDraw` applies Strength after the hand draw.
@@ -21,6 +18,7 @@ pub(crate) fn apply_demon_form_strength_post_draw(state: &mut CombatState) -> Si
     crate::combat::transition::gain_strength_power(state, amount)
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_end_of_player_turn_powers(state: &mut CombatState) -> SimResult<()> {
     apply_player_end_of_turn_powers_for_combat_state(state, true)?;
     apply_end_of_turn_constricted(state)?;
@@ -36,6 +34,7 @@ pub fn apply_end_of_player_turn_powers(state: &mut CombatState) -> SimResult<()>
     Ok(())
 }
 
+#[cfg(test)]
 pub fn apply_end_of_player_turn_powers_before_hand(state: &mut CombatState) -> SimResult<()> {
     let mut deferred = None;
     let _ = apply_end_of_player_turn_powers_before_hand_inner(state, &mut deferred, true)?;
@@ -176,40 +175,6 @@ pub(crate) fn apply_end_of_turn_constricted(state: &mut CombatState) -> SimResul
         state, hp_loss,
     )?;
     crate::combat::turn::revive_player_if_available(state)
-}
-
-pub fn apply_player_end_of_turn_powers(player: &mut PlayerState) {
-    apply_player_end_of_turn_powers_with_relics(player, &[]);
-}
-
-pub fn apply_player_end_of_turn_powers_with_relics(player: &mut PlayerState, relics: &[Relic]) {
-    if player.powers.ritual > 0 {
-        player.powers.strength += player.powers.ritual;
-    }
-    if player.powers.like_water > 0 && player.powers.calm > 0 && player.no_block_turns == 0 {
-        player.block += player.powers.like_water;
-    }
-    if player.powers.metallicize > 0 && player.no_block_turns == 0 {
-        player.block += player.powers.metallicize;
-    }
-    if player.powers.plated_armor > 0 && player.no_block_turns == 0 {
-        player.block += player.powers.plated_armor;
-    }
-    if player.powers.regen > 0 {
-        let max_hp = player.max_hp;
-        let regen = player.powers.regen;
-        heal_player_in_combat_with_relics(&mut player.hp, max_hp, regen, relics);
-        player.powers.regen -= 1;
-    }
-    if player.powers.frail > 0 {
-        player.powers.frail -= 1;
-    }
-    if player.powers.entangled > 0 {
-        player.powers.entangled = 0;
-    }
-    if player.powers.constricted > 0 {
-        player.hp = (player.hp - player.powers.constricted).max(0);
-    }
 }
 
 fn apply_end_of_turn_combust(
@@ -404,21 +369,6 @@ fn apply_end_of_monster_turn_powers_with_ritual(
     monster.powers.strength = strength;
     monster.block = block;
     Ok(())
-}
-
-pub fn monster_attack_damage(monster: &MonsterState, base: i32) -> SimResult<i32> {
-    let with_strength = base
-        .checked_add(monster.powers.strength)
-        .ok_or(SimError::InvalidState(
-            "monster attack damage arithmetic overflow",
-        ))?
-        .max(0);
-    if monster.powers.weak > 0 {
-        Ok(i32::try_from(i64::from(with_strength) * 3 / 4)
-            .map_err(|_| SimError::InvalidState("monster attack damage arithmetic overflow"))?)
-    } else {
-        Ok(with_strength)
-    }
 }
 
 /// Monster attack damage after monster Weak and player Vulnerable.

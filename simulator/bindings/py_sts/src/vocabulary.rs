@@ -4,9 +4,8 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use pyo3::prelude::*;
-
-pub const CONTENT_VOCABULARY_VERSION: u32 = 3;
+#[cfg(test)]
+const CONTENT_VOCABULARY_VERSION: u32 = 3;
 
 pub static CARD_KEYS: &[&str] = &[
     "AFTER_IMAGE",
@@ -914,11 +913,6 @@ pub fn selection_catalog_id(kind: Option<&str>) -> Option<i64> {
     }
 }
 
-#[pyfunction]
-pub fn content_vocabulary_version() -> u32 {
-    CONTENT_VOCABULARY_VERSION
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,7 +948,7 @@ mod tests {
             assert_eq!(card_id(key), Some(324 + index as i64));
         }
         assert_eq!(CARD_KEYS.len(), 334);
-        assert_eq!(content_vocabulary_version(), 3);
+        assert_eq!(CONTENT_VOCABULARY_VERSION, 3);
     }
 
     #[test]

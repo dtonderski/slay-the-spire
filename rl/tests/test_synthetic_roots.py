@@ -33,7 +33,7 @@ class SyntheticRootTests(unittest.TestCase):
                 ("boss", "boss", BOSSES),
             ):
                 floor = (act - 1) * 17 + (16 if kind == "boss" else 6)
-                specs.extend(EncounterSpec(floor, act, kind, pool, name) for name, _ in candidates[act - 1])
+                specs.extend(EncounterSpec(floor, act, kind, name) for name, _ in candidates[act - 1])
         specs += [sample_encounter(random.Random(0), floor) for floor in (54, 55)]
         for spec in specs:
             with self.subTest(encounter=spec.encounter):

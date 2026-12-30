@@ -56,13 +56,7 @@ coverage accounting and a repeated-failure stop guard. This remains experimental
 known simulator gaps can bias training toward supported paths. Start with a
 `--collect-only` pilot and see the run-training README before an overnight launch.
 
-The original investigation and measured findings are preserved in
-[`docs/run_level_training.md`](docs/run_level_training.md). Its design includes
-later numeric macro batching and stronger models not implemented by this baseline.
-
 ## Run
-
-Simulator-only combat explorer: [`combat_explorer/README.md`](combat_explorer/README.md).
 
 From `rl/`, with the local fitted distributions and frozen validation file available:
 

@@ -126,6 +126,7 @@ impl Potion {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn from_content_id(id: ContentId) -> Option<Self> {
         match id {
@@ -214,6 +215,7 @@ impl Potion {
         }
     }
 
+    #[cfg(test)]
     fn from_target_ordinal(ordinal: u8) -> Option<Self> {
         match ordinal {
             3 => Some(Potion::Ancient),
@@ -294,14 +296,6 @@ impl Potion {
                 | Potion::SneckoOil
                 | Potion::SmokeBomb
                 | Potion::Power
-        )
-    }
-
-    #[must_use]
-    pub fn uses_rng(self) -> bool {
-        matches!(
-            self,
-            Potion::EntropicBrew | Potion::DistilledChaos | Potion::SneckoOil
         )
     }
 }

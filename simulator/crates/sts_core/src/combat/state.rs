@@ -4,15 +4,11 @@ use crate::{
     combat::cost::validate_combat_card_cost_metadata,
     combat::pile_knowledge::DrawPilePublicKnowledge,
     content::cards::{
-        get_card_definition, validate_searing_blow_metadata, BASH_ID, COMBUST_DAMAGE,
-        COMBUST_PLUS_DAMAGE, DEFEND_R_ID, RAMPAGE_ID, RAMPAGE_PLUS_ID, STEAM_BARRIER_ANY_COLOR_ID,
-        STRIKE_R_ID, WINDMILL_STRIKE_ANY_COLOR_ID,
+        get_card_definition, validate_searing_blow_metadata, COMBUST_DAMAGE, COMBUST_PLUS_DAMAGE,
+        RAMPAGE_ID, RAMPAGE_PLUS_ID, STEAM_BARRIER_ANY_COLOR_ID, WINDMILL_STRIKE_ANY_COLOR_ID,
     },
-    content::character::IRONCLAD_A0_BASE_HP,
     content::monsters::{
-        get_monster_definition, is_unsupported_monster_intent, monster_state,
-        requires_rolled_attack_damage, CULTIST_A0, FIXED_SIMPLE_MONSTER, LAGAVULIN_A0,
-        RED_LOUSE_A0, RED_LOUSE_BITE_DAMAGE, SENTRY_A0,
+        get_monster_definition, is_unsupported_monster_intent, requires_rolled_attack_damage,
     },
     ids::{card_instance_id_is_supported, reserve_card_instance_id_range, CardId, MonsterId},
     potion::FAIRY_HEAL_PERCENT,
@@ -22,11 +18,20 @@ use crate::{
         INK_BOTTLE_THRESHOLD, NUNCHAKU_THRESHOLD, PEN_NIB_THRESHOLD,
     },
     rng::{rng_counter_is_supported, RngTraceStream, StsRng},
-    snapshot::{Snapshot, SNAPSHOT_SCHEMA_VERSION},
     ContentId, SimError, SimResult,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
+
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::{
+    content::cards::{BASH_ID, DEFEND_R_ID, STRIKE_R_ID},
+    content::character::IRONCLAD_A0_BASE_HP,
+    content::monsters::{
+        monster_state, CULTIST_A0, FIXED_SIMPLE_MONSTER, LAGAVULIN_A0, RED_LOUSE_A0,
+        RED_LOUSE_BITE_DAMAGE, SENTRY_A0,
+    },
+};
 
 pub const BASE_PLAYER_ENERGY: i32 = 3;
 
@@ -60,6 +65,7 @@ pub struct CombatRngState {
 
 impl CombatRngState {
     /// Explicit deterministic streams for fixtures and tests.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn deterministic_fixture(seed: i64) -> Self {
         Self {
@@ -259,10 +265,6 @@ pub struct CombatState {
     /// through END and is reclaimed by Fiend Fire's exhaust-all action.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pending_hidden_hand_card_exhausts_with_fiend_fire: bool,
-    /// Beat of Death callbacks held while a played card's selection screen is
-    /// still open. They settle when CONFIRM retrieves or closes that source.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub pending_beat_of_death_triggers: u32,
     /// Set when Nilry's Codex paused end-of-turn; resume discards + monster turn
     /// after the card-reward decision closes.
     ///
@@ -285,16 +287,6 @@ pub struct CombatState {
     /// multi-stage Codex choice does not drop the action queue.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub pending_nilrys_codex_potion_actions: VecDeque<InternalAction>,
-    /// Dead Branch cards held across the Nilry pause until post-discard hand rebuild.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_end_turn_dead_branch_cards: Vec<CardInstance>,
-    /// Dark Embrace draws deferred across the Nilry pause.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub pending_end_turn_dark_embrace_draws: usize,
-    /// Juggernaut damage queued by end-turn ethereal exhaust until monster
-    /// pre-turn block clearing has run.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_end_turn_juggernaut_damage: Vec<i32>,
     /// Time Eater ends the current player turn after the twelfth card resolves.
     #[serde(default, skip_serializing_if = "is_false")]
     pub time_warp_end_turn: bool,
@@ -316,11 +308,6 @@ pub struct CombatState {
     /// A clipped gain cannot be inverted by subtracting its nominal amount.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub time_warp_pre_gain_strength: Vec<(MonsterId, i32)>,
-    /// Feel No Pain / other end-turn exhaust block granted while leftover
-    /// EndTurn is still flushing. The first leftover STATE can publish the
-    /// discarded hand before that GainBlockAction (FIDL01727 step 821).
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub pending_end_turn_feel_no_pain_block: i32,
     /// Privileged hand-publication queue, not fair observation data. Generated
     /// cards stay authoritative here until their typed insertion executes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1037,6 +1024,7 @@ impl CombatState {
         }
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn toolbox_card_reward_choices(&self) -> Option<&[CardInstance]> {
         match self.decision.as_ref()? {
@@ -1045,6 +1033,7 @@ impl CombatState {
         }
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn discovery_card_reward_choices(&self) -> Option<&[CardInstance]> {
         match self.decision.as_ref()? {
@@ -1156,6 +1145,7 @@ impl CombatState {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn pending_hand_select_action_count(&self) -> usize {
         match &self.decision {
@@ -1221,6 +1211,7 @@ impl CombatState {
         ))
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn initial_fixture() -> Self {
         Self::from_entry_parts(
@@ -1325,26 +1316,22 @@ impl CombatState {
             writhing_mass_mega_debuff_triggered: false,
             pending_hidden_hand_card_until_end_turn: Vec::new(),
             pending_hidden_hand_card_exhausts_with_fiend_fire: false,
-            pending_beat_of_death_triggers: 0,
             resume_end_turn_after_nilrys_codex: false,
             nilrys_end_powers_pending: false,
             pending_nilrys_codex_draw_inserts: Vec::new(),
             pending_nilrys_codex_potion_actions: VecDeque::new(),
-            pending_end_turn_dead_branch_cards: Vec::new(),
-            pending_end_turn_dark_embrace_draws: 0,
-            pending_end_turn_juggernaut_damage: Vec::new(),
             time_warp_end_turn: false,
             time_warp_end_turn_pre_discard_settled: false,
             time_warp_end_powers_applied: false,
             time_warp_duplicate_monster_queue: false,
             time_warp_pre_gain_strength: Vec::new(),
-            pending_end_turn_feel_no_pain_block: 0,
             pending_end_turn_hand_resolution: None,
             time_warp_pending_monster_action: false,
             defer_time_warp_end_turn: false,
         }
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn cultist_fixture() -> Self {
         let mut state = Self::initial_fixture();
@@ -1352,6 +1339,7 @@ impl CombatState {
         state
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn red_louse_fixture() -> Self {
         let mut state = Self::initial_fixture();
@@ -1360,6 +1348,7 @@ impl CombatState {
         state
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn lagavulin_fixture() -> Self {
         let mut state = Self::initial_fixture();
@@ -1367,6 +1356,7 @@ impl CombatState {
         state
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn sentry_fixture() -> Self {
         let mut state = Self::initial_fixture();
@@ -1376,14 +1366,6 @@ impl CombatState {
             monster_state(&SENTRY_A0, MonsterId::new(3)),
         ];
         state
-    }
-
-    #[must_use]
-    pub fn snapshot(&self) -> Snapshot<Self> {
-        Snapshot {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            state: self.clone(),
-        }
     }
 
     pub fn validate_unique_card_piles(&self) -> SimResult<()> {

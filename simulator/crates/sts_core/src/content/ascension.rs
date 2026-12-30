@@ -14,6 +14,7 @@ impl AscensionConfig {
         }
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn elite_rooms_enabled(self) -> bool {
         self.level >= 1
@@ -54,6 +55,7 @@ impl AscensionConfig {
         }
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn double_boss(self) -> bool {
         self.level >= 20
@@ -62,10 +64,5 @@ impl AscensionConfig {
     #[must_use]
     pub fn scaled_enemy_hp(self, base_hp: i32) -> i32 {
         base_hp + base_hp * self.enemy_hp_bonus_percent() / 100
-    }
-
-    #[must_use]
-    pub fn scaled_attack_damage(self, base_damage: i32) -> i32 {
-        base_damage + self.normal_enemy_damage_bonus() + self.deadly_enemies_damage_bonus()
     }
 }

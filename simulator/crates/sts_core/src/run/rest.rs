@@ -153,6 +153,7 @@ pub fn validate_rest_action(run: &RunState, action: RestAction) -> SimResult<()>
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_rest_action(run: &RunState, action: RestAction) -> SimResult<RunState> {
     validate_rest_action(run, action)?;
     apply_validated_rest_action(run.clone(), action)
@@ -265,7 +266,6 @@ mod tests {
     use crate::{
         content::cards::{ANGER_ID, SEARING_BLOW_PLUS_ID},
         run::reward::{apply_run_action, roll_event_relic_reward, roll_reward_screen_relic},
-        snapshot::{restore_run_snapshot_json, Snapshot, SNAPSHOT_SCHEMA_VERSION},
         CardId, CardInstance, RoomKind, RunAction,
     };
 
@@ -315,16 +315,12 @@ mod tests {
             .as_ref()
             .is_some_and(RewardScreen::card_reward_is_active));
 
-        let snapshot = Snapshot {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            state: reward.clone(),
-        };
-        let json = snapshot.canonical_json().expect("snapshot serializes");
-        let restored = restore_run_snapshot_json(&json).expect("snapshot restores");
-        assert_eq!(restored, snapshot);
+        let json = serde_json::to_string(&reward).expect("snapshot serializes");
+        let restored: RunState = serde_json::from_str(&json).expect("snapshot restores");
+        restored.validate().expect("snapshot validates");
+        assert_eq!(restored, reward);
         assert_eq!(
             restored
-                .state
                 .reward
                 .as_ref()
                 .expect("restored Dream Catcher reward")

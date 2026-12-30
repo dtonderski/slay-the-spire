@@ -11,8 +11,6 @@ const ascensionInput = document.querySelector("#ascensionInput");
 const seedInput = document.querySelector("#seedInput");
 const startRun = document.querySelector("#startRun");
 
-let latest = null;
-
 async function api(path, options) {
   const response = await fetch(path, options);
   if (!response.ok) {
@@ -152,7 +150,6 @@ function renderPotions(state) {
 }
 
 function render(data) {
-  latest = data;
   const { summary, status } = data;
   renderRun(summary, status);
   renderChoices(summary);

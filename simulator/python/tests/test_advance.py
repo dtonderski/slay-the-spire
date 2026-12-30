@@ -17,7 +17,7 @@ class AdvanceTests(unittest.TestCase):
             # Deterministic, varied choices; both states take the same action index.
             index = turn % len(decision.actions)
             expected = stepped.step(decision.actions[index])
-            actual = advanced.advance(advanced.legal_actions()[index])
+            actual = advanced.advance(advanced.decision().actions[index])
             observation = expected.observation
             context = observation.context
             if observation.kind == "combat" and context.outcome == "ongoing":
