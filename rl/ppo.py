@@ -8,9 +8,9 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from collector import CollectedBatch, EpisodeResult, compute_mc_returns
-from combat_encoder import CombatRowRef, collate_combat_refs_host, merge_combat_batches
-from macro_encoder import MacroInput, merge_macro_batches, pack_macro_inputs
+from collector import CollectedBatch
+from combat_encoder import merge_combat_batches
+from macro_encoder import merge_macro_batches
 from models import CombatActor, CombatCritic, MacroActor, MacroCritic
 
 RATIO_CHECK_ATOL = 1e-3
@@ -197,7 +197,7 @@ def _update_domain(
 
 
 def ppo_update(
-    batch_or_episodes: list[EpisodeResult] | CollectedBatch,
+    batch: CollectedBatch,
     combat_actor: CombatActor,
     combat_critic: CombatCritic,
     macro_actor: MacroActor,
@@ -211,49 +211,18 @@ def ppo_update(
     device: torch.device,
 ) -> dict[str, float]:
     """Run causal MC return-to-go + PPO updates on all combat and macro steps of a complete batch."""
-    if isinstance(batch_or_episodes, CollectedBatch):
-        episodes = batch_or_episodes.episodes
-        if not episodes or any(ep.total_reward is None for ep in episodes):
-            raise ValueError("Whole-batch quarantine violated: incomplete/errored episode passed to ppo_update")
-        c_full = merge_combat_batches(batch_or_episodes.combat_chunks, device) if batch_or_episodes.combat_chunks else None
-        m_full = merge_macro_batches(batch_or_episodes.macro_chunks, device) if batch_or_episodes.macro_chunks else None
-        c_act, c_lp, c_ret = batch_or_episodes.combat_actions, batch_or_episodes.combat_log_probs, batch_or_episodes.combat_returns
-        m_act, m_lp, m_ret = batch_or_episodes.macro_actions, batch_or_episodes.macro_log_probs, batch_or_episodes.macro_returns
-    else:
-        episodes = batch_or_episodes
-        if not episodes or any(ep.total_reward is None for ep in episodes):
-            raise ValueError("Whole-batch quarantine violated: incomplete/errored episode passed to ppo_update")
-        c_rets, m_rets = compute_mc_returns(episodes)
-        c_refs: list[CombatRowRef] = []
-        c_acts: list[int] = []
-        c_lps: list[float] = []
-        m_inps: list[MacroInput] = []
-        m_acts: list[int] = []
-        m_lps: list[float] = []
-        for ep in episodes:
-            for st in ep.steps:
-                if st.owner == "combat":
-                    assert isinstance(st.sample, CombatRowRef)
-                    c_refs.append(st.sample)
-                    c_acts.append(st.action)
-                    c_lps.append(st.log_prob)
-                else:
-                    assert isinstance(st.sample, MacroInput)
-                    m_inps.append(st.sample)
-                    m_acts.append(st.action)
-                    m_lps.append(st.log_prob)
-        c_full = collate_combat_refs_host(c_refs).to_device(device) if c_refs else None
-        m_full = pack_macro_inputs(m_inps, device) if m_inps else None
-        c_act, c_lp, c_ret = np.asarray(c_acts, dtype=np.int64), np.asarray(c_lps, dtype=np.float32), np.asarray(c_rets, dtype=np.float32)
-        m_act, m_lp, m_ret = np.asarray(m_acts, dtype=np.int64), np.asarray(m_lps, dtype=np.float32), np.asarray(m_rets, dtype=np.float32)
+    if not batch.episodes or any(ep.total_reward is None for ep in batch.episodes):
+        raise ValueError("Whole-batch quarantine violated: incomplete/errored episode passed to ppo_update")
+    c_full = merge_combat_batches(batch.combat_chunks, device) if batch.combat_chunks else None
+    m_full = merge_macro_batches(batch.macro_chunks, device) if batch.macro_chunks else None
 
     c_metrics = (
         _update_domain(
             "combat",
             c_full,
-            c_act,
-            c_lp,
-            c_ret,
+            batch.combat_actions,
+            batch.combat_log_probs,
+            batch.combat_returns,
             combat_actor,
             combat_critic,
             combat_actor_opt,
@@ -272,9 +241,9 @@ def ppo_update(
         _update_domain(
             "macro",
             m_full,
-            m_act,
-            m_lp,
-            m_ret,
+            batch.macro_actions,
+            batch.macro_log_probs,
+            batch.macro_returns,
             macro_actor,
             macro_critic,
             macro_actor_opt,

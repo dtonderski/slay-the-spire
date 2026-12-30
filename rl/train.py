@@ -286,9 +286,7 @@ def main(argv: list[str] | None = None) -> None:
         else None
     )
 
-    def collect_batch(
-        seeds: list[str], pseeds: list[int], *, greedy: bool, record_steps: bool
-    ) -> list[EpisodeResult] | CollectedBatch:
+    def collect_batch(seeds: list[str], pseeds: list[int], *, greedy: bool, record_steps: bool) -> CollectedBatch:
         if pool is not None:
             return pool.collect(
                 seeds,
@@ -324,10 +322,9 @@ def main(argv: list[str] | None = None) -> None:
             def run_eval(iteration: int) -> float:
                 nonlocal best_key
                 t0 = time.monotonic()
-                res = collect_batch(
+                eps = collect_batch(
                     val_seeds, [100000 + i for i in range(len(val_seeds))], greedy=True, record_steps=False
-                )
-                eps = res.episodes if isinstance(res, CollectedBatch) else res
+                ).episodes
                 stats = summarize_episodes(eps, time.monotonic() - t0)
                 row = {
                     "kind": "eval",
@@ -407,7 +404,7 @@ def main(argv: list[str] | None = None) -> None:
 
                 t0 = time.monotonic()
                 collected = collect_batch(train_seeds, policy_seeds, greedy=False, record_steps=True)
-                eps = collected.episodes if isinstance(collected, CollectedBatch) else collected
+                eps = collected.episodes
                 coll_s = time.monotonic() - t0
                 ep_stats = summarize_episodes(eps, coll_s)
                 total_train_episodes += len(eps)

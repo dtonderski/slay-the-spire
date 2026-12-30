@@ -548,6 +548,7 @@ def _merge_host_chunks(
     """Generic merge of (wave_batch, dst_indices, src_indices) chunks into one host CombatBatch."""
     has_stasis = any(w.has_stasis for w, _, _ in sources)
     has_potion_act = any(w.has_potion_act for w, _, _ in sources)
+    max_e = max(w.e_ids.shape[1] for w, _, _ in sources)
     sample_w = sources[0][0]
     kw: dict[str, Any] = {}
     for name, lkey, fill in _TENSOR_SPECS:
@@ -557,7 +558,7 @@ def _merge_host_chunks(
             for w, dst, src in sources:
                 out[dst] = getattr(w, name)[src]
         else:
-            max_w = max(getattr(w, name).shape[1] for w, _, _ in sources) if (lkey != "stasis" or has_stasis) else 0
+            max_w = (max_e if has_stasis else 0) if lkey == "stasis" else max(getattr(w, name).shape[1] for w, _, _ in sources)
             ref = getattr(sample_w, name)
             shape = (total_n, max_w, *ref.shape[2:])
             out = np.full(shape, fill, dtype=ref.dtype) if fill else np.zeros(shape, dtype=ref.dtype)

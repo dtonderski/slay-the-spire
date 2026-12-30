@@ -185,7 +185,6 @@ class _EpisodeRunner:
     deck_size: int = 10
     upgrades: int = 0
     _last_deck: object = None
-    max_hp: int = 80
     room_kind: str = "combat"
     pending_reward: float = 0.0
     done: EpisodeResult | None = None
@@ -243,7 +242,6 @@ class _EpisodeRunner:
                 self._last_deck = ctx.deck
                 self.deck_size = len(ctx.deck)
                 self.upgrades = sum(1 for c in ctx.deck if c.upgrade_level > 0 or c.content_key.value.endswith("+"))
-            self.max_hp = max(1, ctx.player_max_hp)
         if self.in_combat and floor in (16, 33, 50, 55):
             self.room_kind = "boss"
         self.act, self.floor = act, floor
@@ -293,17 +291,14 @@ class _EpisodeRunner:
         while self.done is None:
             if self.update_public_progress_and_check_terminal(max_actions) or len(self.decision.actions) != 1:
                 return
-            self._apply_action(0, record_behavior=True)
+            self._apply_action(0)
 
-    def _apply_action(
-        self, legal_index: int, *, record_behavior: bool, p_smith: float | None = None, desc: PolicyAction | None = None
-    ) -> None:
+    def _apply_action(self, legal_index: int, *, p_smith: float | None = None, desc: PolicyAction | None = None) -> None:
         before = None if isinstance(self.decision, CombatStep) else self.decision.observation
         action = self.decision.actions[legal_index]
         if desc is None:
             desc = PolicyAction.from_action(action)
-        if record_behavior:
-            self._record_behavior(before, desc, p_smith=p_smith)
+        self._record_behavior(before, desc, p_smith=p_smith)
         try:
             nxt = self.state.advance(action)
         except (ValueError, RuntimeError) as exc:
@@ -407,7 +402,9 @@ def _advance_forced_combat_numeric(
             r.accepted += 1
             a0, a1 = int(nab[i]), int(nab[i + 1])
             if i in mset:
-                if r.accepted >= limit:
+                if a1 - a0 == 0:
+                    r._finish("error", None, error="Invalid terminal boundary: 0 combat actions")
+                elif r.accepted >= limit:
                     r._finish("cutoff", None, error=f"Action budget {limit} exhausted")
                 elif a1 - a0 == 1:
                     nxt_pending.append((r, int(nar[a0, ACTION_LEGAL_INDEX]), int(nar[a0, ACTION_REVISION]), int(nar[a0, ACTION_KIND])))
@@ -420,6 +417,59 @@ def _advance_forced_combat_numeric(
                     still_in_combat.append(r)
         pending = nxt_pending
     return still_in_combat
+
+
+@dataclass
+class CollectedBatch:
+    """Episode summaries plus host-collated combat/macro batches for PPO handoff."""
+
+    episodes: list[EpisodeResult]
+    combat_chunks: list[CombatBatch[np.ndarray]]
+    combat_actions: np.ndarray
+    combat_log_probs: np.ndarray
+    combat_returns: np.ndarray
+    macro_chunks: list[MacroBatch[np.ndarray]]
+    macro_actions: np.ndarray
+    macro_log_probs: np.ndarray
+    macro_returns: np.ndarray
+
+
+def _pack_collected_batch(episodes: list[EpisodeResult], record_steps: bool) -> CollectedBatch:
+    stripped = [replace(ep, steps=[]) for ep in episodes]
+    empty_i = np.empty(0, dtype=np.int64)
+    empty_f = np.empty(0, dtype=np.float32)
+    if not record_steps or any(ep.total_reward is None for ep in episodes):
+        return CollectedBatch(stripped, [], empty_i, empty_f, empty_f, [], empty_i, empty_f, empty_f)
+    c_rets, m_rets = compute_mc_returns(episodes)
+    c_refs: list[CombatRowRef] = []
+    c_acts: list[int] = []
+    c_lps: list[float] = []
+    m_inps: list[MacroInput] = []
+    m_acts: list[int] = []
+    m_lps: list[float] = []
+    for ep in episodes:
+        for st in ep.steps:
+            if st.owner == "combat":
+                assert isinstance(st.sample, CombatRowRef)
+                c_refs.append(st.sample)
+                c_acts.append(st.action)
+                c_lps.append(st.log_prob)
+            else:
+                assert isinstance(st.sample, MacroInput)
+                m_inps.append(st.sample)
+                m_acts.append(st.action)
+                m_lps.append(st.log_prob)
+    return CollectedBatch(
+        episodes=stripped,
+        combat_chunks=[collate_combat_refs_host(c_refs)] if c_refs else [],
+        combat_actions=np.asarray(c_acts, dtype=np.int64) if c_refs else empty_i,
+        combat_log_probs=np.asarray(c_lps, dtype=np.float32) if c_refs else empty_f,
+        combat_returns=np.asarray(c_rets, dtype=np.float32) if c_refs else empty_f,
+        macro_chunks=[pack_macro_inputs_host(m_inps)] if m_inps else [],
+        macro_actions=np.asarray(m_acts, dtype=np.int64) if m_inps else empty_i,
+        macro_log_probs=np.asarray(m_lps, dtype=np.float32) if m_inps else empty_f,
+        macro_returns=np.asarray(m_rets, dtype=np.float32) if m_inps else empty_f,
+    )
 
 
 @torch.inference_mode()
@@ -435,7 +485,7 @@ def collect_episodes(
     max_actions: int | None = None,
     env_master_seed: int = 20261230,
     record_steps: bool = True,
-) -> list[EpisodeResult]:
+) -> CollectedBatch:
     """Cooperatively batch actor forwards across all seeds using parallel Rust numeric_steps."""
     if objective not in ("act1", "heart"):
         raise ValueError(f"Unsupported objective: {objective}")
@@ -487,7 +537,7 @@ def collect_episodes(
                     ctx = r.decision.observation.context
                     r.steps.append(StepRecord("macro", mi, choice, lp, r.pending_reward, ctx.act, ctx.floor, ctx.player_hp / max(1, ctx.player_max_hp)))
                     r.pending_reward = 0.0
-                r._apply_action(choice, record_behavior=True, p_smith=ps, desc=descs[choice])
+                r._apply_action(choice, p_smith=ps, desc=descs[choice])
                 r.advance_forced(limit)
             continue
 
@@ -503,11 +553,23 @@ def collect_episodes(
             uniforms = None if greedy else np.fromiter((r.py_rng.random() for r in combat_wave), dtype=np.float32, count=len(combat_wave))
             choices, lps = combat_actor.act(host_batch.to_device(device), greedy=greedy, uniforms=uniforms)
 
-            hp_col = num_batch.table("player", 6)[:, 0]
+            p_tbl = num_batch.table("player", 6)
+            hp_col, max_hp_col = p_tbl[:, 0], p_tbl[:, 1]
             step_idx: list[int] = []
             for row_i, (r, lidx, choice, lp) in enumerate(zip(combat_wave, legal_lists, choices, lps, strict=True)):
                 if record_steps:
-                    r.steps.append(StepRecord("combat", CombatRowRef(host_batch, row_i), choice, lp, r.pending_reward, r.act, r.floor, int(hp_col[row_i]) / max(1, r.max_hp)))
+                    r.steps.append(
+                        StepRecord(
+                            "combat",
+                            CombatRowRef(host_batch, row_i),
+                            choice,
+                            lp,
+                            r.pending_reward,
+                            r.act,
+                            r.floor,
+                            int(hp_col[row_i]) / max(1, int(max_hp_col[row_i])),
+                        )
+                    )
                     r.pending_reward = 0.0
                 if int(host_batch.cand_kind[row_i, choice]) == _USE_POTION_CODE:
                     r.behavior.combat_potions_used += 1
@@ -530,7 +592,10 @@ def collect_episodes(
                 r.accepted += 1
                 a0, a1 = int(nxt_act_b[i]), int(nxt_act_b[i + 1])
                 if i in mset:
-                    if r.accepted >= limit:
+                    if a1 - a0 == 0:
+                        all_cont = False
+                        r._finish("error", None, error="Invalid terminal boundary: 0 combat actions")
+                    elif r.accepted >= limit:
                         all_cont = False
                         r._finish("cutoff", None, error=f"Action budget {limit} exhausted")
                     elif a1 - a0 == 1:
@@ -557,48 +622,7 @@ def collect_episodes(
                     break
                 payload = State.numeric_decisions([r.state for r in combat_wave])
 
-    return [r.done for r in runners if r.done is not None]
-
-
-def collect_act1_episodes(
-    seeds: list[str],
-    policy_seeds: list[int],
-    combat_actor: CombatActor,
-    macro_actor: MacroActor,
-    *,
-    device: torch.device,
-    greedy: bool = False,
-    max_actions: int = MAX_ACTIONS_ACT1,
-    env_master_seed: int = 20261230,
-    record_steps: bool = True,
-) -> list[EpisodeResult]:
-    return collect_episodes(
-        seeds,
-        policy_seeds,
-        combat_actor,
-        macro_actor,
-        device=device,
-        objective="act1",
-        greedy=greedy,
-        max_actions=max_actions,
-        env_master_seed=env_master_seed,
-        record_steps=record_steps,
-    )
-
-
-@dataclass
-class CollectedBatch:
-    """Episode summaries plus worker-collated host batches for zero-overhead PPO handoff."""
-
-    episodes: list[EpisodeResult]
-    combat_chunks: list[CombatBatch[np.ndarray]]
-    combat_actions: np.ndarray
-    combat_log_probs: np.ndarray
-    combat_returns: np.ndarray
-    macro_chunks: list[MacroBatch[np.ndarray]]
-    macro_actions: np.ndarray
-    macro_log_probs: np.ndarray
-    macro_returns: np.ndarray
+    return _pack_collected_batch([r.done for r in runners if r.done is not None], record_steps)
 
 
 def _rollout_worker_loop(conn, width: int, layers: int) -> None:
@@ -613,28 +637,20 @@ def _rollout_worker_loop(conn, width: int, layers: int) -> None:
         ca_sd, ma_sd, seeds, policy_seeds, objective, greedy, max_actions, env_master_seed, record_steps = msg
         ca.load_state_dict({k: torch.from_numpy(v) for k, v in ca_sd.items()})
         ma.load_state_dict({k: torch.from_numpy(v) for k, v in ma_sd.items()})
-        eps = collect_episodes(
-            seeds, policy_seeds, ca, ma, device=device, objective=objective, greedy=greedy,
-            max_actions=max_actions, env_master_seed=env_master_seed, record_steps=record_steps,
+        conn.send(
+            collect_episodes(
+                seeds,
+                policy_seeds,
+                ca,
+                ma,
+                device=device,
+                objective=objective,
+                greedy=greedy,
+                max_actions=max_actions,
+                env_master_seed=env_master_seed,
+                record_steps=record_steps,
+            )
         )
-        stripped = [replace(ep, steps=[]) for ep in eps]
-        if not record_steps or any(ep.total_reward is None for ep in eps):
-            conn.send((stripped, None, None))
-            continue
-        c_rets, m_rets = compute_mc_returns(eps)
-        c_refs, c_acts, c_lps = [], [], []
-        m_inps, m_acts, m_lps = [], [], []
-        for ep in eps:
-            for st in ep.steps:
-                if st.owner == "combat":
-                    assert isinstance(st.sample, CombatRowRef)
-                    c_refs.append(st.sample); c_acts.append(st.action); c_lps.append(st.log_prob)
-                else:
-                    assert isinstance(st.sample, MacroInput)
-                    m_inps.append(st.sample); m_acts.append(st.action); m_lps.append(st.log_prob)
-        c_pack = (collate_combat_refs_host(c_refs), np.asarray(c_acts, dtype=np.int64), np.asarray(c_lps, dtype=np.float32), np.asarray(c_rets, dtype=np.float32)) if c_refs else None
-        m_pack = (pack_macro_inputs_host(m_inps), np.asarray(m_acts, dtype=np.int64), np.asarray(m_lps, dtype=np.float32), np.asarray(m_rets, dtype=np.float32)) if m_inps else None
-        conn.send((stripped, c_pack, m_pack))
 
 
 class RolloutWorkerPool:
@@ -673,27 +689,24 @@ class RolloutWorkerPool:
         for w in range(active):
             self._conns[w].send((ca_sd, ma_sd, seeds[w::active], policy_seeds[w::active], objective, greedy, max_actions, env_master_seed, record_steps))
 
-        raw = [self._conns[w].recv() for w in range(active)]
+        raw: list[CollectedBatch] = [self._conns[w].recv() for w in range(active)]
         ordered: list[EpisodeResult | None] = [None] * n
-        c_packs, m_packs = [], []
-        for w, (eps_w, c_p, m_p) in enumerate(raw):
-            for j, ep in enumerate(eps_w):
+        for w, b in enumerate(raw):
+            for j, ep in enumerate(b.episodes):
                 ordered[w + j * active] = ep
-            if c_p is not None:
-                c_packs.append(c_p)
-            if m_p is not None:
-                m_packs.append(m_p)
+        c_with = [b for b in raw if b.combat_chunks]
+        m_with = [b for b in raw if b.macro_chunks]
 
         return CollectedBatch(
             episodes=[ep for ep in ordered if ep is not None],
-            combat_chunks=[p[0] for p in c_packs],
-            combat_actions=np.concatenate([p[1] for p in c_packs]) if c_packs else np.empty(0, dtype=np.int64),
-            combat_log_probs=np.concatenate([p[2] for p in c_packs]) if c_packs else np.empty(0, dtype=np.float32),
-            combat_returns=np.concatenate([p[3] for p in c_packs]) if c_packs else np.empty(0, dtype=np.float32),
-            macro_chunks=[p[0] for p in m_packs],
-            macro_actions=np.concatenate([p[1] for p in m_packs]) if m_packs else np.empty(0, dtype=np.int64),
-            macro_log_probs=np.concatenate([p[2] for p in m_packs]) if m_packs else np.empty(0, dtype=np.float32),
-            macro_returns=np.concatenate([p[3] for p in m_packs]) if m_packs else np.empty(0, dtype=np.float32),
+            combat_chunks=[c for b in c_with for c in b.combat_chunks],
+            combat_actions=np.concatenate([b.combat_actions for b in c_with]) if c_with else np.empty(0, dtype=np.int64),
+            combat_log_probs=np.concatenate([b.combat_log_probs for b in c_with]) if c_with else np.empty(0, dtype=np.float32),
+            combat_returns=np.concatenate([b.combat_returns for b in c_with]) if c_with else np.empty(0, dtype=np.float32),
+            macro_chunks=[m for b in m_with for m in b.macro_chunks],
+            macro_actions=np.concatenate([b.macro_actions for b in m_with]) if m_with else np.empty(0, dtype=np.int64),
+            macro_log_probs=np.concatenate([b.macro_log_probs for b in m_with]) if m_with else np.empty(0, dtype=np.float32),
+            macro_returns=np.concatenate([b.macro_returns for b in m_with]) if m_with else np.empty(0, dtype=np.float32),
         )
 
     def close(self) -> None:
