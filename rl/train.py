@@ -1,0 +1,340 @@
+"""V1 Act-1 joint combat + macro PPO trainer (single device, causal MC returns, greedy eval)."""
+
+import argparse
+import json
+import math
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from collector import MAX_ACTIONS_ACT1, EpisodeResult, collect_act1_episodes
+from models import CombatActor, CombatCritic, MacroActor, MacroCritic
+from ppo import PPOConfig, ppo_update
+
+
+def load_validation_seeds(path: Path) -> list[str]:
+    values = json.loads(path.read_text())
+    if not isinstance(values, list) or not values:
+        raise ValueError("Validation seeds must be a nonempty JSON list of decimal strings")
+    canonical = [str(int(s)) for s in values]
+    if len(set(canonical)) != len(canonical):
+        raise ValueError("Duplicate validation seeds")
+    return canonical
+
+
+def summarize_episodes(episodes: list[EpisodeResult], elapsed_s: float) -> dict[str, float]:
+    n = len(episodes)
+    clears = sum(ep.status == "act1_clear" for ep in episodes)
+    deaths = sum(ep.status == "death" for ep in episodes)
+    cutoffs = sum(ep.status == "cutoff" for ep in episodes)
+    errors = sum(ep.status == "error" for ep in episodes)
+    completed = [ep for ep in episodes if ep.total_reward is not None]
+    total_actions = sum(ep.accepted_actions for ep in episodes)
+
+    heal_by_band = [sum(ep.behavior.rest_heal_by_band[b] for ep in episodes) for b in range(4)]
+    opp_by_band = [sum(ep.behavior.rest_opp_by_band[b] for ep in episodes) for b in range(4)]
+    rest_smith = sum(ep.behavior.rest_smith for ep in episodes)
+    rest_total = sum(ep.behavior.rest_total for ep in episodes)
+    rest_opt_smith = sum(ep.behavior.rest_opt_smith for ep in episodes)
+    rest_opt_total = sum(ep.behavior.rest_opt_total for ep in episodes)
+    rest_opt_p_smith = sum(ep.behavior.rest_opt_p_smith_sum for ep in episodes)
+    rest_fullhp_heal = sum(ep.behavior.rest_fullhp_opt_heal for ep in episodes)
+    rest_fullhp_total = sum(ep.behavior.rest_fullhp_opt_total for ep in episodes)
+    card_taken = sum(ep.behavior.card_taken for ep in episodes)
+    card_closed = sum(ep.behavior.card_closed for ep in episodes)
+    map_nodes = sum(ep.behavior.map_nodes for ep in episodes)
+    elite_nodes = sum(ep.behavior.elite_nodes for ep in episodes)
+    potions_used = sum(ep.behavior.combat_potions_used for ep in episodes)
+    shop_removes = sum(ep.behavior.shop_removes for ep in episodes)
+
+    out: dict[str, float] = {
+        "episodes": float(n),
+        "act1_clear_rate": clears / max(1, n),
+        "act1_clears": float(clears),
+        "deaths": float(deaths),
+        "cutoffs": float(cutoffs),
+        "errors": float(errors),
+        "mean_floor": sum(ep.furthest_act1_floor for ep in episodes) / max(1, n),
+        "mean_reward": sum(ep.total_reward for ep in completed if ep.total_reward is not None) / max(1, len(completed)),
+        "mean_deck_size": sum(ep.final_deck_size for ep in episodes) / max(1, n),
+        "mean_upgrades": sum(ep.final_upgrades for ep in episodes) / max(1, n),
+        "rest_smith_rate": rest_smith / max(1, rest_total),
+        "rest_total": float(rest_total),
+        "rest_opt_smith_rate": rest_opt_smith / rest_opt_total if rest_opt_total else float("nan"),
+        "rest_opt_total": float(rest_opt_total),
+        "rest_opt_p_smith_mean": rest_opt_p_smith / rest_opt_total if rest_opt_total else float("nan"),
+        "rest_fullhp_heal_rate": rest_fullhp_heal / rest_fullhp_total if rest_fullhp_total else float("nan"),
+        "rest_fullhp_opt_total": float(rest_fullhp_total),
+        "card_take_rate": card_taken / max(1, card_taken + card_closed),
+        "elite_rate": elite_nodes / max(1, map_nodes),
+        "potions_per_run": potions_used / max(1, n),
+        "shop_removes_per_run": shop_removes / max(1, n),
+        "episodes_per_sec": n / max(elapsed_s, 1e-9),
+        "actions_per_sec": total_actions / max(elapsed_s, 1e-9),
+        "collection_seconds": elapsed_s,
+    }
+    for b, label in enumerate(("00_25", "25_50", "50_75", "75_100")):
+        out[f"heal_rate_{label}"] = heal_by_band[b] / opp_by_band[b] if opp_by_band[b] else float("nan")
+        out[f"heal_opp_{label}"] = float(opp_by_band[b])
+    return out
+
+
+def _fmt(v: float, fmt: str = ".3f") -> str:
+    return "nan" if (isinstance(v, float) and math.isnan(v)) else format(v, fmt)
+
+
+def save_checkpoint(
+    path: Path,
+    *,
+    iteration: int,
+    updates: int,
+    combat_actor: CombatActor,
+    combat_critic: CombatCritic,
+    macro_actor: MacroActor,
+    macro_critic: MacroCritic,
+    config: dict,
+) -> None:
+    tmp = path.with_suffix(".tmp")
+    torch.save(
+        {
+            "iteration": iteration,
+            "updates": updates,
+            "combat_actor": combat_actor.state_dict(),
+            "combat_critic": combat_critic.state_dict(),
+            "macro_actor": macro_actor.state_dict(),
+            "macro_critic": macro_critic.state_dict(),
+            "config": config,
+        },
+        tmp,
+    )
+    tmp.replace(path)
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--validation-seeds", type=Path, required=True)
+    p.add_argument("--output-root", type=Path, default=Path("rl/wandb"))
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--updates", type=int, default=400)
+    p.add_argument("--eval-every", type=int, default=20)
+    p.add_argument("--max-hours", type=float, default=None)
+    p.add_argument("--max-actions", type=int, default=MAX_ACTIONS_ACT1)
+    p.add_argument("--lr-actor", type=float, default=3e-4)
+    p.add_argument("--lr-critic", type=float, default=1e-3)
+    p.add_argument("--entropy-coef", type=float, default=0.01)
+    p.add_argument("--width", type=int, default=64)
+    p.add_argument("--layers", type=int, default=2)
+    p.add_argument("--ppo-epochs", type=int, default=4)
+    p.add_argument("--minibatch-size", type=int, default=512)
+    args = p.parse_args(argv)
+
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable")
+
+    torch.manual_seed(args.seed)
+    py_rng = random.Random(args.seed)
+    np_rng = np.random.default_rng(args.seed)
+
+    val_seeds = load_validation_seeds(args.validation_seeds)
+    val_seed_set = set(val_seeds)
+
+    out_dir = args.output_root / args.run_id
+    out_dir.mkdir(parents=True, exist_ok=False)
+    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    (out_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+    combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
+    combat_critic = CombatCritic(width=args.width, layers=args.layers).to(device)
+    macro_actor = MacroActor(width=args.width, layers=args.layers).to(device)
+    macro_critic = MacroCritic(width=args.width, layers=args.layers).to(device)
+
+    combat_actor_opt = torch.optim.Adam(combat_actor.parameters(), lr=args.lr_actor)
+    combat_critic_opt = torch.optim.Adam(combat_critic.parameters(), lr=args.lr_critic)
+    macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=args.lr_actor)
+    macro_critic_opt = torch.optim.Adam(macro_critic.parameters(), lr=args.lr_critic)
+
+    ppo_cfg = PPOConfig(
+        epochs=args.ppo_epochs,
+        minibatch_size=args.minibatch_size,
+        entropy_coef=args.entropy_coef,
+    )
+
+    started = time.monotonic()
+    deadline = started + args.max_hours * 3600.0 if args.max_hours is not None else math.inf
+    metrics_path = out_dir / "metrics.jsonl"
+    best_key: tuple[float, float, float] | None = None
+    optimizer_updates = 0
+    skipped_batches = 0
+
+    with metrics_path.open("x") as mfile:
+
+        def log_row(row: dict) -> None:
+            clean = {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in row.items()}
+            mfile.write(json.dumps(clean) + "\n")
+            mfile.flush()
+
+        def run_eval(iteration: int) -> float:
+            nonlocal best_key
+            t0 = time.monotonic()
+            eps = collect_act1_episodes(
+                val_seeds,
+                [100000 + i for i in range(len(val_seeds))],
+                combat_actor,
+                macro_actor,
+                device=device,
+                greedy=True,
+                max_actions=args.max_actions,
+            )
+            stats = summarize_episodes(eps, time.monotonic() - t0)
+            row = {
+                "kind": "eval",
+                "iteration": iteration,
+                "updates": optimizer_updates,
+                "elapsed_s": time.monotonic() - started,
+                **{f"val/{k}": v for k, v in stats.items()},
+            }
+            log_row(row)
+            print(
+                f"[EVAL it={iteration:4d} upd={optimizer_updates:4d} t={row['elapsed_s']/60:5.1f}m] "
+                f"clear={stats['act1_clear_rate']:.1%} ({int(stats['act1_clears'])}/{len(val_seeds)}) "
+                f"floor={stats['mean_floor']:.2f} rew={stats['mean_reward']:.2f} "
+                f"deck={stats['mean_deck_size']:.1f}(+{stats['mean_upgrades']:.1f}) "
+                f"take={stats['card_take_rate']:.0%} optSmith={_fmt(stats['rest_opt_smith_rate'], '.1%')} "
+                f"pSmith={_fmt(stats['rest_opt_p_smith_mean'], '.2f')} "
+                f"fullHpHeal={_fmt(stats['rest_fullhp_heal_rate'], '.0%')} "
+                f"err={int(stats['errors'])} cut={int(stats['cutoffs'])} "
+                f"({stats['episodes_per_sec']:.1f} ep/s)",
+                flush=True,
+            )
+            key = (stats["act1_clear_rate"], -stats["cutoffs"], stats["mean_reward"])
+            if stats["errors"] == 0 and (best_key is None or key > best_key):
+                best_key = key
+                save_checkpoint(
+                    out_dir / "best.pt",
+                    iteration=iteration,
+                    updates=optimizer_updates,
+                    combat_actor=combat_actor,
+                    combat_critic=combat_critic,
+                    macro_actor=macro_actor,
+                    macro_critic=macro_critic,
+                    config=config,
+                )
+            return stats["act1_clear_rate"]
+
+        run_eval(0)
+        for iteration in range(1, args.updates + 1):
+            if time.monotonic() >= deadline:
+                break
+            train_seeds: list[str] = []
+            policy_seeds: list[int] = []
+            for _ in range(args.batch_size):
+                s = str(py_rng.getrandbits(63))
+                while s in val_seed_set:
+                    s = str(py_rng.getrandbits(63))
+                train_seeds.append(s)
+                policy_seeds.append(py_rng.getrandbits(63))
+
+            t0 = time.monotonic()
+            eps = collect_act1_episodes(
+                train_seeds,
+                policy_seeds,
+                combat_actor,
+                macro_actor,
+                device=device,
+                greedy=False,
+                max_actions=args.max_actions,
+            )
+            coll_s = time.monotonic() - t0
+            ep_stats = summarize_episodes(eps, coll_s)
+
+            t1 = time.monotonic()
+            incomplete = any(ep.total_reward is None for ep in eps)
+            if incomplete:
+                skipped_batches += 1
+                upd_stats: dict[str, float] = {"batch_discarded": 1.0}
+                errs = [ep.error for ep in eps if ep.error is not None]
+                print(
+                    f"[WARN it={iteration:4d}] Quarantined batch (err={int(ep_stats['errors'])}, "
+                    f"cut={int(ep_stats['cutoffs'])}) sample_err={errs[0] if errs else None}",
+                    flush=True,
+                )
+            else:
+                upd_stats = ppo_update(
+                    eps,
+                    combat_actor,
+                    combat_critic,
+                    macro_actor,
+                    macro_critic,
+                    combat_actor_opt,
+                    combat_critic_opt,
+                    macro_actor_opt,
+                    macro_critic_opt,
+                    ppo_cfg,
+                    np_rng,
+                    device,
+                )
+                upd_stats["batch_discarded"] = 0.0
+                optimizer_updates += 1
+            upd_s = time.monotonic() - t1
+
+            row = {
+                "kind": "train",
+                "iteration": iteration,
+                "updates": optimizer_updates,
+                "skipped_batches": skipped_batches,
+                "elapsed_s": time.monotonic() - started,
+                "update_seconds": upd_s,
+                **{f"train/{k}": v for k, v in ep_stats.items()},
+                **{f"train/{k}": v for k, v in upd_stats.items()},
+            }
+            log_row(row)
+
+            if iteration == 1 or iteration % 10 == 0:
+                print(
+                    f"[TRN  it={iteration:4d} upd={optimizer_updates:4d} skip={skipped_batches}] "
+                    f"clr={ep_stats['act1_clear_rate']:.1%} fl={ep_stats['mean_floor']:.2f} "
+                    f"cR2={_fmt(upd_stats.get('combat/critic_r2', float('nan')), '+.2f')}->{_fmt(upd_stats.get('combat/critic_r2_post', float('nan')), '+.2f')} "
+                    f"mR2={_fmt(upd_stats.get('macro/critic_r2', float('nan')), '+.2f')}->{_fmt(upd_stats.get('macro/critic_r2_post', float('nan')), '+.2f')} "
+                    f"cKL={_fmt(upd_stats.get('combat/approx_kl', float('nan')), '.4f')} "
+                    f"mKL={_fmt(upd_stats.get('macro/approx_kl', float('nan')), '.4f')} "
+                    f"pSm={_fmt(ep_stats['rest_opt_p_smith_mean'], '.2f')} "
+                    f"coll={coll_s:.1f}s upd={upd_s:.1f}s ({ep_stats['actions_per_sec']:.0f} act/s)",
+                    flush=True,
+                )
+
+            if iteration % args.eval_every == 0:
+                save_checkpoint(
+                    out_dir / "latest.pt",
+                    iteration=iteration,
+                    updates=optimizer_updates,
+                    combat_actor=combat_actor,
+                    combat_critic=combat_critic,
+                    macro_actor=macro_actor,
+                    macro_critic=macro_critic,
+                    config=config,
+                )
+                run_eval(iteration)
+
+        save_checkpoint(
+            out_dir / "latest.pt",
+            iteration=iteration if args.updates > 0 else 0,
+            updates=optimizer_updates,
+            combat_actor=combat_actor,
+            combat_critic=combat_critic,
+            macro_actor=macro_actor,
+            macro_critic=macro_critic,
+            config=config,
+        )
+        if args.updates > 0 and args.updates % args.eval_every != 0 and time.monotonic() < deadline:
+            run_eval(args.updates)
+
+
+if __name__ == "__main__":
+    main()

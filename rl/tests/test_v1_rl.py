@@ -1,0 +1,390 @@
+"""Correctness, fairness, and numerical invariant tests for V1 Act-1 tandem PPO."""
+
+import math
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+from sts_sim import State
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from collector import BehaviorCounts, EpisodeResult, StepRecord, collect_act1_episodes
+from combat_encoder import (
+    RUN_CONTEXT_DIM,
+    NumericBatch,
+    pack_combat_samples,
+    slice_combat_batch,
+)
+from macro_encoder import (
+    IDS,
+    MACRO_NUMBERS,
+    MacroInput,
+    PolicyAction,
+    pack_macro_inputs,
+)
+from models import CombatActor, CombatCritic, MacroActor, MacroCritic
+from ppo import PPOConfig, compute_mc_returns, ppo_update
+
+
+def _make_campfire_input(n_smith: int = 15, n_other: int = 2) -> MacroInput:
+    """Synthetic campfire MacroInput: n_other (heal/recall) + n_smith upgrade candidates."""
+    n_cand = n_other + n_smith
+    # 1 summary token + n_cand candidate tokens with distinct IDs so representations differ
+    ids = np.zeros((1 + n_cand, IDS), dtype=np.int64)
+    ids[0, 0] = 1
+    for j in range(n_cand):
+        ids[1 + j, 0] = 10 + j
+    numbers = np.zeros((1 + n_cand, MACRO_NUMBERS), dtype=np.float32)
+    numbers[0, 0] = 0.5
+    eligibility = (True,) * n_cand
+    smith_indices = tuple(range(n_other, n_cand))
+    return MacroInput(ids=ids, numbers=numbers, count=n_cand, eligibility=eligibility, smith_indices=smith_indices)
+
+
+class TestV1Correctness(unittest.TestCase):
+    def test_hierarchical_campfire_zero_init_uniform_families(self) -> None:
+        torch.manual_seed(0)
+        actor = MacroActor(width=32, layers=1, heads=4)
+        inp = _make_campfire_input(n_smith=15, n_other=2)  # heal, recall, 15 smiths
+        batch = pack_macro_inputs([inp], torch.device("cpu"))
+        with torch.no_grad():
+            probs = actor.full_action_probs(batch)[0]
+            self.assertAlmostEqual(float(probs.sum()), 1.0, places=6)
+            self.assertAlmostEqual(float(probs[0]), 1.0 / 3.0, places=6)
+            self.assertAlmostEqual(float(probs[1]), 1.0 / 3.0, places=6)
+            self.assertAlmostEqual(float(probs[2:].sum()), 1.0 / 3.0, places=6)
+            for j in range(2, 17):
+                self.assertAlmostEqual(float(probs[j]), 1.0 / 45.0, places=6)
+
+            # Family entropy must be log(3), NOT biased by log(15)
+            _, ent = actor.evaluate(batch, [2])
+            self.assertAlmostEqual(float(ent[0]), math.log(3.0), places=5)
+
+    def test_hierarchical_campfire_exact_probs_and_no_entropy_bias(self) -> None:
+        torch.manual_seed(42)
+        actor = MacroActor(width=32, layers=1, heads=4)
+        with torch.no_grad():
+            actor.policy_head.weight.normal_(0, 0.5)
+            actor.smith_card_head.weight.normal_(0, 0.5)
+
+        inp = _make_campfire_input(n_smith=15, n_other=2)
+        batch = pack_macro_inputs([inp], torch.device("cpu"))
+        with torch.no_grad():
+            probs = actor.full_action_probs(batch)[0]
+        self.assertAlmostEqual(float(probs.sum()), 1.0, places=5)
+
+        # Verify evaluate() log_prob matches log(full_action_probs) for every native action
+        with torch.no_grad():
+            for a in range(inp.count):
+                lp, ent = actor.evaluate(batch, [a])
+                self.assertAlmostEqual(float(lp[0].exp()), float(probs[a]), places=5)
+                # Family entropy is bounded above by log(3) even with 15 smith actions
+                self.assertLessEqual(float(ent[0]), math.log(3.0) + 1e-5)
+
+        # Verify gradients flow through both heads for smith actions
+        actor.zero_grad()
+        lp, ent = actor.evaluate(batch, [5])
+        (-lp[0] - 0.01 * ent[0]).backward()
+        self.assertIsNotNone(actor.policy_head.weight.grad)
+        self.assertIsNotNone(actor.smith_card_head.weight.grad)
+        self.assertGreater(float(actor.policy_head.weight.grad.abs().sum()), 0.0)
+        self.assertGreater(float(actor.smith_card_head.weight.grad.abs().sum()), 0.0)
+
+    def test_hierarchical_campfire_greedy_uses_family_first(self) -> None:
+        """If P(smith)=0.60 split over 15 cards (0.04 each) and P(heal)=0.40, greedy must pick smith."""
+        torch.manual_seed(7)
+        actor = MacroActor(width=16, layers=1, heads=4)
+        inp = _make_campfire_input(n_smith=15, n_other=1)  # 1 heal + 15 smiths
+        batch = pack_macro_inputs([inp], torch.device("cpu"))
+
+        # Force z_smith > z_heal by making heal token distinct and biasing policy_head
+        with torch.no_grad():
+            hidden = actor.backbone(batch)
+            h_heal = hidden[0, 1]
+            h_smith = hidden[0, 2:].mean(dim=0)
+            direction = h_smith - h_heal
+            actor.policy_head.weight.copy_(direction.unsqueeze(0) / (direction.norm() + 1e-6) * 0.5)
+            actor.policy_head.bias.zero_()
+            actor.smith_card_head.weight.zero_()
+            actor.smith_card_head.bias.zero_()
+
+        with torch.no_grad():
+            probs = actor.full_action_probs(batch)[0]
+        p_heal = float(probs[0])
+        p_smith_total = float(probs[1:].sum())
+        max_single_smith = float(probs[1:].max())
+        self.assertGreater(p_smith_total, p_heal)
+        self.assertGreater(p_heal, max_single_smith)
+
+        with torch.no_grad():
+            choices, _, p_smiths = actor.act(batch, greedy=True)
+        self.assertIn(choices[0], inp.smith_indices)
+        self.assertIsNotNone(p_smiths[0])
+        assert p_smiths[0] is not None
+        self.assertAlmostEqual(p_smiths[0], p_smith_total, places=5)
+
+    def test_hierarchical_campfire_smith_only(self) -> None:
+        """Campfire with only smith actions (e.g. Coffee Dripper, no recall) works with zero entropy."""
+        actor = MacroActor(width=16, layers=1, heads=4)
+        inp = _make_campfire_input(n_smith=5, n_other=0)
+        batch = pack_macro_inputs([inp], torch.device("cpu"))
+        with torch.no_grad():
+            probs = actor.full_action_probs(batch)[0]
+            self.assertAlmostEqual(float(probs.sum()), 1.0, places=6)
+            lp, ent = actor.evaluate(batch, [2])
+            self.assertAlmostEqual(float(ent[0]), 0.0, places=6)
+            self.assertAlmostEqual(float(lp[0]), math.log(1.0 / 5.0), places=5)
+
+    def test_combat_toggle_anti_loop_eligibility(self) -> None:
+        from combat_encoder import KIND_CODE, SELECTION_KIND_NAMES, _combat_eligibility
+
+        toggle = KIND_CODE["toggle_visible_card"]
+        confirm = KIND_CODE["confirm_selection"]
+        cands = np.array(
+            [
+                [toggle, -1, -1, 0, -1],
+                [toggle, -1, -1, 1, -1],
+                [confirm, -1, -1, -1, -1],
+            ],
+            dtype=np.int64,
+        )
+        # Fixed-count selection (headbutt) with confirm legal -> all toggles masked
+        headbutt_id = SELECTION_KIND_NAMES.index("headbutt_put_on_draw")
+        elig = _combat_eligibility(cands, headbutt_id, np.array([[0]], dtype=np.int64))
+        self.assertEqual(elig.tolist(), [False, False, True])
+
+        # Variable-count selection (gambling_chip) -> already-selected slot 0 masked, slot 1 & confirm allowed
+        gchip_id = SELECTION_KIND_NAMES.index("gambling_chip")
+        elig_gc = _combat_eligibility(cands, gchip_id, np.array([[0]], dtype=np.int64))
+        self.assertEqual(elig_gc.tolist(), [False, True, True])
+
+    def test_causal_mc_returns_and_quarantine(self) -> None:
+        dummy_mi = _make_campfire_input(n_smith=2, n_other=1)
+        ep = EpisodeResult(
+            seed="1",
+            status="act1_clear",
+            steps=[
+                StepRecord("macro", dummy_mi, 0, -1.0, reward=0.0625),
+                StepRecord("combat", dummy_mi, 0, -1.0, reward=0.0),
+                StepRecord("combat", dummy_mi, 0, -1.0, reward=0.0625),
+                StepRecord("macro", dummy_mi, 0, -1.0, reward=5.0),
+            ],
+            total_reward=5.125,
+            accepted_actions=4,
+            furthest_act1_floor=16,
+            final_deck_size=12,
+            final_upgrades=1,
+            behavior=BehaviorCounts(),
+        )
+        c_rets, m_rets = compute_mc_returns([ep])
+        # Step 0 (macro): 0.0625 + 0 + 0.0625 + 5.0 = 5.125
+        # Step 1 (combat): 0 + 0.0625 + 5.0 = 5.0625
+        # Step 2 (combat): 0.0625 + 5.0 = 5.0625
+        # Step 3 (macro): 5.0 (no past rewards leaked!)
+        self.assertEqual(m_rets, [5.125, 5.0])
+        self.assertEqual(c_rets, [5.0625, 5.0625])
+
+        bad_ep = EpisodeResult(
+            seed="2",
+            status="error",
+            steps=[],
+            total_reward=None,
+            accepted_actions=0,
+            furthest_act1_floor=0,
+            final_deck_size=10,
+            final_upgrades=0,
+            behavior=BehaviorCounts(),
+            error="boom",
+        )
+        with self.assertRaises(ValueError):
+            compute_mc_returns([ep, bad_ep])
+
+    def test_combat_slice_pack_shuffle_equivalence(self) -> None:
+        """Slicing real simulator NumericBatch and re-packing in reversed order matches direct forward."""
+        states = []
+        for s in ("101", "102", "103"):
+            st = State.new(s, ascension=0, final_act=False)
+            dec = st.decision()
+            # Advance to first combat
+            while dec.observation.kind != "combat":
+                dec = st.step(dec.actions[0])
+            states.append(st)
+
+        raw_batch = NumericBatch(State.numeric_decisions(states))
+        decs = [st.decision() for st in states]
+        ctxs = [np.full(RUN_CONTEXT_DIM, 0.1 * (i + 1), dtype=np.float32) for i in range(len(states))]
+        samples, _ = slice_combat_batch(
+            raw_batch,
+            [d.revision for d in decs],
+            [len(d.actions) for d in decs],
+            ctxs,
+        )
+
+        torch.manual_seed(123)
+        actor = CombatActor(width=32, layers=1, heads=4)
+        critic = CombatCritic(width=32, layers=1, heads=4)
+        with torch.no_grad():
+            actor.policy_query.weight.normal_(0, 0.2)
+            critic.value_head.weight.normal_(0, 0.2)
+        actor.eval()
+        critic.eval()
+
+        b_fwd, c_fwd, x_fwd, e_fwd = pack_combat_samples(samples)
+        b_rev, c_rev, x_rev, e_rev = pack_combat_samples(list(reversed(samples)))
+        with torch.no_grad():
+            l_fwd, v_fwd = actor.logits(b_fwd, c_fwd, x_fwd, e_fwd)
+            l_rev, v_rev = actor.logits(b_rev, c_rev, x_rev, e_rev)
+            val_fwd = critic(b_fwd, x_fwd)
+            val_rev = critic(b_rev, x_rev)
+
+        for i in range(len(samples)):
+            j = len(samples) - 1 - i
+            n = int(v_fwd[i].sum().item())
+            self.assertEqual(n, int(v_rev[j].sum().item()))
+            self.assertTrue(torch.allclose(l_fwd[i, :n], l_rev[j, :n], atol=1e-5))
+            self.assertAlmostEqual(float(val_fwd[i]), float(val_rev[j]), places=5)
+
+    def test_four_independent_networks_and_end_to_end_ppo_step(self) -> None:
+        torch.manual_seed(99)
+        device = torch.device("cpu")
+        ca = CombatActor(width=32, layers=1, heads=4).to(device)
+        cc = CombatCritic(width=32, layers=1, heads=4).to(device)
+        ma = MacroActor(width=32, layers=1, heads=4).to(device)
+        mc = MacroCritic(width=32, layers=1, heads=4).to(device)
+
+        # Zero shared parameter pointers across all four networks
+        ptrs = [set(id(p) for p in net.parameters()) for net in (ca, cc, ma, mc)]
+        for i in range(4):
+            for j in range(i + 1, 4):
+                self.assertTrue(ptrs[i].isdisjoint(ptrs[j]))
+
+        # Collect 4 real natural A0 Act-1 runs and verify deterministic replay + epoch-0 ratio invariant
+        eps1 = collect_act1_episodes(
+            ["1001", "1002", "1003", "1004"],
+            [11, 12, 13, 14],
+            ca,
+            ma,
+            device=device,
+            greedy=False,
+        )
+        eps2 = collect_act1_episodes(
+            ["1001", "1002", "1003", "1004"],
+            [11, 12, 13, 14],
+            ca,
+            ma,
+            device=device,
+            greedy=False,
+        )
+        self.assertEqual([e.status for e in eps1], [e.status for e in eps2])
+        self.assertEqual([e.furthest_act1_floor for e in eps1], [e.furthest_act1_floor for e in eps2])
+        self.assertEqual([e.accepted_actions for e in eps1], [e.accepted_actions for e in eps2])
+        self.assertTrue(all(e.total_reward is not None for e in eps1))
+
+        # No revision field on PolicyAction
+        self.assertFalse(hasattr(PolicyAction, "revision"))
+
+        before = [tuple(p.detach().clone() for p in net.parameters()) for net in (ca, cc, ma, mc)]
+        opts = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
+        metrics = ppo_update(
+            eps1,
+            ca,
+            cc,
+            ma,
+            mc,
+            *opts,
+            PPOConfig(epochs=2, minibatch_size=64),
+            np.random.default_rng(7),
+            device,
+        )
+        self.assertLess(metrics["combat/epoch0_max_lp_err"], 1e-4)
+        self.assertLess(metrics["macro/epoch0_max_lp_err"], 1e-4)
+        self.assertIn("combat/critic_r2_post", metrics)
+        self.assertIn("macro/critic_r2_post", metrics)
+        for k, v in metrics.items():
+            if not math.isnan(v):
+                self.assertTrue(math.isfinite(v), f"Non-finite metric {k}={v}")
+
+        # Verify all 4 networks actually updated weights
+        for net, prev in zip((ca, cc, ma, mc), before, strict=True):
+            changed = any(not torch.equal(p, q) for p, q in zip(net.parameters(), prev, strict=True))
+            self.assertTrue(changed)
+
+    def test_full_potion_belt_sozu_and_boss_skip_eligibility(self) -> None:
+        from types import SimpleNamespace
+        from sts_sim import PotionKey, RelicKey
+        from sts_sim.observations.common import PotionSlot, Relic
+        from sts_sim.observations.screens import RewardScreen
+        from macro_encoder import macro_eligibility
+
+        def make_action(kind: str) -> PolicyAction:
+            return PolicyAction(kind, None, None, None, None, None, None, None, None)
+
+        # 1. Full potion belt WITHOUT Sozu -> take_potion_reward masked; discard/proceed allowed
+        p0, p1 = list(PotionKey)[:2]
+        full_slots = tuple(PotionSlot(slot=i, content_key=p0) for i in range(3))
+        screen = RewardScreen(
+            cards=(),
+            queued_card_rewards=(),
+            gold_offer=0,
+            stolen_gold_offer=0,
+            potion_offer=p1,
+            potion_offers=(p1,),
+            relic_offer=None,
+            relic_offers=(),
+            sapphire_key_relic_slot=None,
+            emerald_key_offer=False,
+            boss_relic_choices=(),
+            card_reward_flow="none",
+        )
+        actions = (make_action("take_potion_reward"), make_action("discard_potion_slot"), make_action("proceed"))
+        obs_no_sozu = SimpleNamespace(
+            kind="reward",
+            screen=screen,
+            context=SimpleNamespace(potion_slots=full_slots, relics=()),
+        )
+        self.assertEqual(macro_eligibility(obs_no_sozu, actions), (False, True, True))
+
+        # 2. Full potion belt WITH Sozu -> take_potion_reward consumes the offer and stays eligible
+        obs_sozu = SimpleNamespace(
+            kind="reward",
+            screen=screen,
+            context=SimpleNamespace(
+                potion_slots=full_slots,
+                relics=(Relic(slot=0, content_key=RelicKey.SOZU, state=()),),
+            ),
+        )
+        self.assertEqual(macro_eligibility(obs_sozu, actions), (True, True, True))
+
+        # 3. Boss relic screen with proceed -> skip_reward masked; proceed + boss relic choices eligible
+        boss_screen = RewardScreen(
+            cards=(),
+            queued_card_rewards=(),
+            gold_offer=0,
+            stolen_gold_offer=0,
+            potion_offer=None,
+            potion_offers=(),
+            relic_offer=None,
+            relic_offers=(),
+            sapphire_key_relic_slot=None,
+            emerald_key_offer=False,
+            boss_relic_choices=(RelicKey.RUNIC_PYRAMID, RelicKey.SOZU, RelicKey.ECTOPLASM),
+            card_reward_flow="none",
+        )
+        boss_actions = (
+            make_action("skip_reward"),
+            make_action("proceed"),
+            PolicyAction("choose_boss_relic_reward", None, None, None, None, None, None, 0, None),
+        )
+        obs_boss = SimpleNamespace(
+            kind="reward",
+            screen=boss_screen,
+            context=SimpleNamespace(potion_slots=(), relics=()),
+        )
+        self.assertEqual(macro_eligibility(obs_boss, boss_actions), (False, True, True))
+
+
+if __name__ == "__main__":
+    unittest.main()
