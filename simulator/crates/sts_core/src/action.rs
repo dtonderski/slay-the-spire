@@ -282,6 +282,10 @@ pub enum InternalAction {
     ReturnMonsterStasisCard {
         monster_id: MonsterId,
     },
+    /// GremlinLeader.die addToBots EscapeAction(m) for each surviving monster.
+    EscapeMonster {
+        target: MonsterId,
+    },
     AddGeneratedCardToDrawPileRandomSpot {
         content_id: crate::ContentId,
     },
