@@ -217,6 +217,32 @@ for the retired trainer. All states came from one policy with similar decks.
 The tests measured supervised prediction and the token predictors used no map
 input. The experiment ended without an online training result for that encoder.
 
+## RL reset and Act 1 baseline (30 December 2026)
+
+After [retiring the previous trainers](https://github.com/dtonderski/slay-the-spire/pull/206),
+we reviewed the later `macro-tokens-v2c-20261117` evaluation journals at
+iteration 2304. The macro critic explained only 2% of return variance across
+31,391 decisions. At full HP with smithing available and no Dream Catcher,
+the policy healed 153 times and upgraded once. These symptoms warranted a
+simpler baseline. The review could not isolate their cause.
+
+We chose one question for V1. Can combat and macro policies trained together
+from scratch learn to clear natural A0 Act 1 runs? Measure the greedy policy's
+Act 2 entry rate on fixed held-out seeds. This was a design decision, with
+the first training result still pending.
+
+The baseline uses single-device PPO with four independent networks, one
+actor and one scalar critic per policy. Both policies learn from the same
+sequence of incremental rewards using undiscounted Monte Carlo returns.
+At campfires the policy chooses whether to smith before choosing a card,
+so a larger deck doesn't automatically give smithing more initial weight.
+Keep fairness and correctness checks plus essential metrics. Defer GAE,
+KL early stopping, split-device collection, extra evaluation modes and
+experiment infrastructure until the baseline gives us a reason to add them.
+
+We also moved the backlog from `TODO.md` to [GitHub Issues](https://github.com/dtonderski/slay-the-spire/issues)
+so parallel worktrees can share it without editing the same file.
+
 ## Open questions
 
 - What trace coverage is sufficient before large simulator-only training runs?
