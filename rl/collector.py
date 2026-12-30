@@ -6,7 +6,7 @@ from typing import Literal
 
 import numpy as np
 import torch
-from sts_sim import CombatStep, Decision, RelicKey, State
+from sts_sim import CombatStep, Decision, MonsterKey, RelicKey, State
 
 from combat_encoder import (
     RUN_CONTEXT_DIM,
@@ -28,7 +28,16 @@ ACT1_BOSS_FLOOR = 16
 ACT1_CLEAR_BONUS = 5.0
 MAX_ACTIONS_ACT1 = 1500
 
+HEART_PROGRESS_FLOOR = 55
+HEART_PROGRESS_SCALE = 3.0
+HEART_ACT_CLEAR_BONUS = 2.0
+HEART_ACT4_ENTRY_BONUS = 4.0
+HEART_WIN_BONUS = 30.0
+MAX_ACTIONS_HEART = 4000
+
 Owner = Literal["combat", "macro"]
+Objective = Literal["act1", "heart"]
+EpisodeStatus = Literal["act1_clear", "act3_clear", "heart_clear", "death", "cutoff", "error"]
 
 
 def episode_environment_seed(master_seed: int, run_seed: str) -> int:
@@ -71,9 +80,45 @@ class BehaviorCounts:
 
 
 @dataclass
+class RunProgress:
+    furthest_floor: int = 0
+    furthest_act: int = 1
+    acts_cleared: int = 0
+    ruby_seen: bool = False
+    emerald_seen: bool = False
+    sapphire_seen: bool = False
+    heart_reached: bool = False
+
+    def observed(self, decision: Decision | CombatStep) -> "RunProgress":
+        if isinstance(decision, CombatStep):
+            ctx = decision
+            monsters = decision.monsters
+        else:
+            ctx = decision.observation.context
+            monsters = (
+                tuple(m.content_key for m in decision.observation.screen.monsters)
+                if decision.observation.kind == "combat"
+                else ()
+            )
+        cleared = min(3, max(0, ctx.act - 1))
+        if ctx.outcome in ("act3_clear", "heart_clear"):
+            cleared = 3
+        heart = ctx.outcome == "heart_clear" or MonsterKey.CORRUPT_HEART in monsters
+        return RunProgress(
+            furthest_floor=max(self.furthest_floor, ctx.floor),
+            furthest_act=max(self.furthest_act, ctx.act),
+            acts_cleared=max(self.acts_cleared, cleared),
+            ruby_seen=self.ruby_seen or ctx.keys.ruby,
+            emerald_seen=self.emerald_seen or ctx.keys.emerald,
+            sapphire_seen=self.sapphire_seen or ctx.keys.sapphire,
+            heart_reached=self.heart_reached or heart,
+        )
+
+
+@dataclass
 class EpisodeResult:
     seed: str
-    status: Literal["act1_clear", "death", "cutoff", "error"]
+    status: EpisodeStatus
     steps: list[StepRecord]
     total_reward: float | None  # None on cutoff/error
     accepted_actions: int
@@ -81,18 +126,22 @@ class EpisodeResult:
     final_deck_size: int
     final_upgrades: int
     behavior: BehaviorCounts
+    progress: RunProgress = field(default_factory=RunProgress)
     error: str | None = None
 
 
 @dataclass
 class _EpisodeRunner:
     seed: str
+    objective: Objective
     state: State
     decision: Decision | CombatStep
     rng: torch.Generator
     steps: list[StepRecord] = field(default_factory=list)
     accepted: int = 0
     furthest_act1_floor: int = 0
+    progress: RunProgress = field(default_factory=RunProgress)
+    act4_entry_credited: bool = False
     previous_macro: PolicyAction | None = None
     finished_shop: tuple[int, int] | None = None
     closed_cards: ClosedCardRewards = field(default_factory=ClosedCardRewards)
@@ -134,6 +183,22 @@ class _EpisodeRunner:
         else:
             self.pending_reward += delta
 
+    def _finish(self, status: EpisodeStatus, total_reward: float | None, error: str | None = None) -> bool:
+        self.done = EpisodeResult(
+            seed=self.seed,
+            status=status,
+            steps=self.steps,
+            total_reward=total_reward,
+            accepted_actions=self.accepted,
+            furthest_act1_floor=self.furthest_act1_floor,
+            final_deck_size=self.deck_size,
+            final_upgrades=self.upgrades,
+            behavior=self.behavior,
+            progress=self.progress,
+            error=error,
+        )
+        return True
+
     def update_public_progress_and_check_terminal(self, max_actions: int) -> bool:
         d = self.decision
         if isinstance(d, CombatStep):
@@ -144,79 +209,59 @@ class _EpisodeRunner:
             self.deck_size = len(ctx.deck)
             self.upgrades = sum(1 for c in ctx.deck if c.upgrade_level > 0 or c.content_key.value.endswith("+"))
             self.max_hp = max(1, ctx.player_max_hp)
-            if d.observation.kind == "combat":
-                # Keep room_kind from map choice; boss floor 16 is always boss in Act 1.
-                if floor == ACT1_BOSS_FLOOR:
-                    self.room_kind = "boss"
+            if d.observation.kind == "combat" and floor in (16, 33, 50, 55):
+                self.room_kind = "boss"
 
-        if act == 1 and floor > self.furthest_act1_floor:
-            new_floor = min(floor, ACT1_BOSS_FLOOR)
-            if new_floor > self.furthest_act1_floor:
-                self._credit_reward((new_floor - self.furthest_act1_floor) / float(ACT1_BOSS_FLOOR))
-                self.furthest_act1_floor = new_floor
+        prev_progress = self.progress
+        self.progress = prev_progress.observed(d)
 
-        if outcome == "death":
-            total = sum(s.reward for s in self.steps) + self.pending_reward
-            self.done = EpisodeResult(
-                seed=self.seed,
-                status="death",
-                steps=self.steps,
-                total_reward=total,
-                accepted_actions=self.accepted,
-                furthest_act1_floor=self.furthest_act1_floor,
-                final_deck_size=self.deck_size,
-                final_upgrades=self.upgrades,
-                behavior=self.behavior,
-            )
-            return True
+        if self.objective == "act1":
+            if act == 1 and floor > self.furthest_act1_floor:
+                new_floor = min(floor, ACT1_BOSS_FLOOR)
+                if new_floor > self.furthest_act1_floor:
+                    self._credit_reward((new_floor - self.furthest_act1_floor) / float(ACT1_BOSS_FLOOR))
+                    self.furthest_act1_floor = new_floor
 
-        if act >= 2:
-            remaining_floor = max(0, ACT1_BOSS_FLOOR - self.furthest_act1_floor)
-            self._credit_reward(remaining_floor / float(ACT1_BOSS_FLOOR) + ACT1_CLEAR_BONUS)
-            self.furthest_act1_floor = ACT1_BOSS_FLOOR
-            total = sum(s.reward for s in self.steps) + self.pending_reward
-            self.done = EpisodeResult(
-                seed=self.seed,
-                status="act1_clear",
-                steps=self.steps,
-                total_reward=total,
-                accepted_actions=self.accepted,
-                furthest_act1_floor=self.furthest_act1_floor,
-                final_deck_size=self.deck_size,
-                final_upgrades=self.upgrades,
-                behavior=self.behavior,
-            )
-            return True
+            if outcome == "death":
+                return self._finish("death", sum(s.reward for s in self.steps) + self.pending_reward)
+
+            if act >= 2:
+                remaining_floor = max(0, ACT1_BOSS_FLOOR - self.furthest_act1_floor)
+                self._credit_reward(remaining_floor / float(ACT1_BOSS_FLOOR) + ACT1_CLEAR_BONUS)
+                self.furthest_act1_floor = ACT1_BOSS_FLOOR
+                return self._finish("act1_clear", sum(s.reward for s in self.steps) + self.pending_reward)
+        else:
+            # Heart objective: causal incremental floor, act-clear, Act-4 entry, and Heart-win rewards.
+            # Zero explicit per-key shaping: keys are learned through Act-4 entry and Heart victory.
+            if act == 1 and floor > self.furthest_act1_floor:
+                self.furthest_act1_floor = min(floor, ACT1_BOSS_FLOOR)
+            old_fl = min(prev_progress.furthest_floor, HEART_PROGRESS_FLOOR)
+            new_fl = min(self.progress.furthest_floor, HEART_PROGRESS_FLOOR)
+            if new_fl > old_fl:
+                self._credit_reward(HEART_PROGRESS_SCALE * (new_fl - old_fl) / float(HEART_PROGRESS_FLOOR))
+            if self.progress.acts_cleared > prev_progress.acts_cleared:
+                self._credit_reward(HEART_ACT_CLEAR_BONUS * (self.progress.acts_cleared - prev_progress.acts_cleared))
+            if not self.act4_entry_credited and self.progress.furthest_act >= 4:
+                self.act4_entry_credited = True
+                self._credit_reward(HEART_ACT4_ENTRY_BONUS)
+
+            if outcome == "death":
+                return self._finish("death", sum(s.reward for s in self.steps) + self.pending_reward)
+            if outcome == "act3_clear":
+                return self._finish("act3_clear", sum(s.reward for s in self.steps) + self.pending_reward)
+            if outcome == "heart_clear":
+                self._credit_reward(HEART_WIN_BONUS)
+                return self._finish("heart_clear", sum(s.reward for s in self.steps) + self.pending_reward)
 
         if outcome != "ongoing" or not d.actions:
-            self.done = EpisodeResult(
-                seed=self.seed,
-                status="error",
-                steps=self.steps,
-                total_reward=None,
-                accepted_actions=self.accepted,
-                furthest_act1_floor=self.furthest_act1_floor,
-                final_deck_size=self.deck_size,
-                final_upgrades=self.upgrades,
-                behavior=self.behavior,
+            return self._finish(
+                "error",
+                None,
                 error=f"Invalid terminal boundary: outcome={outcome}, actions={len(d.actions)}",
             )
-            return True
 
         if self.accepted >= max_actions:
-            self.done = EpisodeResult(
-                seed=self.seed,
-                status="cutoff",
-                steps=self.steps,
-                total_reward=None,
-                accepted_actions=self.accepted,
-                furthest_act1_floor=self.furthest_act1_floor,
-                final_deck_size=self.deck_size,
-                final_upgrades=self.upgrades,
-                behavior=self.behavior,
-                error=f"Action budget {max_actions} exhausted",
-            )
-            return True
+            return self._finish("cutoff", None, error=f"Action budget {max_actions} exhausted")
 
         return False
 
@@ -240,18 +285,7 @@ class _EpisodeRunner:
         try:
             nxt = self.state.advance(action)
         except (ValueError, RuntimeError) as exc:
-            self.done = EpisodeResult(
-                seed=self.seed,
-                status="error",
-                steps=self.steps,
-                total_reward=None,
-                accepted_actions=self.accepted,
-                furthest_act1_floor=self.furthest_act1_floor,
-                final_deck_size=self.deck_size,
-                final_upgrades=self.upgrades,
-                behavior=self.behavior,
-                error=f"{type(exc).__name__}: {exc}",
-            )
+            self._finish("error", None, error=f"{type(exc).__name__}: {exc}")
             return
         self.accepted += 1
         after = None if isinstance(nxt, CombatStep) else nxt.observation
@@ -316,28 +350,33 @@ class _EpisodeRunner:
 
 
 @torch.no_grad()
-def collect_act1_episodes(
+def collect_episodes(
     seeds: list[str],
     policy_seeds: list[int],
     combat_actor: CombatActor,
     macro_actor: MacroActor,
     *,
     device: torch.device,
+    objective: Objective = "act1",
     greedy: bool = False,
-    max_actions: int = MAX_ACTIONS_ACT1,
+    max_actions: int | None = None,
     env_master_seed: int = 20261230,
 ) -> list[EpisodeResult]:
     """Cooperatively batch actor forwards on a single device across all seeds in the batch."""
+    if objective not in ("act1", "heart"):
+        raise ValueError(f"Unsupported objective: {objective}")
+    limit = (MAX_ACTIONS_HEART if objective == "heart" else MAX_ACTIONS_ACT1) if max_actions is None else max_actions
+    final_act = objective == "heart"
     combat_actor.eval()
     macro_actor.eval()
     runners: list[_EpisodeRunner] = []
     for seed, pseed in zip(seeds, policy_seeds, strict=True):
         gen = torch.Generator(device=device).manual_seed(pseed)
         env_seed = episode_environment_seed(env_master_seed, seed)
-        state = State.new(seed, ascension=0, final_act=False, training_rng_seed=env_seed)
+        state = State.new(seed, ascension=0, final_act=final_act, training_rng_seed=env_seed)
         dec = state.decision()
-        r = _EpisodeRunner(seed=seed, state=state, decision=dec, rng=gen)
-        r.advance_forced(max_actions)
+        r = _EpisodeRunner(seed=seed, objective=objective, state=state, decision=dec, rng=gen)
+        r.advance_forced(limit)
         runners.append(r)
 
     while True:
@@ -390,7 +429,7 @@ def collect_act1_episodes(
                 )
                 r.pending_reward = 0.0
                 r._apply_action(legal_idx[choice], record_behavior=True)
-                r.advance_forced(max_actions)
+                r.advance_forced(limit)
 
         if macro_wave:
             macro_inputs: list[MacroInput] = []
@@ -430,6 +469,30 @@ def collect_act1_episodes(
                 )
                 r.pending_reward = 0.0
                 r._apply_action(choice, record_behavior=True, p_smith=ps)
-                r.advance_forced(max_actions)
+                r.advance_forced(limit)
 
     return [r.done for r in runners if r.done is not None]
+
+
+def collect_act1_episodes(
+    seeds: list[str],
+    policy_seeds: list[int],
+    combat_actor: CombatActor,
+    macro_actor: MacroActor,
+    *,
+    device: torch.device,
+    greedy: bool = False,
+    max_actions: int = MAX_ACTIONS_ACT1,
+    env_master_seed: int = 20261230,
+) -> list[EpisodeResult]:
+    return collect_episodes(
+        seeds,
+        policy_seeds,
+        combat_actor,
+        macro_actor,
+        device=device,
+        objective="act1",
+        greedy=greedy,
+        max_actions=max_actions,
+        env_master_seed=env_master_seed,
+    )

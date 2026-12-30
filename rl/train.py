@@ -10,7 +10,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from collector import MAX_ACTIONS_ACT1, EpisodeResult, collect_act1_episodes
+from collector import (
+    MAX_ACTIONS_ACT1,
+    MAX_ACTIONS_HEART,
+    EpisodeResult,
+    Objective,
+    collect_episodes,
+)
 from models import CombatActor, CombatCritic, MacroActor, MacroCritic
 from ppo import PPOConfig, ppo_update
 
@@ -27,7 +33,16 @@ def load_validation_seeds(path: Path) -> list[str]:
 
 def summarize_episodes(episodes: list[EpisodeResult], elapsed_s: float) -> dict[str, float]:
     n = len(episodes)
-    clears = sum(ep.status == "act1_clear" for ep in episodes)
+    act1_clears = sum(ep.status == "act1_clear" or ep.progress.acts_cleared >= 1 for ep in episodes)
+    act2_clears = sum(ep.progress.acts_cleared >= 2 for ep in episodes)
+    act3_clears = sum(ep.progress.acts_cleared >= 3 for ep in episodes)
+    act4_entries = sum(ep.progress.furthest_act >= 4 for ep in episodes)
+    heart_reaches = sum(ep.progress.heart_reached for ep in episodes)
+    heart_wins = sum(ep.status == "heart_clear" for ep in episodes)
+    ruby_seen = sum(ep.progress.ruby_seen for ep in episodes)
+    emerald_seen = sum(ep.progress.emerald_seen for ep in episodes)
+    sapphire_seen = sum(ep.progress.sapphire_seen for ep in episodes)
+    all_keys = sum(ep.progress.ruby_seen and ep.progress.emerald_seen and ep.progress.sapphire_seen for ep in episodes)
     deaths = sum(ep.status == "death" for ep in episodes)
     cutoffs = sum(ep.status == "cutoff" for ep in episodes)
     errors = sum(ep.status == "error" for ep in episodes)
@@ -55,12 +70,26 @@ def summarize_episodes(episodes: list[EpisodeResult], elapsed_s: float) -> dict[
 
     out: dict[str, float] = {
         "episodes": float(n),
-        "act1_clear_rate": clears / max(1, n),
-        "act1_clears": float(clears),
+        "act1_clear_rate": act1_clears / max(1, n),
+        "act1_clears": float(act1_clears),
+        "act2_clear_rate": act2_clears / max(1, n),
+        "act2_clears": float(act2_clears),
+        "act3_clear_rate": act3_clears / max(1, n),
+        "act3_clears": float(act3_clears),
+        "act4_entry_rate": act4_entries / max(1, n),
+        "act4_entries": float(act4_entries),
+        "heart_reach_rate": heart_reaches / max(1, n),
+        "heart_win_rate": heart_wins / max(1, n),
+        "heart_wins": float(heart_wins),
+        "ruby_rate": ruby_seen / max(1, n),
+        "emerald_rate": emerald_seen / max(1, n),
+        "sapphire_rate": sapphire_seen / max(1, n),
+        "all_keys_rate": all_keys / max(1, n),
         "deaths": float(deaths),
         "cutoffs": float(cutoffs),
         "errors": float(errors),
-        "mean_floor": sum(ep.furthest_act1_floor for ep in episodes) / max(1, n),
+        "mean_floor": sum(max(ep.progress.furthest_floor, ep.furthest_act1_floor) for ep in episodes) / max(1, n),
+        "mean_act1_floor": sum(ep.furthest_act1_floor for ep in episodes) / max(1, n),
         "mean_reward": sum(ep.total_reward for ep in completed if ep.total_reward is not None) / max(1, len(completed)),
         "mean_deck_size": sum(ep.final_deck_size for ep in episodes) / max(1, n),
         "mean_upgrades": sum(ep.final_upgrades for ep in episodes) / max(1, n),
@@ -122,6 +151,7 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run-id", required=True)
     p.add_argument("--validation-seeds", type=Path, required=True)
+    p.add_argument("--objective", choices=("act1", "heart"), default="act1")
     p.add_argument("--output-root", type=Path, default=Path("rl/wandb"))
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--seed", type=int, default=1)
@@ -129,7 +159,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--updates", type=int, default=400)
     p.add_argument("--eval-every", type=int, default=20)
     p.add_argument("--max-hours", type=float, default=None)
-    p.add_argument("--max-actions", type=int, default=MAX_ACTIONS_ACT1)
+    p.add_argument("--max-actions", type=int, default=None)
     p.add_argument("--lr-actor", type=float, default=3e-4)
     p.add_argument("--lr-critic", type=float, default=1e-3)
     p.add_argument("--entropy-coef", type=float, default=0.01)
@@ -140,6 +170,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--minibatch-size", type=int, default=512)
     args = p.parse_args(argv)
 
+    objective: Objective = args.objective
+    max_actions = (
+        (MAX_ACTIONS_HEART if objective == "heart" else MAX_ACTIONS_ACT1)
+        if args.max_actions is None
+        else args.max_actions
+    )
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable")
@@ -154,6 +190,7 @@ def main(argv: list[str] | None = None) -> None:
     out_dir = args.output_root / args.run_id
     out_dir.mkdir(parents=True, exist_ok=False)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    config["max_actions"] = max_actions
     (out_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
     combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
@@ -176,7 +213,7 @@ def main(argv: list[str] | None = None) -> None:
     started = time.monotonic()
     deadline = started + args.max_hours * 3600.0 if args.max_hours is not None else math.inf
     metrics_path = out_dir / "metrics.jsonl"
-    best_key: tuple[float, float, float] | None = None
+    best_key: tuple[float, ...] | None = None
     optimizer_updates = 0
     skipped_batches = 0
 
@@ -190,14 +227,15 @@ def main(argv: list[str] | None = None) -> None:
         def run_eval(iteration: int) -> float:
             nonlocal best_key
             t0 = time.monotonic()
-            eps = collect_act1_episodes(
+            eps = collect_episodes(
                 val_seeds,
                 [100000 + i for i in range(len(val_seeds))],
                 combat_actor,
                 macro_actor,
                 device=device,
+                objective=objective,
                 greedy=True,
-                max_actions=args.max_actions,
+                max_actions=max_actions,
             )
             stats = summarize_episodes(eps, time.monotonic() - t0)
             row = {
@@ -208,19 +246,38 @@ def main(argv: list[str] | None = None) -> None:
                 **{f"val/{k}": v for k, v in stats.items()},
             }
             log_row(row)
-            print(
-                f"[EVAL it={iteration:4d} upd={optimizer_updates:4d} t={row['elapsed_s']/60:5.1f}m] "
-                f"clear={stats['act1_clear_rate']:.1%} ({int(stats['act1_clears'])}/{len(val_seeds)}) "
-                f"floor={stats['mean_floor']:.2f} rew={stats['mean_reward']:.2f} "
-                f"deck={stats['mean_deck_size']:.1f}(+{stats['mean_upgrades']:.1f}) "
-                f"take={stats['card_take_rate']:.0%} optSmith={_fmt(stats['rest_opt_smith_rate'], '.1%')} "
-                f"pSm(0-25/100)={_fmt(stats['p_smith_00_25'], '.2f')}/{_fmt(stats['rest_fullhp_p_smith_mean'], '.2f')} "
-                f"fullHpHeal={_fmt(stats['rest_fullhp_heal_rate'], '.0%')} "
-                f"err={int(stats['errors'])} cut={int(stats['cutoffs'])} "
-                f"({stats['episodes_per_sec']:.1f} ep/s)",
-                flush=True,
-            )
-            key = (stats["act1_clear_rate"], -stats["cutoffs"], stats["mean_reward"])
+            if objective == "heart":
+                print(
+                    f"[EVAL it={iteration:4d} upd={optimizer_updates:4d} t={row['elapsed_s']/60:5.1f}m] "
+                    f"heart={stats['heart_win_rate']:.1%} ({int(stats['heart_wins'])}/{len(val_seeds)}) "
+                    f"a1/a2/a3/a4={stats['act1_clear_rate']:.0%}/{stats['act2_clear_rate']:.0%}/{stats['act3_clear_rate']:.0%}/{stats['act4_entry_rate']:.0%} "
+                    f"keys={stats['all_keys_rate']:.0%} floor={stats['mean_floor']:.2f} rew={stats['mean_reward']:.2f} "
+                    f"optSm={_fmt(stats['rest_opt_smith_rate'], '.1%')} "
+                    f"pSm(0-25/100)={_fmt(stats['p_smith_00_25'], '.2f')}/{_fmt(stats['rest_fullhp_p_smith_mean'], '.2f')} "
+                    f"err={int(stats['errors'])} cut={int(stats['cutoffs'])} ({stats['episodes_per_sec']:.1f} ep/s)",
+                    flush=True,
+                )
+                key: tuple[float, ...] = (
+                    stats["heart_win_rate"],
+                    stats["act4_entry_rate"],
+                    stats["act3_clear_rate"],
+                    -stats["cutoffs"],
+                    stats["mean_reward"],
+                )
+            else:
+                print(
+                    f"[EVAL it={iteration:4d} upd={optimizer_updates:4d} t={row['elapsed_s']/60:5.1f}m] "
+                    f"clear={stats['act1_clear_rate']:.1%} ({int(stats['act1_clears'])}/{len(val_seeds)}) "
+                    f"floor={stats['mean_floor']:.2f} rew={stats['mean_reward']:.2f} "
+                    f"deck={stats['mean_deck_size']:.1f}(+{stats['mean_upgrades']:.1f}) "
+                    f"take={stats['card_take_rate']:.0%} optSmith={_fmt(stats['rest_opt_smith_rate'], '.1%')} "
+                    f"pSm(0-25/100)={_fmt(stats['p_smith_00_25'], '.2f')}/{_fmt(stats['rest_fullhp_p_smith_mean'], '.2f')} "
+                    f"fullHpHeal={_fmt(stats['rest_fullhp_heal_rate'], '.0%')} "
+                    f"err={int(stats['errors'])} cut={int(stats['cutoffs'])} "
+                    f"({stats['episodes_per_sec']:.1f} ep/s)",
+                    flush=True,
+                )
+                key = (stats["act1_clear_rate"], -stats["cutoffs"], stats["mean_reward"])
             if stats["errors"] == 0 and (best_key is None or key > best_key):
                 best_key = key
                 save_checkpoint(
@@ -233,7 +290,7 @@ def main(argv: list[str] | None = None) -> None:
                     macro_critic=macro_critic,
                     config=config,
                 )
-            return stats["act1_clear_rate"]
+            return stats["heart_win_rate"] if objective == "heart" else stats["act1_clear_rate"]
 
         run_eval(0)
         for iteration in range(1, args.updates + 1):
@@ -249,14 +306,15 @@ def main(argv: list[str] | None = None) -> None:
                 policy_seeds.append(py_rng.getrandbits(63))
 
             t0 = time.monotonic()
-            eps = collect_act1_episodes(
+            eps = collect_episodes(
                 train_seeds,
                 policy_seeds,
                 combat_actor,
                 macro_actor,
                 device=device,
+                objective=objective,
                 greedy=False,
-                max_actions=args.max_actions,
+                max_actions=max_actions,
             )
             coll_s = time.monotonic() - t0
             ep_stats = summarize_episodes(eps, coll_s)

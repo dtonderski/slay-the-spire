@@ -385,6 +385,63 @@ class TestV1Correctness(unittest.TestCase):
         )
         self.assertEqual(macro_eligibility(obs_boss, boss_actions), (False, True, True))
 
+    def test_heart_objective_collection_rewards_and_ppo_step(self) -> None:
+        from collector import (
+            HEART_ACT4_ENTRY_BONUS,
+            HEART_ACT_CLEAR_BONUS,
+            HEART_PROGRESS_FLOOR,
+            HEART_PROGRESS_SCALE,
+            collect_episodes,
+        )
+        from train import summarize_episodes
+
+        torch.manual_seed(17)
+        device = torch.device("cpu")
+        ca = CombatActor(width=32, layers=1, heads=4).to(device)
+        cc = CombatCritic(width=32, layers=1, heads=4).to(device)
+        ma = MacroActor(width=32, layers=1, heads=4).to(device)
+        mc = MacroCritic(width=32, layers=1, heads=4).to(device)
+
+        eps = collect_episodes(
+            ["2001", "2002", "2003", "2004"],
+            [21, 22, 23, 24],
+            ca,
+            ma,
+            device=device,
+            objective="heart",
+            greedy=False,
+        )
+        self.assertEqual(len(eps), 4)
+        for ep in eps:
+            self.assertIn(ep.status, ("death", "act3_clear", "heart_clear"))
+            self.assertIsNotNone(ep.total_reward)
+            assert ep.total_reward is not None
+            # Exact telescoping reward check (zero explicit key bonus!)
+            expected = (
+                HEART_PROGRESS_SCALE * min(ep.progress.furthest_floor, HEART_PROGRESS_FLOOR) / HEART_PROGRESS_FLOOR
+                + HEART_ACT_CLEAR_BONUS * ep.progress.acts_cleared
+                + (HEART_ACT4_ENTRY_BONUS if ep.progress.furthest_act >= 4 else 0.0)
+            )
+            self.assertAlmostEqual(ep.total_reward, expected, places=5)
+
+        opts = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
+        metrics = ppo_update(
+            eps,
+            ca,
+            cc,
+            ma,
+            mc,
+            *opts,
+            PPOConfig(epochs=2, minibatch_size=64, entropy_coef=0.01, macro_entropy_coef=0.03),
+            np.random.default_rng(19),
+            device,
+        )
+        self.assertLess(metrics["combat/epoch0_max_lp_err"], 1e-4)
+        self.assertLess(metrics["macro/epoch0_max_lp_err"], 1e-4)
+        stats = summarize_episodes(eps, 1.0)
+        for key in ("heart_win_rate", "act4_entry_rate", "act3_clear_rate", "all_keys_rate", "mean_floor"):
+            self.assertIn(key, stats)
+
 
 if __name__ == "__main__":
     unittest.main()
