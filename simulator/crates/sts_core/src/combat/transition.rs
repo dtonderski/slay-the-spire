@@ -711,12 +711,9 @@ fn process_internal_queue_owned(
                 // The target's onExhaust callbacks are addToBot actions on the
                 // original UseCardAction. A Double Tap/Necronomicon copy is a
                 // later card-use boundary, so these callbacks must drain before
-                // its PlayCardCopy marker. This is observable when Dark Embrace
-                // draws between the two Wild Strike Wounds in FIDL01320.
-                if let Some(index) = queue
-                    .iter()
-                    .position(|action| matches!(action, InternalAction::PlayCardCopy { .. }))
-                {
+                // the copy-skip window; otherwise a lethal original skips its
+                // own Feel No Pain / Dead Branch / Dark Embrace callbacks.
+                if let Some(index) = queue.iter().position(is_copied_card_boundary) {
                     queue.insert(index, follow_up);
                 } else {
                     push_follow_up(&mut queue, follow_up, card_in_use_is_whirlwind(&next));
@@ -803,11 +800,8 @@ fn process_internal_queue_owned(
                     let index = queue
                         .iter()
                         .position(|a| {
-                            matches!(
-                                a,
-                                InternalAction::PlayCardCopy { .. }
-                                    | InternalAction::ResolveTopDrawCard { .. }
-                            )
+                            is_copied_card_boundary(a)
+                                || matches!(a, InternalAction::ResolveTopDrawCard { .. })
                         })
                         .unwrap_or(queue.len());
                     queue.insert(index, InternalAction::SettleForeignInfluenceSource);
@@ -983,10 +977,7 @@ fn push_follow_up(
             | InternalAction::GainMasterReality
     ) {
         // Ordinary ApplyPowerActions drain before the next copied CardQueueItem.
-        if let Some(index) = queue
-            .iter()
-            .position(|a| matches!(a, InternalAction::PlayCardCopy { .. }))
-        {
+        if let Some(index) = queue.iter().position(is_copied_card_boundary) {
             queue.insert(index, follow_up);
             return;
         }
@@ -1074,14 +1065,7 @@ fn push_follow_up(
         // queue services a Double Tap/Necronomicon copy, so that later card
         // sees Vulnerable. Hits already queued by one multi-hit card remain
         // ahead of this follow-up and do not see it.
-        if let Some(index) = queue.iter().position(|action| {
-            matches!(
-                action,
-                InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
-                    | InternalAction::SkipCopiedCardEffectsIfCombatDone
-                    | InternalAction::PlayCardCopy { .. }
-            )
-        }) {
+        if let Some(index) = queue.iter().position(is_copied_card_boundary) {
             queue.insert(index, follow_up);
             return;
         }
@@ -1092,14 +1076,7 @@ fn push_follow_up(
         // Double Tap copy. Body Slam's copy must read that block (FIDL01618).
         // Do not insert inside the copy-skip window: a lethal original would
         // skip Rage and Juggernaut (FIDL01768 Anger).
-        if let Some(index) = queue.iter().position(|action| {
-            matches!(
-                action,
-                InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
-                    | InternalAction::SkipCopiedCardEffectsIfCombatDone
-                    | InternalAction::PlayCardCopy { .. }
-            )
-        }) {
+        if let Some(index) = queue.iter().position(is_copied_card_boundary) {
             queue.insert(index, follow_up);
             return;
         }
@@ -1282,12 +1259,11 @@ fn push_follow_up(
             return;
         }
         // Pain.triggerOnOtherCardPlayed is addToTop on the action queue.
-        // Double Tap's copy is a later card-queue item, so Pain/Rupture from
-        // the original settle before the copy hits (FIDL02397 Pummel+).
-        if let Some(index) = queue
-            .iter()
-            .position(|action| matches!(action, InternalAction::PlayCardCopy { .. }))
-        {
+        // Double Tap / Necronomicon copies are later card-queue items, so
+        // Pain/Rupture from the original must settle before the copy-skip
+        // window — otherwise a lethal original skips its own Pain HP loss
+        // (FIDL00999, FIDL01025, QLFN00014; FIDL02397 Pummel+).
+        if let Some(index) = queue.iter().position(is_copied_card_boundary) {
             queue.insert(index, follow_up);
             return;
         }
@@ -1353,10 +1329,7 @@ fn push_follow_up(
         // Letter Opener (DealUnmodifiedDamage) must resolve first (FIDL00428);
         // without LO, keep Malleable before the outer MoveCard/UseCard settle so
         // Dead Branch / exhaust RNG stays aligned (trace-2026-07-06 Havoc).
-        if let Some(index) = queue
-            .iter()
-            .position(|action| matches!(action, InternalAction::PlayCardCopy { .. }))
-        {
+        if let Some(index) = queue.iter().position(is_copied_card_boundary) {
             queue.insert(index, follow_up);
             return;
         }
@@ -1424,11 +1397,9 @@ fn push_follow_up(
         InternalAction::GainStrength { .. } | InternalAction::GainDexterity { .. }
     ) {
         // Shuriken / Kunai onUseCard is addToBot ApplyPower. Double Tap's copy
-        // is a later card-queue item, so the copy sees the new Strength/Dex.
-        if let Some(index) = queue
-            .iter()
-            .position(|action| matches!(action, InternalAction::PlayCardCopy { .. }))
-        {
+        // is a later card-queue item, so the copy sees the new Strength/Dex and
+        // a lethal original must not skip the original play's relic buff.
+        if let Some(index) = queue.iter().position(is_copied_card_boundary) {
             queue.insert(index, follow_up);
             return;
         }
@@ -5108,17 +5079,19 @@ fn resume_actions_after_hand_select(
     Ok(())
 }
 
+fn is_copied_card_boundary(action: &InternalAction) -> bool {
+    matches!(
+        action,
+        InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
+            | InternalAction::SkipCopiedCardEffectsIfCombatDone
+            | InternalAction::PlayCardCopy { .. }
+    )
+}
+
 fn split_copied_card_pending(
     mut pending_actions: VecDeque<InternalAction>,
 ) -> (VecDeque<InternalAction>, VecDeque<InternalAction>) {
-    let index = pending_actions.iter().position(|action| {
-        matches!(
-            action,
-            InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
-                | InternalAction::SkipCopiedCardEffectsIfCombatDone
-                | InternalAction::PlayCardCopy { .. }
-        )
-    });
+    let index = pending_actions.iter().position(is_copied_card_boundary);
     let Some(index) = index else {
         return (pending_actions, VecDeque::new());
     };
@@ -17273,5 +17246,94 @@ mod tests {
         assert!(state.player.energy >= 0, "energy={}", state.player.energy);
         assert!(state.player.block >= 0, "block={}", state.player.block);
         state.validate().expect("post-confirm combat remains valid");
+    }
+
+    #[test]
+    fn lethal_double_tap_attack_still_resolves_original_pain_hp_loss() {
+        let mut state = CombatState::initial_fixture();
+        state.player.hp = 60;
+        state.player.max_hp = 80;
+        state.player.energy = 3;
+        state.double_tap_pending = 1;
+        state.player.powers.rupture = 1;
+        let mut second = state.monsters[0].clone();
+        second.id = MonsterId::new(2);
+        second.hp = 50;
+        second.max_hp = 50;
+        state.monsters[0].hp = 5;
+        state.monsters.push(second);
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), STRIKE_R_ID),
+            CardInstance::new(CardId::new(2), PAIN_ID),
+        ];
+
+        let target = state.monsters[0].id;
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(target),
+            },
+        )
+        .expect("lethal Double Tap Strike resolves");
+        assert!(!next.monsters[0].alive);
+        assert!(next.monsters[1].alive);
+        assert_eq!(
+            next.player.hp, 59,
+            "original attack must still lose 1 HP to Pain even when its copy is skipped"
+        );
+        assert_eq!(next.player.powers.strength, 1);
+
+        // Non-lethal control: both original and copy trigger Pain (-2 HP total).
+        let mut non_lethal = state.clone();
+        non_lethal.monsters[0].hp = 50;
+        let both = apply_combat_action(
+            &non_lethal,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(target),
+            },
+        )
+        .expect("non-lethal Double Tap Strike resolves");
+        assert_eq!(both.player.hp, 58);
+    }
+
+    #[test]
+    fn lethal_necronomicon_sever_soul_still_resolves_original_exhaust_and_relic_callbacks() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.feel_no_pain = 4;
+        state.player.authority.relics = vec![Relic::Necronomicon, Relic::Shuriken];
+        state.relic_counters.shuriken_attacks_this_turn = 2;
+        let mut second = state.monsters[0].clone();
+        second.id = MonsterId::new(2);
+        second.hp = 50;
+        second.max_hp = 50;
+        state.monsters[0].hp = 10;
+        state.monsters.push(second);
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), crate::content::cards::SEVER_SOUL_ID),
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+        ];
+
+        let target = state.monsters[0].id;
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(target),
+            },
+        )
+        .expect("lethal Necronomicon Sever Soul resolves");
+        assert!(!next.monsters[0].alive);
+        assert!(next.monsters[1].alive);
+        assert_eq!(
+            next.player.block, 4,
+            "original Sever Soul exhaust must still trigger Feel No Pain when copy is skipped"
+        );
+        assert_eq!(
+            next.player.powers.strength, 1,
+            "original 3rd attack must still trigger Shuriken when copy is skipped"
+        );
     }
 }
