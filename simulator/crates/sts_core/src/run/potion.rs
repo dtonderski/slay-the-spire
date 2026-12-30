@@ -777,16 +777,28 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
                 pending_actions,
             } => {
                 finish_potion_discovery_generations(combat, reward_kind);
-                let card_id = CardId::new(combat.next_card_instance_id()?);
+                let potion_copies = if combat.player.authority.relics.contains(&Relic::SacredBark) {
+                    2
+                } else {
+                    1
+                };
                 let choice = choices[index];
-                let mut card = CardInstance::combat_generated(card_id, choice.content_id, 0);
-                card.temp_cost_turn_only = true;
-                card = crate::combat::transition::upgrade_created_card_for_master_reality(
-                    combat, card,
-                )?;
-                // CommunicationMod exposes potion-generated cards after the cards that
-                // were already in hand, unlike Toolbox and Discovery rewards.
-                combat.piles.hand.push(card);
+                for _ in 0..potion_copies {
+                    let mut card =
+                        crate::combat::transition::make_generated_card(combat, choice.content_id)?;
+                    card = crate::combat::transition::upgrade_created_card_for_master_reality(
+                        combat, card,
+                    )?;
+                    crate::combat::cost::set_card_cost_for_turn(&mut card, 0)?;
+                    // DiscoveryAction adds each copy to hand while hand.size() < 10
+                    // (amount == 2 with hand.size() == 9 adds one to hand and one to
+                    // discard; hand.size() >= 10 adds both to discard).
+                    if combat.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
+                        combat.piles.hand.push(card);
+                    } else {
+                        combat.piles.discard_pile.push(card);
+                    }
+                }
                 settle_card_reward_potion_actions(combat, pending_actions)?;
                 next.card_random_rng_counter = combat.rng.card_random_rng.counter();
             }
@@ -4495,5 +4507,174 @@ mod tests {
             .hand
             .iter()
             .any(|card| card.id == CardId::new(10_002) && card.temp_cost == Some(0)));
+    }
+
+    #[test]
+    fn sacred_bark_doubles_discovery_potion_copies_with_hand_cap_overflow() {
+        for potion in [
+            Potion::Attack,
+            Potion::Skill,
+            Potion::Power,
+            Potion::Colorless,
+        ] {
+            let mut run = RunState::combat_fixture();
+            run.relics.push(crate::Relic::SacredBark);
+            run.potions = vec![potion];
+            run.empty_potion_slots = vec![1, 2];
+            {
+                let combat = run.combat.as_mut().expect("combat fixture");
+                combat.piles.hand.truncate(2);
+                combat.piles.discard_pile.clear();
+            }
+
+            let opened = apply_potion_action(
+                &run,
+                RunAction::UsePotion {
+                    slot: 0,
+                    target: None,
+                },
+            )
+            .expect("discovery potion opens card reward");
+            let chosen_content_id = opened
+                .combat
+                .as_ref()
+                .and_then(CombatState::potion_card_reward_choices)
+                .expect("potion card reward choices")[1]
+                .content_id;
+            let resolved =
+                apply_run_action(&opened, RunAction::ChooseCombatCardReward { index: 1 })
+                    .expect("choose potion reward card");
+            let combat = resolved.combat.as_ref().expect("combat remains open");
+            assert_eq!(combat.piles.hand.len(), 4);
+            assert_eq!(combat.piles.hand[2].content_id, chosen_content_id);
+            assert_eq!(combat.piles.hand[3].content_id, chosen_content_id);
+            assert_ne!(combat.piles.hand[2].id, combat.piles.hand[3].id);
+            assert_eq!(combat.piles.hand[2].temp_cost, Some(0));
+            assert!(combat.piles.hand[2].temp_cost_turn_only);
+            assert_eq!(combat.piles.hand[3].temp_cost, Some(0));
+            assert!(combat.piles.hand[3].temp_cost_turn_only);
+            assert!(combat.piles.discard_pile.is_empty());
+        }
+
+        // With 9 cards in hand and Sacred Bark, first copy goes to hand and second overflows to discard.
+        let mut nine_hand = RunState::combat_fixture();
+        nine_hand.relics.push(crate::Relic::SacredBark);
+        nine_hand.potions = vec![Potion::Skill];
+        nine_hand.empty_potion_slots = vec![1, 2];
+        {
+            let combat = nine_hand.combat.as_mut().expect("combat fixture");
+            combat.piles.hand = (1..=9)
+                .map(|id| CardInstance::new(CardId::new(100 + id), STRIKE_R_ID))
+                .collect();
+            combat.piles.discard_pile.clear();
+        }
+        let opened = apply_potion_action(
+            &nine_hand,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Skill potion opens card reward");
+        let chosen_content_id = opened
+            .combat
+            .as_ref()
+            .and_then(CombatState::potion_card_reward_choices)
+            .expect("choices")[0]
+            .content_id;
+        let resolved = apply_run_action(&opened, RunAction::ChooseCombatCardReward { index: 0 })
+            .expect("choose with 9-card hand");
+        let combat = resolved.combat.as_ref().expect("combat");
+        assert_eq!(combat.piles.hand.len(), 10);
+        assert_eq!(combat.piles.hand[9].content_id, chosen_content_id);
+        assert_eq!(combat.piles.discard_pile.len(), 1);
+        assert_eq!(combat.piles.discard_pile[0].content_id, chosen_content_id);
+        assert_eq!(combat.piles.discard_pile[0].temp_cost, Some(0));
+        assert!(combat.piles.discard_pile[0].temp_cost_turn_only);
+
+        // With 10 cards in hand and Sacred Bark, both copies overflow to discard.
+        let mut ten_hand = nine_hand;
+        ten_hand
+            .combat
+            .as_mut()
+            .expect("combat")
+            .piles
+            .hand
+            .push(CardInstance::new(CardId::new(110), STRIKE_R_ID));
+        let opened_ten = apply_potion_action(
+            &ten_hand,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Skill potion opens card reward at 10 cards");
+        let chosen_ten = opened_ten
+            .combat
+            .as_ref()
+            .and_then(CombatState::potion_card_reward_choices)
+            .expect("choices")[0]
+            .content_id;
+        let resolved_ten =
+            apply_run_action(&opened_ten, RunAction::ChooseCombatCardReward { index: 0 })
+                .expect("choose with 10-card hand");
+        let combat_ten = resolved_ten.combat.as_ref().expect("combat");
+        assert_eq!(combat_ten.piles.hand.len(), 10);
+        assert_eq!(combat_ten.piles.discard_pile.len(), 2);
+        assert_eq!(combat_ten.piles.discard_pile[0].content_id, chosen_ten);
+        assert_eq!(combat_ten.piles.discard_pile[1].content_id, chosen_ten);
+        assert_ne!(
+            combat_ten.piles.discard_pile[0].id,
+            combat_ten.piles.discard_pile[1].id
+        );
+    }
+
+    #[test]
+    fn potion_card_reward_preserves_x_cost_blood_for_blood_and_master_reality() {
+        let mut run = RunState::combat_fixture();
+        run.relics.push(crate::Relic::SacredBark);
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.piles.hand.clear();
+            combat.piles.discard_pile.clear();
+            combat.player.damage_events_this_combat = 2;
+            combat.player.powers.master_reality = true;
+            combat.decision = Some(CombatDecisionState::PotionCardReward {
+                choices: vec![
+                    CardInstance::new(CardId::new(500), crate::content::cards::WHIRLWIND_ID),
+                    CardInstance::new(CardId::new(501), crate::content::cards::BLOOD_FOR_BLOOD_ID),
+                    CardInstance::new(CardId::new(502), STRIKE_R_ID),
+                ],
+                reward_kind: PotionCardRewardKind::Attack,
+                pending_actions: Default::default(),
+            });
+        }
+
+        // X-cost card keeps temp_cost == None and is upgraded by Master Reality on both copies.
+        let after_x = apply_run_action(&run, RunAction::ChooseCombatCardReward { index: 0 })
+            .expect("choose Whirlwind");
+        let x_hand = &after_x.combat.as_ref().expect("combat").piles.hand;
+        assert_eq!(x_hand.len(), 2);
+        for card in x_hand {
+            assert_eq!(card.content_id, crate::content::cards::WHIRLWIND_PLUS_ID);
+            assert_eq!(card.temp_cost, None);
+            assert!(!card.temp_cost_turn_only);
+        }
+
+        // Blood for Blood inherits damage_events_this_combat, upgrades via Master Reality,
+        // and sets turn-only cost 0.
+        let after_bfb = apply_run_action(&run, RunAction::ChooseCombatCardReward { index: 1 })
+            .expect("choose Blood for Blood");
+        let bfb_hand = &after_bfb.combat.as_ref().expect("combat").piles.hand;
+        assert_eq!(bfb_hand.len(), 2);
+        for card in bfb_hand {
+            assert_eq!(
+                card.content_id,
+                crate::content::cards::BLOOD_FOR_BLOOD_PLUS_ID
+            );
+            assert_eq!(card.blood_for_blood_cost_reduction, 2);
+            assert_eq!(card.temp_cost, Some(0));
+            assert!(card.temp_cost_turn_only);
+        }
     }
 }
