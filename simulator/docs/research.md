@@ -164,8 +164,8 @@ work is not globally prohibited. FIDL01364/1602 is the native power witness.
 This does not certify every existing upgrade adapter: other synthetic
 cost-changing cards still use a generic upgrade-flag path which does not update
 written cost overrides. A cost-written Creative AI copy is a source-backed
-investigation lead, not a trace-validated fix or capture-defect claim; track the
-independent audit in the shared backlog.
+investigation lead. [Issue #201](https://github.com/dtonderski/slay-the-spire/issues/201)
+tracks the audit. The interaction still needs a real-game witness.
 
 `Perseverance` is a1-cost self-retaining Skill:5 block, upgrade+2 block and
 magic2->3. `RestoreRetainedCardsAction` invokes onRetained on the actual

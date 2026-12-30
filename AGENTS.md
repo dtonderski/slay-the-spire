@@ -100,6 +100,21 @@ Real-game control uses the CommunicationMod bridge documented in
 - Read `simulator/docs/research.md` before changing RNG, action queues, save
   loading, or map/reward/shop generation.
 
+## Backlog
+
+- [GitHub Issues](https://github.com/dtonderski/slay-the-spire/issues) is the
+  only backlog. Search before filing. Use sub-issues for independently
+  actionable work. An open idea does not authorize starting it.
+- Apply an area label (`simulator`, `rl`, `pretraining`, `performance`,
+  `fairness`, `infrastructure`) and a type (`bug`, `investigation`,
+  `experiment`, `enhancement`). Reserve `priority` for explicit priorities.
+- When working an assigned issue, read its history, mark it `in-progress`
+  and identify the branch if applicable. Mark blockers with `blocked` and
+  explain what is needed. Remove stale status labels when work stops.
+- Record evidence separately from hypotheses. Link related PRs and close
+  investigations with a conclusion, including negative or inconclusive results.
+  Keep large logs and run artifacts out of issues.
+
 ## Knowledge maintenance
 
 - Keep maintained knowledge small: durable findings, contracts, and major
@@ -118,10 +133,6 @@ Real-game control uses the CommunicationMod bridge documented in
 - Preserve provenance for durable findings: cite target source methods, papers,
   or immutable traces as applicable. Never promote a hypothesis or source-backed
   rule to trace-validated behavior without real-game evidence for that scope.
-- Keep future ideas, deferred improvements, and investigation questions in the
-  root `TODO.md`, the shared repo-wide backlog. Distinguish queued work from
-  speculative ideas, link relevant research, and update or remove resolved items.
-  Do not create separate area-specific TODO lists for the same work.
 - Update `docs/project_history.md` only for major assumptions, rejected
   approaches, or settled experiments. Git and commit messages hold routine
   implementation history; do not create per-fix design documents or session logs.

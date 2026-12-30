@@ -15,7 +15,7 @@ This page routes readers to canonical documents; it does not duplicate them.
 | Replay rules and evidence | [Verification](../simulator/docs/verification.md), [corpus](../simulator/verification/corpus/README.md) |
 | Real-game control and collection | [Communication bridge](../simulator/tools/communication/README.md), [support mods](../simulator/mods/README.md) |
 | Combat and full-run RL status | [RL README](../rl/README.md) |
-| Queued work and investigation ideas | [Shared backlog](../TODO.md) |
+| Queued work and investigation ideas | [GitHub Issues](https://github.com/dtonderski/slay-the-spire/issues) |
 
 ## Durable findings and decisions
 
