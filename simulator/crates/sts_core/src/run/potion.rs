@@ -8,7 +8,6 @@ use crate::{
         confirm_hand_select, confirm_hand_select_without_retrieval,
         discard_select_ui_to_discard_index, draw_select_ui_to_draw_index,
         flush_pending_player_spikes_damage_if_ready, hand_select_ui_to_hand_index,
-        open_discard_select_with_max_choices,
     },
     combat::{
         apply_burning_blood, CombatDecisionState, CombatPhase, CombatState, DiscardSelectPurpose,
@@ -1638,8 +1637,16 @@ pub(crate) fn apply_validated_potion_action_owned(
                     next.card_random_rng_counter = combat.rng.card_random_rng.counter();
                 }
                 Potion::LiquidMemories => {
+                    defer_potion_use_relics = true;
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    open_discard_select_with_max_choices(combat, multiplier as usize)?;
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::OpenLiquidMemoriesSelection {
+                            max_choices: multiplier as usize,
+                        },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+                    }
                 }
                 Potion::Weak => {
                     let target = target.expect("validated weak potion target");
@@ -4713,5 +4720,151 @@ mod tests {
             assert_eq!(card.temp_cost, Some(0));
             assert!(card.temp_cost_turn_only);
         }
+    }
+
+    #[test]
+    fn toy_ornithopter_heals_after_liquid_memories_grid_closes() {
+        let mut run = RunState::combat_fixture();
+        run.hp = 50;
+        run.max_hp = 80;
+        run.relics.push(Relic::ToyOrnithopter);
+        run.potions = vec![Potion::LiquidMemories];
+        run.empty_potion_slots = vec![1, 2];
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.piles.discard_pile = vec![
+                CardInstance::new(CardId::new(11_000), STRIKE_R_ID),
+                CardInstance::new(CardId::new(11_001), DEFEND_R_ID),
+            ];
+        }
+
+        let opened = apply_potion_action(
+            &run,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Liquid Memories opens discard grid");
+        assert!(opened
+            .combat
+            .as_ref()
+            .and_then(CombatState::discard_select)
+            .is_some());
+        assert_eq!(
+            opened.hp, 50,
+            "Toy Ornithopter HealAction waits behind BetterDiscardPileToHandAction"
+        );
+
+        let chosen = apply_discard_select_choice(&opened, 0).expect("choose discard card");
+        assert!(chosen.combat.as_ref().unwrap().decision.is_none());
+        assert_eq!(
+            chosen.hp,
+            50 + crate::relic::TOY_ORNITHOPTER_HEAL,
+            "Toy Ornithopter heals after the discard grid closes"
+        );
+    }
+
+    #[test]
+    fn toy_ornithopter_heals_immediately_when_liquid_memories_skips_grid() {
+        for discard_cards in [
+            Vec::new(),
+            vec![CardInstance::new(CardId::new(11_100), STRIKE_R_ID)],
+        ] {
+            let mut run = RunState::combat_fixture();
+            run.hp = 50;
+            run.max_hp = 80;
+            run.relics.push(Relic::ToyOrnithopter);
+            run.potions = vec![Potion::LiquidMemories];
+            run.empty_potion_slots = vec![1, 2];
+            run.combat.as_mut().expect("combat").piles.discard_pile = discard_cards;
+
+            let after = apply_potion_action(
+                &run,
+                RunAction::UsePotion {
+                    slot: 0,
+                    target: None,
+                },
+            )
+            .expect("Liquid Memories resolves without grid");
+            assert!(after.combat.as_ref().unwrap().decision.is_none());
+            assert_eq!(after.hp, 50 + crate::relic::TOY_ORNITHOPTER_HEAL);
+        }
+    }
+
+    #[test]
+    fn liquid_memories_queues_behind_an_open_combat_selection_and_defers_toy_ornithopter() {
+        let mut run = RunState::combat_fixture();
+        run.hp = 50;
+        run.max_hp = 80;
+        run.relics.push(Relic::ToyOrnithopter);
+        run.potions = vec![Potion::Elixir, Potion::LiquidMemories];
+        run.empty_potion_slots = vec![2];
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(11_200), STRIKE_R_ID),
+                CardInstance::new(CardId::new(11_201), DEFEND_R_ID),
+            ];
+            combat.piles.discard_pile = vec![
+                CardInstance::new(CardId::new(11_202), BASH_ID),
+                CardInstance::new(CardId::new(11_203), CLEAVE_ID),
+            ];
+        }
+
+        let elixir_open = apply_potion_action(
+            &run,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Elixir opens exhaust selection");
+        assert!(elixir_open
+            .combat
+            .as_ref()
+            .unwrap()
+            .exhaust_select()
+            .is_some());
+        assert_eq!(elixir_open.hp, 50);
+
+        let queued = apply_potion_action(
+            &elixir_open,
+            RunAction::UsePotion {
+                slot: 1,
+                target: None,
+            },
+        )
+        .expect("Liquid Memories queues behind Elixir");
+        assert!(
+            queued.combat.as_ref().unwrap().exhaust_select().is_some(),
+            "Elixir remains active while Liquid Memories waits in pending_actions"
+        );
+        assert_eq!(queued.hp, 50);
+
+        let after_elixir = apply_exhaust_select_confirm(&queued).expect("confirm Elixir");
+        assert!(
+            after_elixir
+                .combat
+                .as_ref()
+                .unwrap()
+                .discard_select()
+                .is_some(),
+            "Liquid Memories opens after Elixir closes"
+        );
+        assert_eq!(
+            after_elixir.hp,
+            50 + crate::relic::TOY_ORNITHOPTER_HEAL,
+            "Elixir's Toy Ornithopter heal runs before Liquid Memories opens, while Liquid Memories' heal waits"
+        );
+
+        let after_lm =
+            apply_discard_select_choice(&after_elixir, 0).expect("choose Liquid Memories card");
+        assert!(after_lm.combat.as_ref().unwrap().decision.is_none());
+        assert_eq!(
+            after_lm.hp,
+            50 + 2 * crate::relic::TOY_ORNITHOPTER_HEAL,
+            "Liquid Memories' Toy Ornithopter heal runs after its grid closes"
+        );
     }
 }

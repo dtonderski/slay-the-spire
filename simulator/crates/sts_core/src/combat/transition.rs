@@ -329,6 +329,7 @@ fn is_post_lethal_cancelled_action(action: &InternalAction) -> bool {
             | InternalAction::OpenPotionCardReward { .. }
             | InternalAction::OpenElixirSelection
             | InternalAction::OpenGamblersBrewSelection
+            | InternalAction::OpenLiquidMemoriesSelection { .. }
             | InternalAction::AddDistractionSkillToHand { .. }
             // Conclude queues PressEndTurnButtonAction, not a DAMAGE action.
             | InternalAction::ForceEndTurn
@@ -1539,6 +1540,7 @@ fn is_player_selection_action(action: &InternalAction) -> bool {
             | InternalAction::AwaitExhaustSelect { .. }
             | InternalAction::OpenElixirSelection
             | InternalAction::OpenGamblersBrewSelection
+            | InternalAction::OpenLiquidMemoriesSelection { .. }
             | InternalAction::OpenPotionCardReward { .. }
             | InternalAction::OpenDiscoveryCardReward { .. }
             | InternalAction::OpenForeignInfluenceCardReward { .. }
@@ -1679,6 +1681,15 @@ fn apply_internal_action_with_defer(
                     open_gambling_chip_select(state)?;
                 }
             }
+            Ok(Vec::new())
+        }
+        InternalAction::OpenLiquidMemoriesSelection { max_choices } => {
+            if state.decision.is_some() {
+                return Err(SimError::InvalidState(
+                    "potion selector started before prior decision closed",
+                ));
+            }
+            open_discard_select_with_max_choices(state, max_choices)?;
             Ok(Vec::new())
         }
         InternalAction::HealPlayer { amount } => defense_actions::heal_player(state, amount),

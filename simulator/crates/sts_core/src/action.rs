@@ -350,9 +350,12 @@ pub enum InternalAction {
         card_id: CardId,
         from: CardPile,
     },
-    /// Potion addToBot selectors read the live hand only when this action starts.
+    /// Potion addToBot selectors read the live pile only when this action starts.
     OpenElixirSelection,
     OpenGamblersBrewSelection,
+    OpenLiquidMemoriesSelection {
+        max_choices: usize,
+    },
     /// Discovery potions generate their offer only when their queued action starts.
     OpenPotionCardReward {
         reward_kind: crate::combat::PotionCardRewardKind,
