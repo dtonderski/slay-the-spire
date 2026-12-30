@@ -2501,12 +2501,13 @@ fn seed_start_victory_simulated_subset(run: &RunState) -> Value {
     })
 }
 
-fn seed_start_complete_simulated_subset(run: &RunState) -> Value {
+fn seed_start_complete_simulated_subset(run: &RunState, game_over_pending: bool) -> Value {
     debug_assert_eq!(run.phase, RunPhase::Complete);
-    // A positive-HP Complete run is the terminal Spire Heart outcome. The
-    // Heart event has already advanced the room to Victory, so phase—not the
-    // prior room kind—owns the GAME_OVER presentation.
-    if run.hp <= 0 {
+    // Combat deaths already consumed their GAME_OVER PROCEED while still in
+    // RunPhase::Combat (CombatPhase::Lost), so Complete projects run_over=true.
+    // Non-combat completions (Spire Heart victory, Act 4 victory, and lethal
+    // event damage) enter Complete at the GAME_OVER screen and exit on PROCEED.
+    if !game_over_pending {
         return json!({ "run_over": true });
     }
     json!({

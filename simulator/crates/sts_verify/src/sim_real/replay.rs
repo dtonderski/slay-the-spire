@@ -42,6 +42,7 @@ fn compare_direct_run(
     action: &TraceAction,
     post: &TraceState,
     run: &RunState,
+    terminal_game_over_pending: bool,
 ) -> Result<(), String> {
     // A collector can terminate the CommunicationMod process immediately after
     // a valid action. With no game_state there is no authoritative room snapshot
@@ -60,7 +61,7 @@ fn compare_direct_run(
             report,
             action,
             json!({ "in_game": false }),
-            json!({ "in_game": run.phase != RunPhase::Complete }),
+            json!({ "in_game": run.phase != RunPhase::Complete || terminal_game_over_pending }),
         );
         return Ok(());
     }
@@ -136,7 +137,7 @@ fn compare_direct_run(
             ),
             RunPhase::Complete => (
                 seed_start_victory_observed_subset(&post.message),
-                seed_start_complete_simulated_subset(run),
+                seed_start_complete_simulated_subset(run, terminal_game_over_pending),
             ),
         }
     };
@@ -318,6 +319,7 @@ pub(super) fn direct_decision(run: &RunState, command: &str) -> Result<RunDecisi
 #[derive(Default)]
 pub(super) struct StreamingSeedStartReplay {
     seed_sim: Option<RunState>,
+    terminal_game_over_pending: bool,
 }
 
 pub(super) struct SeedStartReplayInputs<'a> {
@@ -351,10 +353,11 @@ pub(super) fn verify_seed_start_transition(
         } else {
             match initialize_run(start, boss_unlocks, profile) {
                 Ok(run) => {
-                    if let Err(reason) = compare_direct_run(report, action, post, &run) {
+                    if let Err(reason) = compare_direct_run(report, action, post, &run, false) {
                         Some(boundary(action, "invalid_direct_projection", reason))
                     } else {
                         state.seed_sim = Some(run);
+                        state.terminal_game_over_pending = false;
                         None
                     }
                 }
@@ -370,12 +373,7 @@ pub(super) fn verify_seed_start_transition(
             ));
         };
         if current.phase == RunPhase::Complete
-            && (current.current_act == 4
-                || current.event.as_ref().is_some_and(|event| {
-                    event.event == sts_core::adapter_internals::Event::SpireHeart
-                        && event.stage == 4
-                        && event.choices.is_empty()
-                }))
+            && state.terminal_game_over_pending
             && action.command.trim().eq_ignore_ascii_case("PROCEED")
         {
             if !external_rng.is_empty() {
@@ -393,7 +391,11 @@ pub(super) fn verify_seed_start_transition(
                     }),
                     json!({ "in_game": false }),
                 );
-                seed_start_take_first_diff_boundary(report)
+                let diff = seed_start_take_first_diff_boundary(report);
+                if diff.is_none() {
+                    state.terminal_game_over_pending = false;
+                }
+                diff
             }
         } else if command_head_eq(&action.command, "STATE")
             || command_head_eq(&action.command, "WAIT")
@@ -406,7 +408,13 @@ pub(super) fn verify_seed_start_transition(
                     "unconsumed_external_rng",
                     "observation command cannot consume external RNG",
                 ))
-            } else if let Err(reason) = compare_direct_run(report, action, post, current) {
+            } else if let Err(reason) = compare_direct_run(
+                report,
+                action,
+                post,
+                current,
+                state.terminal_game_over_pending,
+            ) {
                 Some(boundary(action, "invalid_direct_projection", reason))
             } else {
                 None
@@ -442,11 +450,20 @@ pub(super) fn verify_seed_start_transition(
                             ),
                         )),
                         Ok(next) => {
-                            if let Err(reason) = compare_direct_run(report, action, post, &next)
-                            {
+                            let next_terminal_game_over_pending = source.phase != RunPhase::Complete
+                                && next.phase == RunPhase::Complete
+                                && source.phase != RunPhase::Combat;
+                            if let Err(reason) = compare_direct_run(
+                                report,
+                                action,
+                                post,
+                                &next,
+                                next_terminal_game_over_pending,
+                            ) {
                                 Some(boundary(action, "invalid_direct_projection", reason))
                             } else {
                                 state.seed_sim = Some(next);
+                                state.terminal_game_over_pending = next_terminal_game_over_pending;
                                 None
                             }
                         }
@@ -573,5 +590,268 @@ mod tests {
             assert!(apply_run_decision_action(&run, decision).is_err());
         }
         assert_eq!(run, before);
+    }
+
+    #[test]
+    fn event_death_projects_game_over_then_exits_on_proceed_once() {
+        let mut run = RunState::seeded_ironclad(1, 0);
+        run.phase = RunPhase::Event;
+        run.current_act = 2;
+        run.current_floor = 27;
+        run.hp = 10;
+        run.max_hp = 80;
+        run.gold = 42;
+        run.event = Some(sts_core::adapter_internals::EventScreen {
+            event: sts_core::adapter_internals::Event::ForgottenAltar,
+            choices: vec![
+                sts_core::adapter_internals::EventChoice {
+                    label: "Sacrifice".to_owned(),
+                },
+                sts_core::adapter_internals::EventChoice {
+                    label: "Desecrate".to_owned(),
+                },
+            ],
+            stage: 0,
+            event_data: 0,
+        });
+        let start = StartRunCommand {
+            character: "IRONCLAD".to_owned(),
+            ascension: 0,
+            external_seed: "1".to_owned(),
+            numeric_seed: 1,
+            verification_starting_hp: 80,
+        };
+        let profile = TraceProfile {
+            note_card: None,
+            note_upgrades: 0,
+            final_act_available: None,
+        };
+        let inputs = SeedStartReplayInputs {
+            start: &start,
+            boss_unlocks: BossUnlockState::default(),
+            profile: &profile,
+            source_playtime_seconds: None,
+        };
+        let mut replay = StreamingSeedStartReplay {
+            seed_sim: Some(run),
+            terminal_game_over_pending: false,
+        };
+        let mut report = SimRealReport {
+            total_actions: 0,
+            verified_actions: 0,
+            terminal: false,
+            failure: None,
+            unexpected_diff: None,
+        };
+
+        let choose_action = TraceAction {
+            step: 1,
+            command: "CHOOSE 0".to_owned(),
+            command_meta: None,
+            playtime_seconds: None,
+        };
+        let game_over_post = TraceState {
+            step: 1,
+            message: json!({
+                "in_game": true,
+                "game_state": {
+                    "screen_type": "GAME_OVER",
+                    "floor": 27,
+                    "gold": 42,
+                    "current_hp": 0,
+                    "max_hp": 85
+                }
+            }),
+        };
+        assert!(verify_seed_start_transition(
+            &mut replay,
+            &choose_action,
+            &game_over_post,
+            &[],
+            &mut report,
+            inputs,
+        )
+        .is_none());
+        assert!(replay.terminal_game_over_pending);
+
+        // STATE on GAME_OVER preserves terminal_game_over_pending and fails closed if
+        // observed skips GAME_OVER with in_game=false + available_commands=["start"].
+        let state_action = TraceAction {
+            step: 2,
+            command: "STATE".to_owned(),
+            command_meta: None,
+            playtime_seconds: None,
+        };
+        assert!(verify_seed_start_transition(
+            &mut replay,
+            &state_action,
+            &game_over_post,
+            &[],
+            &mut report,
+            SeedStartReplayInputs {
+                start: &start,
+                boss_unlocks: BossUnlockState::default(),
+                profile: &profile,
+                source_playtime_seconds: None,
+            },
+        )
+        .is_none());
+        assert!(replay.terminal_game_over_pending);
+
+        let mut early_exit_report = SimRealReport {
+            total_actions: 0,
+            verified_actions: 0,
+            terminal: false,
+            failure: None,
+            unexpected_diff: None,
+        };
+        let premature_exit_post = TraceState {
+            step: 2,
+            message: json!({ "in_game": false, "available_commands": ["start"] }),
+        };
+        assert!(verify_seed_start_transition(
+            &mut replay,
+            &state_action,
+            &premature_exit_post,
+            &[],
+            &mut early_exit_report,
+            SeedStartReplayInputs {
+                start: &start,
+                boss_unlocks: BossUnlockState::default(),
+                profile: &profile,
+                source_playtime_seconds: None,
+            },
+        )
+        .is_some());
+        assert!(replay.terminal_game_over_pending);
+
+        let proceed_action = TraceAction {
+            step: 3,
+            command: "PROCEED".to_owned(),
+            command_meta: None,
+            playtime_seconds: None,
+        };
+        let exit_post = TraceState {
+            step: 3,
+            message: json!({ "in_game": false }),
+        };
+        assert!(verify_seed_start_transition(
+            &mut replay,
+            &proceed_action,
+            &exit_post,
+            &[],
+            &mut report,
+            SeedStartReplayInputs {
+                start: &start,
+                boss_unlocks: BossUnlockState::default(),
+                profile: &profile,
+                source_playtime_seconds: None,
+            },
+        )
+        .is_none());
+        assert!(!replay.terminal_game_over_pending);
+
+        // A second PROCEED after GAME_OVER already closed must fail closed.
+        let duplicate_proceed = TraceAction {
+            step: 4,
+            command: "PROCEED".to_owned(),
+            command_meta: None,
+            playtime_seconds: None,
+        };
+        assert!(verify_seed_start_transition(
+            &mut replay,
+            &duplicate_proceed,
+            &exit_post,
+            &[],
+            &mut report,
+            SeedStartReplayInputs {
+                start: &start,
+                boss_unlocks: BossUnlockState::default(),
+                profile: &profile,
+                source_playtime_seconds: None,
+            },
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn combat_loss_proceed_leaves_no_pending_game_over_and_rejects_duplicate_proceed() {
+        let mut run = RunState::combat_fixture();
+        run.current_act = 4;
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.player.hp = 0;
+            combat.phase = sts_core::adapter_internals::CombatPhase::Lost;
+        }
+        let start = StartRunCommand {
+            character: "IRONCLAD".to_owned(),
+            ascension: 0,
+            external_seed: "1".to_owned(),
+            numeric_seed: 1,
+            verification_starting_hp: 80,
+        };
+        let profile = TraceProfile {
+            note_card: None,
+            note_upgrades: 0,
+            final_act_available: None,
+        };
+        let mut replay = StreamingSeedStartReplay {
+            seed_sim: Some(run),
+            terminal_game_over_pending: false,
+        };
+        let mut report = SimRealReport {
+            total_actions: 0,
+            verified_actions: 0,
+            terminal: false,
+            failure: None,
+            unexpected_diff: None,
+        };
+        let proceed_action = TraceAction {
+            step: 1,
+            command: "PROCEED".to_owned(),
+            command_meta: None,
+            playtime_seconds: None,
+        };
+        let exit_post = TraceState {
+            step: 1,
+            message: json!({ "in_game": false }),
+        };
+        assert!(verify_seed_start_transition(
+            &mut replay,
+            &proceed_action,
+            &exit_post,
+            &[],
+            &mut report,
+            SeedStartReplayInputs {
+                start: &start,
+                boss_unlocks: BossUnlockState::default(),
+                profile: &profile,
+                source_playtime_seconds: None,
+            },
+        )
+        .is_none());
+        assert!(!replay.terminal_game_over_pending);
+
+        // Even in Act 4, a second PROCEED after combat-loss exit must fail closed.
+        let duplicate = TraceAction {
+            step: 2,
+            command: "PROCEED".to_owned(),
+            command_meta: None,
+            playtime_seconds: None,
+        };
+        assert!(verify_seed_start_transition(
+            &mut replay,
+            &duplicate,
+            &exit_post,
+            &[],
+            &mut report,
+            SeedStartReplayInputs {
+                start: &start,
+                boss_unlocks: BossUnlockState::default(),
+                profile: &profile,
+                source_playtime_seconds: None,
+            },
+        )
+        .is_some());
     }
 }
