@@ -6,24 +6,9 @@ this file retains only source findings that are difficult to recover from code.
 
 Target source refers to the PC `12-18-2022` desktop JAR unless stated otherwise.
 
-## Authorities and prior art
-
-- [CommunicationMod](https://github.com/ForgottenArbiter/CommunicationMod) is
-  the primary real-game observation/control source. Its output is not complete
-  hidden state.
-- [sts_lightspeed](https://github.com/gamerpuppy/sts_lightspeed) is the closest
-  simulator prior art for named RNG streams, save counters, Java/libGDX RNG,
-  action queues, maps, rewards, shops, and content. It is a secondary oracle,
-  never game authority.
-- [spirecomm](https://github.com/ForgottenArbiter/spirecomm) is useful for
-  CommunicationMod client/schema patterns.
-- `rusted-spire`, `conquer-the-spire`, `bottled_ai`, `borg_the_spire`, and
-  `gym-sts` are architectural comparisons, not parity authorities.
-- RunHistoryPlus and run-history datasets support distribution checks, not
-  transition parity.
-
-The simulator keeps explicit action queues and named RNG streams. Immediate-
-effect simplifications are unsuitable for exact replay.
+[CommunicationMod](../tools/communication/README.md) exposes observable game
+behavior. Use the target source for hidden mechanics. Other simulators and
+historical run distributions cannot establish parity.
 
 ## Seed and RNG
 
@@ -50,7 +35,7 @@ Some gameplay calls use process-global `MathUtils.random`, whose position is not
 derivable from the run seed. The audited vanilla case is The Courier's colored
 replacement identity. Initial merchant stock and colorless replacement remain
 seeded. Capture any non-seeded gameplay draw as a typed call-time external input;
-never infer it from the observed result. See [`verification.md`](verification.md).
+never infer it from the observed result. See [replay](../README.md#replay).
 
 The audited path is `ShopScreen.purchaseCard` ->
 `AbstractDungeon.getCardFromPool(rarity, purchased.type, false)` ->
@@ -567,24 +552,8 @@ duration, rather than refreshing with max(existing, 2). Artifact rejects an
 incoming stack before duration arithmetic. FIDL00848 steps910/913 show2->4; after
 three END boundaries the remaining1 still prevents Iron Wave at step922.
 
-## Collection timing lesson
-
-A historical SuperFastMode fork multiplied gameplay delta and caused frame-rate-
-dependent skipped card retrieval. A later fork fixed action ticks but still
-corrupted the dungeon playtime clock. Those cohorts remain non-authoritative.
-Collection acceleration must separate visual timing from gameplay action ticks
-and the raw dungeon clock.
-
 `ExhaustAllNonAttackAction` snapshots hand in forward order but addToTop's each
 `ExhaustSpecificCardAction`, so Sever Soul's physical exhausts resolve in reverse
 hand order. This order survives into later Exhume indices: FIDL00022 step1580
 exhausts Defend/Fire Breathing/Dazed/Offering, then index3 at1586 returns Offering.
 Do not reverse the exhaust pile or bind to observed UUIDs to repair a bad batch.
-
-## Research discipline
-
-For new parity-sensitive behavior, record the target class/method or immutable
-trace in the change and test. Prefer decompiled target source plus trace evidence.
-Do not create a standalone design note for each fix; Git history, tests, and the
-trace corpus hold routine evidence. Update this file only for a durable finding
-that future implementation cannot readily recover.

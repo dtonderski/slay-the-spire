@@ -1,18 +1,26 @@
-# Slay the Spire Simulator and RL Workspace
+# Slay the Spire
 
-The simulator is the foundation for future fair agents. Any agent code under
-`rl` may depend on `simulator`. The simulator is standalone.
+The goal is to beat the Heart on Ascension 20 as Ironclad using only what a player
+can see or remember. [V1](rl/README.md) trains combat and run decisions together
+on natural A0 Act 1 starts. Report difficulty, seeds and compute with results.
 
-## Areas
+## Where to start
 
-- [`simulator/`](simulator/README.md): Rust simulator, verifier, Python binding,
-  trace corpus, collection tools, and support mods.
-- [`rl/`](rl/README.md): status of combat and full-run agent development.
-- [Project knowledge](docs/README.md): navigation to canonical contracts,
-  workflows, durable findings, research proposals, and project history.
-- [GitHub Issues](https://github.com/dtonderski/slay-the-spire/issues) tracks bugs, experiments, and ideas.
-- [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md): objective and fair-state boundary.
-- [`AGENTS.md`](AGENTS.md): development and verification rules.
+- [Simulator](simulator/README.md) — build, tests, strict trace replay and fuzzing.
+- [Fair API](simulator/docs/python_api.md) — visibility, action identity, Python and numeric batches.
+- [Training](rl/README.md) — PPO, evaluation and checkpoints.
+- [Collection](simulator/tools/communication/README.md) — game mods, bridge and capture.
+- [Parity research](simulator/docs/research.md) — target methods, RNG and effect ordering.
+- [History](docs/project_history.md) — measured results and rejected approaches.
+- [Agent rules](AGENTS.md) · [GitHub Issues](https://github.com/dtonderski/slay-the-spire/issues)
 
-The root [`Cargo.toml`](Cargo.toml) and `Cargo.lock` coordinate the Rust
-workspace. Build and verification commands live in the [simulator README](simulator/README.md).
+## Boundaries
+
+`rl` consumes `simulator` through the fair API. Dependencies run one way.
+Keep seeds, hidden order, private counters, snapshots and future outcomes out
+of policy inputs, including indirect signals from ordering, errors and timing.
+
+Replay advances from the initial state, accepted actions, explicit environmental
+inputs and game rules. Recorded observations are expected outputs only.
+Immutable game traces establish fidelity for the cases they cover. Evaluate
+playing strength separately.

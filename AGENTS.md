@@ -1,8 +1,8 @@
 # Agent Rules
 
 These rules apply across Rust, Python, bindings, collection tools, mods, and
-verification. Read `PROJECT_OVERVIEW.md` before implementation work and preserve
-its fair-state boundary. Use `docs/README.md` to find the relevant canonical docs.
+verification. Read `README.md` before implementation work and preserve
+its fair-state boundary.
 
 `rl` may depend on `simulator`; `simulator` must not depend on `rl`.
 
@@ -112,8 +112,17 @@ Real-game control uses the CommunicationMod bridge documented in
   and identify the branch if applicable. Mark blockers with `blocked` and
   explain what is needed. Remove stale status labels when work stops.
 - Record evidence separately from hypotheses. Link related PRs and close
-  investigations with a conclusion, including negative or inconclusive results.
+  investigations and experiments with a conclusion, even for negative or
+  inconclusive results.
   Keep large logs and run artifacts out of issues.
+
+## Experiments
+
+- Use one GitHub issue labeled `experiment` per research question. State the
+  hypothesis, how you'll test it, and what would count as success.
+- Log training runs automatically in W&B, grouped by issue number. Include
+  the commit, configuration, seeds, metrics, compute cost and checkpoint links.
+  Link the W&B group from the issue.
 
 ## Knowledge maintenance
 
@@ -121,7 +130,7 @@ Real-game control uses the CommunicationMod bridge documented in
   decisions. Prefer source definitions and generated references for API details
   rather than copying field lists, schema versions, or code into prose.
 - Keep one canonical explanation near its owning subsystem; link to it instead
-  of creating parallel guides. Use `docs/README.md` as the navigation index and
+  of creating parallel guides. Use `README.md` as the navigation index and
   update affected links when moving or retiring a document.
 - As part of implementation, read the affected canonical docs and update any
   changed contract, workflow, or durable finding in the same change. If no doc

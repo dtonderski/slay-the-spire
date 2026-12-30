@@ -1,114 +1,82 @@
-# Communication tools
+# Real-game collection
 
-CommunicationMod launches `trace_client.js` as its external process. The bridge
-records raw JSONL, publishes current session state, and exposes a guarded local
-TCP control socket used by the browser UI and collectors.
+Use the CommunicationMod bridge for real-game control. Run commands from the
+repository root. Collect once, [verify separately](../../README.md#replay),
+then review provenance before manual promotion. Preserve every capture.
 
-## Bridge and manual control
+## Setup
 
-- `trace_client.js`: stdin/stdout protocol bridge.
-- `trace_ui/`: current Node browser UI; run `npm start` there. It listens on
-  `127.0.0.1:8787` by default.
+- [CommunicationMod](https://github.com/ForgottenArbiter/CommunicationMod)
+  requires Slay the Spire, ModTheSpire and BaseMod. Supply their JARs in
+  `simulator/mods/lib/` as specified in the [POM](../../mods/CommunicationMod/pom.xml).
+  Build with `(cd simulator/mods/CommunicationMod && mvn clean package)`.
+  Clean builds prevent retired patch classes from surviving in the JAR.
+- Install the JAR in the game's mods directory. Configure its external process
+  to run Node with the absolute path to [trace_client.js](trace_client.js).
+  Keep stdout for the protocol. The bridge writes JSONL and session state.
+- [Abandon control](../../mods/abandon-run-control/install.ps1) exposes
+  `playtime_seconds` for Secret Portal and a manual abandon command.
+  [Verification bootstrap](../../mods/verification-bootstrap/install.ps1)
+  adds `START_VERIFY`, overriding both HP values once before publication.
+  These are instrumented starts. Both PowerShell scripts accept `-NoInstall`.
+- For manual control run `npm --prefix simulator/tools/communication/trace_ui start`
+  and open `http://127.0.0.1:8787`. `STS_BRIDGE_SESSION_DIR` overrides the
+  default session directory beside the bridge. `TRACE_CONTROL_PORT=0` picks
+  a free loopback port published in `session/status.json`.
 
-Session files live under `simulator/tools/communication/session/` unless
-`STS_BRIDGE_SESSION_DIR` selects another active CommunicationMod session.
-
-Set `TRACE_CONTROL_PORT=0` in the bridge's launch environment to select an
-available localhost port. The bridge publishes it in `session/status.json`.
-The socket accepts newline-delimited `hello`,
-`acquire`, `state`, and `command` messages. Commands require the current owner
-token and expected state identity/sequence. Only one command may be in flight.
-Accepted commands and stale-owner takeovers are trace-visible. A failed client
-socket is recorded as `control_socket_error`; it does not release ownership,
-cancel or resend an accepted command, or mark the whole game session exited.
-Inspect an unresolved accepted command through cached state, never by resending
-it. An inspection is not a replacement completion: collectors stop on an
-accepted-command observation timeout and require explicit review.
-
-When TCP control is enabled, legacy `next_command.txt` ingestion is disabled.
-Set `TRACE_ALLOW_FILE_COMMANDS=1` only for compatibility diagnostics.
-
-## Random fidelity collection
-
-`random_fidelity_collector.js` starts one real-game run and samples uniformly
-from every concrete gameplay command advertised by CommunicationMod. Known
-hangs and simulator divergences remain eligible because they are evidence. The
-collector writes one immutable trace and does not verify, minimize, or promote
-it. Startup checks the selected local bridge against HELLO and cached STATE,
-refusing existing ownership, pending work, or an in-progress game. It never
-requests stale-owner takeover, orphan cancellation, or automatic ABANDON.
-Errors and action-limit exhaustion exit nonzero and retain ownership/pending
-work for explicit inspection; only natural completion releases ownership.
-`STS_RANDOM_ABANDON_EXISTING` no longer enables automatic recovery. Do not
-restart a failed collector automatically or treat its incomplete trace as a
-successful run. Every gameplay completion must match the submitted command ID
-and exact +1 execution/settlement fences; STATE must match its poll ID without
-advancing those counters. PROFILE remains typed, transient, and fence-less.
-An accepted-command observation timeout fails closed rather than substituting a
-later cached state. A campaign stops at the first failure, including indefinite
-mode; there is no automatic retry or infrastructure backoff.
-
-`run_random_fidelity_campaign.js` supervises repeated runs and resumes from the
-first policy-seed gap backed by no sealed trace. Completion requires a matching
-`collected` / `game_over` ledger entry with a verified `trace_sha256`, not merely
-a matching metadata line or successful process exit. An exclusive `campaign.lock` prevents concurrent supervisors; it is removed
-only after natural batch completion. Existing locks are never stolen by PID.
-Incomplete/unsealed traces, missing sealed files, recorded failures, and an
-interrupted supervisor stop preflight rather than being retried as policy-seed
-gaps. Old unhashed ledgers are not completion evidence. Inspect the failure and
-use a fresh qualified output directory rather than rewriting records or
-silently recovering:
+## Campaigns
 
 ```bash
-node simulator/tools/communication/run_random_fidelity_campaign.js
+STS_RANDOM_MAX_RUNS=1 STS_RANDOM_OUTPUT_DIR=target/fresh-campaign \
+  node simulator/tools/communication/run_random_fidelity_campaign.js
 ```
 
-Important environment variables:
+- Start with an idle, unowned session. Keep one command in flight. Never
+  resend accepted commands, steal locks, auto-abandon or restart a failed
+  campaign. Inspect cached state and preserve pending work after timeouts.
+- The [collector](random_fidelity_collector.js) records PROFILE before START.
+  Require `choice_index_schema: 1`. Sample uniformly from executable commands,
+  including known failures. `selectable_choice_indices` indexes the original
+  `choice_list` even when some potion offers are unavailable. Never renumber.
+- Gameplay completions match command ID and advance execution and settlement
+  counters by exactly one. STATE matches the poll ID without advancing either.
+  PROFILE is transient. Cached observations cannot substitute for completion.
+- Only `STS_RANDOM_MAX_RUNS=0` runs indefinitely. Set `STS_RANDOM_POLICY_SEED`,
+  `STS_RANDOM_MAX_ACTIONS` and `STS_STARTING_HP` to positive integers when
+  overriding defaults. Record `STS_RANDOM_GAME_SEED_PREFIX` and
+  `STS_RANDOM_SOURCE_VERSION` with the build.
+- Resume only from a clean ledger with sealed `collected` / `game_over`
+  entries and matching trace hashes. Missing evidence, failures and interrupted
+  owners require review and a fresh output directory.
 
-- `STS_BRIDGE_SESSION_DIR`: active bridge session.
-- `STS_RANDOM_OUTPUT_DIR`: campaign output directory.
-- `STS_RANDOM_MAX_RUNS`: non-negative safe integer; only `0` means indefinite.
-- `STS_RANDOM_MAX_ACTIONS`, `STS_RANDOM_POLICY_SEED`, `STS_STARTING_HP`: positive
-  safe integers. Malformed, fractional, empty, negative, and overflowing values
-  fail before acquisition; values are not truncated or silently defaulted.
-- `STS_RANDOM_GAME_SEED_PREFIX`: game-seed prefix.
-- `STS_RANDOM_SOURCE_VERSION`: declared collection build/schema.
-- Legacy `STS_RANDOM_RETRY_DELAY_MS` / `STS_RANDOM_MAX_RETRY_DELAY_MS` no longer
-  enable retries.
+## Timing
 
-## Diagnostics and tests
+Build [SuperFastMode](https://github.com/Skrelpoid/SuperFastMode) with
+`NO_INSTALL=1 ./simulator/mods/superfastmode-collection/install.sh` under WSL.
+Deployment replaces the game's SuperFastMode.jar and requires a restart.
+Keep the [upstream license](../../mods/superfastmode-collection/LICENSE).
 
-- `trace_tools.js validate <trace.jsonl>` checks action/state pairing.
-- `trace_tools.js report <trace.jsonl>` summarizes multi-run traces.
+- Accelerate visual fades and death animations. Use fixed 1/60 gameplay action
+  ticks so `ExhaustAction` cannot expire while opening its selection. Keep
+  `AbstractDungeon.update` on raw time for playtime. Collection .1/.2 changed
+  that clock and cannot validate time-gated events.
+- Raw delta protects Gremlin Match clicks, `AbstractImageEvent`'s strict timer,
+  `ShowCardAndObtainEffect` with Omamori, `ExhaustCardEffect` attribute resets
+  and Smith/Toke grid ownership. See the [collection fork](../../mods/superfastmode-collection/).
+- Empty queues alone cannot prove readiness. Wait for key/card acquisition,
+  Souls, Recall/Dig, resumed Smith/Toke and Smoke Bomb transitions. Owned
+  Codex, Retain and combat selection screens can accept input with pending
+  work. Preserve queued actions and timers. Require fresh diagnostics-off Dig
+  coverage and same-command exhaust/retrieval evidence to qualify the build.
+- For isolated observation set JVM property `communicationmod.diagnostics.path`
+  to a fresh absolute file. `maxRecords`, `tailUpdates` and
+  `minCommandExecutionSeq` under the same prefix bound the window. Observe
+  truncation markers. Diagnostic writes can affect timing.
 
-From the repository root, the current Node tests can be run directly:
+## Checks
 
 ```bash
-node simulator/tools/communication/trace_client.test.js
-node simulator/tools/communication/random_fidelity_collector.test.js
-node --test simulator/tools/communication/random_fidelity_fail_closed.test.js
-node --test simulator/tools/communication/collection_review_regressions.test.js
-node --test simulator/tools/communication/choice_contract.test.js
-node simulator/tools/communication/run_random_fidelity_campaign.test.js
-node simulator/tools/communication/trace_tools.test.js
-node simulator/tools/communication/trace_ui/server.test.js
+node --test simulator/tools/communication/*.test.js simulator/tools/communication/trace_ui/server.test.js
+node simulator/tools/communication/trace_tools.js validate path/to/trace.jsonl
+node simulator/tools/communication/trace_tools.js report path/to/trace.jsonl
 ```
-
-New random collection requires CommunicationMod `choice_index_schema: 1` before
-START. `choice_list` retains stable UI offer indices; executable CHOOSE commands
-come from the producer's `selectable_choice_indices`, not a policy-side potion
-filter. Missing/malformed reward/shop selectability stops collection rather than
-silently retrying or reindexing. Schema-6/7 replay bindings keep their original
-meaning. See the mod README for the additive contract and synthetic cross-layer
-regressions.
-
-Trace collection never establishes parity. Verify immutable output separately
-with `sts_verify`, and review capture provenance before corpus promotion.
-
-Collection repairs and simulator parity repairs are separate changes. This
-collection-only revision does not carry PR #41's simulator-fidelity changes:
-in particular it does not reinterpret `WAIT` frames as gameplay milliseconds,
-change Match and Keep rules, or add map overlays. Those changes require separate
-source-backed review against the immutable captures. Promotion is also a separate
-manual operation; a retained capture or a successful replay alone is not approval
-for the permanent corpus.
