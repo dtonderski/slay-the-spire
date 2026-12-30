@@ -917,8 +917,11 @@ pub(super) fn gain_artifact(
     Ok(Vec::new())
 }
 
-pub(super) fn upgrade_all_combat_cards(state: &mut CombatState) -> SimResult<Vec<InternalAction>> {
-    upgrade_combat_cards(state)?;
+pub(super) fn upgrade_all_combat_cards(
+    state: &mut CombatState,
+    excluded_card_id: Option<CardId>,
+) -> SimResult<Vec<InternalAction>> {
+    upgrade_combat_cards(state, excluded_card_id)?;
     Ok(Vec::new())
 }
 

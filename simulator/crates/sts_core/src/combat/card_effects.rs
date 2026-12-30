@@ -1371,6 +1371,11 @@ fn append_copied_card_effects(
         card_id,
         content_id,
     });
+    for action in duplicated_effects.iter_mut() {
+        if let InternalAction::UpgradeCombatCards { excluded_card_id } = action {
+            *excluded_card_id = None;
+        }
+    }
     queue.append(duplicated_effects);
     queue.push_back(InternalAction::EndCopiedCardEffects);
 }
@@ -1837,7 +1842,9 @@ fn apotheosis_queue(
         InternalAction::SpendEnergy {
             amount: i32::from(definition.cost),
         },
-        InternalAction::UpgradeCombatCards,
+        InternalAction::UpgradeCombatCards {
+            excluded_card_id: Some(card_id),
+        },
         InternalAction::MoveCard {
             card_id,
             from: CardPile::Hand,
