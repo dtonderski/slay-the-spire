@@ -1149,11 +1149,10 @@ pub(super) fn validate_event_screen_authority(
                     "Accursed Blacksmith retains unexpected event data",
                 ));
             }
-            let expected_choices = if screen.stage == 0 {
-                labeled_choices(&["Forge", "Rummage", "Leave"])
-            } else {
-                labeled_choices(&["Leave"])
-            };
+            let expected_choices = accursed_blacksmith_choices(
+                screen.stage,
+                run.deck.iter().any(card_instance_is_upgradeable),
+            );
             if screen.choices != expected_choices {
                 return Err(SimError::InvalidState(
                     "Accursed Blacksmith choices do not match its stage",
@@ -3780,6 +3779,14 @@ fn golden_shrine_choices(stage: u32) -> Vec<EventChoice> {
     }
 }
 
+fn accursed_blacksmith_choices(stage: u32, has_upgradeable_cards: bool) -> Vec<EventChoice> {
+    match stage {
+        0 if has_upgradeable_cards => labeled_choices(&["Forge", "Rummage", "Leave"]),
+        0 => labeled_choices(&["Locked", "Rummage", "Leave"]),
+        _ => labeled_choices(&["Leave"]),
+    }
+}
+
 fn wing_statue_choices(stage: u32, can_attack: bool) -> Vec<EventChoice> {
     match stage {
         0 if can_attack => labeled_choices(&["Pray", "Destroy", "Leave"]),
@@ -4031,7 +4038,7 @@ pub fn event_screen(event: Event) -> EventScreen {
         Event::Neow => make_event_screen(event, neow_talk_choices(), 0),
         Event::SpireHeart => make_event_screen(event, spire_heart_choices(0, false), 0),
         Event::AccursedBlacksmith => {
-            make_event_screen(event, labeled_choices(&["Forge", "Rummage", "Leave"]), 0)
+            make_event_screen(event, accursed_blacksmith_choices(0, true), 0)
         }
         Event::BonfireElementals => make_event_screen(event, bonfire_elementals_choices(0), 0),
         Event::Designer => make_event_screen(event, labeled_choices(&["Continue"]), 0),
@@ -4177,6 +4184,11 @@ pub fn event_screen(event: Event) -> EventScreen {
 pub fn event_screen_for_run(run: &RunState, event: Event) -> EventScreen {
     match event {
         Event::Neow => make_event_screen(event, neow_option_choices(run), 1),
+        Event::AccursedBlacksmith => make_event_screen(
+            event,
+            accursed_blacksmith_choices(0, run.deck.iter().any(card_instance_is_upgradeable)),
+            0,
+        ),
         Event::Designer => designer_screen(run, 0, 0),
         Event::Vampires => make_event_screen(
             event,
@@ -9295,6 +9307,44 @@ mod tests {
             .expect("Accursed Blacksmith final leave returns to the map");
         assert_eq!(completed.phase, RunPhase::Idle);
         assert!(completed.event.is_none());
+    }
+
+    #[test]
+    fn accursed_blacksmith_locks_forge_without_upgradeable_cards() {
+        let mut run = RunState::seeded_ironclad(1, 0);
+        run.deck = vec![
+            CardInstance::new(CardId::new(1), STRIKE_R_PLUS_ID),
+            CardInstance::new(CardId::new(2), PAIN_ID),
+        ];
+        run.phase = RunPhase::Event;
+        run.event = Some(event_screen_for_run(&run, Event::AccursedBlacksmith));
+
+        run.validate()
+            .expect("locked Accursed Blacksmith screen validates");
+        assert_eq!(
+            run.event.as_ref().expect("event screen").choices,
+            labeled_choices(&["Locked", "Rummage", "Leave"])
+        );
+        assert_eq!(
+            legal_event_actions(&run).expect("legal actions"),
+            vec![
+                EventAction::Choose { choice_index: 1 },
+                EventAction::Choose { choice_index: 2 },
+            ]
+        );
+        assert_eq!(
+            apply_event_action(&run, EventAction::Choose { choice_index: 0 }),
+            Err(SimError::IllegalAction("event choice is locked"))
+        );
+
+        let after_rummage = apply_event_action(&run, EventAction::Choose { choice_index: 1 })
+            .expect("Rummage remains legal when Forge is locked");
+        assert!(has_relic_key(&after_rummage, Relic::WarpedTongs));
+        assert_eq!(after_rummage.pending_obtain_cards, vec![PAIN_ID]);
+
+        let after_leave = apply_event_action(&run, EventAction::Choose { choice_index: 2 })
+            .expect("Leave remains legal when Forge is locked");
+        assert_eq!(after_leave.event.as_ref().expect("leave screen").stage, 1);
     }
 
     #[test]
