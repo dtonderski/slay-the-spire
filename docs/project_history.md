@@ -89,6 +89,16 @@ public, decision-local choices derived from authoritative legality. Future
 search or learning systems should be built as consumers of that boundary and
 must earn complexity from a concrete experiment.
 
+The subsequent synthetic-combat and natural A0 run learners were retired for a
+fresh design of both agents. The deletion includes their models, feature
+encoders, checkpoint adapters, evaluation and the SlayTheData loadout pipeline.
+That pipeline fit independent final-loadout marginals by ending floor from
+historical A0 Ironclad runs. The ending-floor cohort measures inventories after
+each run's last logged choices, and the independent sampler loses correlations
+between cards, relics, and HP. Its synthetic roots therefore provide no estimate
+of naturally reached precombat states or policy strength. The original cohort
+definitions and fit checks are in the [retired loadout guide](https://github.com/dtonderski/slay-the-spire/blob/fb313e3d9d4f607b1fca178956f1dc8c4f1463fe/rl/tools/README.md).
+
 ## Durable lessons
 
 - Exact replay and data collection are different products and evidence.
@@ -174,8 +184,8 @@ Conclusion: this short-root/binary-reward recipe and simple explicit-health path
 were insufficient in the tested budget. Do not scale an unchanged run on the
 assumption the curriculum solved credit assignment. Root-level value calibration,
 context/action-family interactions, and exploration remain investigations; the
-broader curriculum idea is not ruled out. See the [current experimental
-workflow](../rl/run_training/README.md#synthetic-pre-boss-campfire-experiment).
+broader curriculum idea is not ruled out. The [original protocol](https://github.com/dtonderski/slay-the-spire/blob/fb313e3d9d4f607b1fca178956f1dc8c4f1463fe/rl/run_training/README.md#synthetic-pre-boss-campfire-experiment)
+is in Git history.
 
 ## Macro encoder diagnosis (November 2026)
 
@@ -201,15 +211,15 @@ held-out runs:
 | Position-free card counts | 0.809 | 0.686 | 0.711 | 0.73 / 0.76 / 0.73 |
 | Tokens with a small transformer | 0.808 | 0.705 | 0.711 | 0.76 / 0.76 / 0.74 |
 
-The hashed encoder was worse than plain scalars. This motivated the opt-in
-[token encoder](../rl/run_training/README.md#token-encoder). Limits: all states
-come from one policy with similar decks, the test is supervised prediction and
-not RL, and the token predictors there had no map input. No online training
-result exists for the token encoder yet.
+The hashed encoder was worse than plain scalars. This motivated an opt-in
+[token encoder](https://github.com/dtonderski/slay-the-spire/blob/fb313e3d9d4f607b1fca178956f1dc8c4f1463fe/rl/run_training/README.md#token-encoder)
+for the retired trainer. All states came from one policy with similar decks.
+The tests measured supervised prediction and the token predictors used no map
+input. The experiment ended without an online training result for that encoder.
 
 ## Open questions
 
 - What trace coverage is sufficient before large simulator-only training runs?
-- Which state/action representation and credit-assignment changes make the
-  experimental macro policy learn useful held-out decisions?
+- Which public state and action representations support useful held-out
+  decisions for a full-run policy?
 - What seed count and compute budget define the final A20 Heart claim?

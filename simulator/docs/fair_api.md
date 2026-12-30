@@ -65,8 +65,7 @@ public changes; these invariants are not real-game parity evidence.
 `decision()` returns a typed public observation and its actions; `step()` accepts
 an action from the current decision. The numeric batch interface transports
 public data from the same environment. See the [Python API](python_api.md) for
-usage and transport details and the [first-contact walkthrough](../../rl/examples/README.md)
-for policy integration.
+usage and transport details.
 
 The public wrapper does not expose a full-state JSON/snapshot export. Constructor
 seeds, synthetic specifications, revisions, and driver-side metadata still must
@@ -78,5 +77,4 @@ resulting observation is public. A fair planner needs hypotheses conditioned
 only on public information/history and sampled independently of the actual
 hidden state. The Python API does not provide a public-belief constructor.
 
-Tensorization, learning, belief sampling, and search belong in consumers, not
-`sts_core`. See the [RL README](../../rl/README.md) for the current training path.
+Consumers own tensorization, learning, belief sampling, and search.

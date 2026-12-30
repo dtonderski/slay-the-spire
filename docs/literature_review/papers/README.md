@@ -2,9 +2,6 @@
 
 This folder retains the reading set for a proposed AlphaZero-style combat
 agent: a fair-input policy/value network with a privileged search teacher.
-It is not the current training design. The [RL README](../../../rl/README.md)
-describes the implemented synthetic-root trainer and its privileged beam
-reference; that reference is not a search-target training loop.
 
 The proposal used collected combat roots and search over their actual hidden
 state. Such teacher search is privileged, even when the apprentice consumes
@@ -13,7 +10,7 @@ see the [research tree](../research_tree.md).
 
 ## Suggested reading order
 
-PDF copies are not checked into this repository; use the external source links below.
+The entries below link to the papers.
 
 1. **Kocsis and Szepesvari (2006), _Bandit Based Monte-Carlo Planning_**
    - Introduces UCT and the exploration/exploitation rule underlying classic

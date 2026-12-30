@@ -28,9 +28,9 @@ Actions expose only stable kinds and visible slots and are rejected when stale.
 ongoing combat successor as a `CombatStep`: revision, actions, act, floor, player
 HP, keys and monster content keys, decoded strictly, without projecting the typed
 combat screen or the deck/relic/potion/map context. Every other successor,
-including a combat that ended the run, is the full `Decision`. It is for drivers
-whose combat policy reads the numeric tables below (the run collector); the typed
-contract of `step` is unchanged.
+including a combat that ended the run, is the full `Decision`. Drivers can use
+this path with [numeric combat batches](#numeric-combat-batches) to defer typed
+projection of ongoing combat.
 `decision.observation.context.map` contains the public current-act `MapScreen`
 on every screen, including before the initial Neow choice. No separate inspection
 method or navigation is required. It is `None` only when no current-act map exists
@@ -60,10 +60,8 @@ to expired, and permanent card growth to zero. Normal combat initialization then
 runs once. HP may therefore change through Blood Vial or Pantograph before the
 first decision. Initial choices can include Gambling Chip or Toolbox selections.
 
-This API is for synthetic research, not replay repair, natural-run reconstruction,
-or resuming a full map. Constructor seeds and manifests are experiment metadata,
-not policy observations. `rl/synthetic_roots.py` combines the floor/loadout
-samplers with this constructor; see `rl/tools/README.md` for priors and limitations.
+Use this constructor for independent synthetic combat experiments. Keep
+constructor seeds and manifests out of policy inputs.
 
 ## Numeric combat batches
 
@@ -72,8 +70,8 @@ without projecting the screen or drawing RNG. Combat-start healing is included;
 this is not the pre-entry loadout HP.
 
 `State.numeric_decisions(states)` and `State.numeric_steps(states, indices, revisions)`
-expose an alternative transport for combat training. The typed API above is unchanged.
-Both call the same fair environment; no gameplay or replay rules are changed.
+expose a batched numeric transport. Both call the same fair environment as the
+typed API.
 Each index addresses the current public legal-action list, not an internal action id.
 The indexed step uses one `projected_choices` scan of the current state and the existing
 successor projection. It does not add a second observation contract.
@@ -100,12 +98,11 @@ The version-3 payload is `(version, symbols, tables, model_rows)`:
   at indices 324–333. All 72 v1 power indices retain their meanings; v3 appends
   `blur`, `draw_card`, `energized`, and `master_reality` at indices 72–75. Other
   identity tables and numeric row widths are unchanged.
-  Consumers must use the versioned mapping, not current enum ordinals. Frozen
-  checkpoint migration is explicit in the [run-training guide](../../rl/run_training/README.md).
+  Consumers use the exported versioned vocabulary for these IDs.
   `-1` means an absent optional category in the remaining symbol columns.
 - `tables[name] = (width, bytes)`: row-major native-endian signed int64 columns.
   Bytes are immutable, independently owned, and remain valid after stepping/cloning.
-  Empty tables may be omitted. Normalization and embedding vocabularies belong to RL.
+  Empty tables may be omitted. Consumers own feature normalization and embedding indices.
 - `model_rows`: input-state indices with a waiting-for-player combat, in input order.
   An observation owner below indexes this compact list, not all input states.
 
@@ -133,10 +130,9 @@ false presence bit. Intent keys distinguish hidden/none from visible categories.
 Groups retain the order of the public projection, including canonical unordered
 piles, dead enemy entries, and actual empty potion slots.
 
-This is a versioned **subset** of public observations, covering the existing combat
-policy's inputs plus rollout outcomes. It is not a lossless encoding of every fair
-field: e.g. permanent deck, known draw positions, orbs, and unused public counters
-remain available through the full typed API. In particular, the optional public
+This is a versioned **subset** of public observations with combat features and
+rollout outcomes. Permanent deck, known draw positions, orbs, and additional
+public counters are available through the typed API. In particular, the optional public
 `card.dynamic.perseverance_retain_block` reports modeled combat-local retained
 baseBlock growth through the typed API. Numeric v3 retains its existing 18-column
 card rows and does not export this newer dynamic value; do not treat it as
@@ -157,9 +153,9 @@ collected keys. `final_act` is keyword-only and defaults to `False`, preserving
 existing callers. There is no mid-run setter on the policy API.
 
 Rust callers use `FairEnvironment::new_ironclad_with_final_act(seed, ascension,
-true)`; the existing two-argument `new_ironclad` keeps its behavior. This exposes
-existing initial profile rules, not a new gameplay/parity claim or an ascension
-fidelity guarantee. The present training target is A0.
+true)` to enable the Heart profile, or pass `false` for ordinary initial
+profile rules. See the [verification contract](verification.md) for evidence
+requirements.
 
 ### Supported-surface limits
 

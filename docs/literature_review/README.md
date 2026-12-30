@@ -1,9 +1,7 @@
 # Literature review and research proposals
 
-These notes collect prior art and possible experiments, not the current training
-implementation or a committed roadmap. For what runs today, see the
-[RL README](../../rl/README.md); for policy constraints, see the
-[fair API contract](../../simulator/docs/fair_api.md).
+These notes collect prior art and possible experiments. Policy inputs and
+actions follow the [fair API contract](../../simulator/docs/fair_api.md).
 
 ## Fair planning
 
@@ -17,12 +15,11 @@ simulator replay from observations.
 
 ## Privileged teacher/search research
 
-- [Reading list and local papers](papers/README.md): UCT, Expert Iteration,
+- [Reading list](papers/README.md): UCT, Expert Iteration,
   AlphaZero, and related policy-improvement work.
 
-Privileged search is a distinct experimental direction, not fair online planning
-or the current policy-loss implementation. Preserve that distinction when using
-these papers to propose an experiment.
+Privileged search uses the simulator's hidden state. Experiments should state
+whether search is privileged or restricted to public information and history.
 
 Return to the [knowledge index](../README.md) for current workflows and durable
 project decisions.

@@ -1,8 +1,7 @@
 # Combat Tree Search Literature Review
 
-This is a research recommendation, not the implemented training architecture.
-See the [research tree](research_tree.md) for experiment branches and the
-[RL README](../../rl/README.md) for the current system.
+This research proposal explores fair combat planning. See the
+[research tree](research_tree.md) for related experiments.
 
 ## Purpose
 
