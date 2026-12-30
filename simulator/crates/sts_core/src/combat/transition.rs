@@ -588,7 +588,8 @@ fn process_internal_queue_owned(
         }
         // THORNS DamageAction and DamageAllEnemiesAction can complete even
         // in an already-dead room; each completion performs another clear.
-        let completed_post_combat_clear = had_living_or_reviving_monster
+        let completed_post_combat_clear = (had_living_or_reviving_monster
+            && !matches!(internal_action, InternalAction::EscapeMonster { .. }))
             || matches!(
                 internal_action,
                 InternalAction::DealSharpHideDamageToPlayer { .. }
@@ -642,14 +643,19 @@ fn process_internal_queue_owned(
             continue;
         }
         if matches!(internal_action, InternalAction::DealPreparedDamage { .. }) {
-            if let Some(index) = queue
-                .iter()
-                .position(|action| matches!(action, InternalAction::EndCopiedCardEffects))
-            {
-                // EndCopiedCardEffects is a simulator card-queue marker, not a
-                // target action. Keep the prepared hit's direct reactions in
-                // their originating copy before a later copy checks its target
-                // or runs on-use triggers.
+            if let Some(index) = queue.iter().position(|action| {
+                matches!(
+                    action,
+                    InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
+                        | InternalAction::SkipCopiedCardEffectsIfCombatDone
+                        | InternalAction::PlayCardCopy { .. }
+                        | InternalAction::EndCopiedCardEffects
+                )
+            }) {
+                // Keep the prepared hit's direct reactions in their originating
+                // card boundary before a later copy checks its target or runs
+                // on-use triggers, while still landing before the active copy's
+                // EndCopiedCardEffects marker.
                 for (offset, action) in follow_ups.into_iter().enumerate() {
                     queue.insert(index + offset, action);
                 }
@@ -1457,14 +1463,39 @@ fn push_follow_up(
         }
     }
 
+    if matches!(follow_up, InternalAction::EscapeMonster { .. }) {
+        // GremlinLeader.die addToBots EscapeAction(m) on the action queue.
+        // It lands after already-queued card actions (such as Headbutt's
+        // DiscardPileToTopOfDeckAction) and before SettleForcedEndTurn or any
+        // later copied CardQueueItem.
+        if let Some(index) = queue.iter().position(|action| {
+            matches!(
+                action,
+                InternalAction::SettleForcedEndTurn
+                    | InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
+                    | InternalAction::SkipCopiedCardEffectsIfCombatDone
+                    | InternalAction::PlayCardCopy { .. }
+            )
+        }) {
+            queue.insert(index, follow_up);
+            return;
+        }
+    }
+
     if matches!(follow_up, InternalAction::ApplyGremlinHornOnDeath) {
         // Conclude addToBots DamageAll then PressEndTurn; UseCardAction is
         // already queued. Horn addToBots after the hit, so it drains after the
-        // source MoveCard and before the simulator's SettleForcedEndTurn.
-        if let Some(index) = queue
-            .iter()
-            .position(|action| matches!(action, InternalAction::SettleForcedEndTurn))
-        {
+        // source MoveCard and before SettleForcedEndTurn or any later copied
+        // CardQueueItem (staying ahead of GremlinLeader's EscapeMonster).
+        if let Some(index) = queue.iter().position(|action| {
+            matches!(
+                action,
+                InternalAction::SettleForcedEndTurn
+                    | InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
+                    | InternalAction::SkipCopiedCardEffectsIfCombatDone
+                    | InternalAction::PlayCardCopy { .. }
+            )
+        }) {
             queue.insert(index, follow_up);
             return;
         }
@@ -1907,6 +1938,12 @@ fn apply_internal_action_with_defer(
         }
         InternalAction::ReturnMonsterStasisCard { monster_id } => {
             return_monster_stasis_card(state, monster_id)?;
+            Ok(Vec::new())
+        }
+        InternalAction::EscapeMonster { target } => {
+            if let Some(monster) = living_monster_mut_opt(state, target) {
+                monster.alive = false;
+            }
             Ok(Vec::new())
         }
         InternalAction::AddGeneratedCardToDrawPileRandomSpot { content_id } => {
@@ -2781,7 +2818,11 @@ pub(crate) fn queue_monster_death_hooks(
     // it into an action payload here hides its ID from intervening generation
     // (synthetic seed 142376: lethal Wild Strike reused the held card's ID).
     let stasis_owner = monster_stasis_owner(state, monster_id);
-    apply_monster_death_non_stasis_hooks(state, monster_id)?;
+    let killed_gremlin_leader = state.monsters.iter().any(|monster| {
+        monster.id == monster_id
+            && monster.content_id == crate::content::monsters::GREMLIN_LEADER_ID
+    });
+    apply_monster_death_non_stasis_hooks_with_escape_mode(state, monster_id, false)?;
     let mut follow_ups = stasis_owner
         .into_iter()
         .map(|monster_id| InternalAction::ReturnMonsterStasisCard { monster_id })
@@ -2793,6 +2834,19 @@ pub(crate) fn queue_monster_death_hooks(
         && state.player.authority.relics.contains(&Relic::GremlinHorn)
     {
         follow_ups.push(InternalAction::ApplyGremlinHornOnDeath);
+    }
+    // GremlinLeader.die calls super.die() (which fires Gremlin Horn while
+    // minions are still alive) and then addToBots EscapeAction(m) for each
+    // non-dying monster. Queueing EscapeMonster lets already-queued card
+    // selections (e.g., Headbutt GRID) open before minions flee.
+    if killed_gremlin_leader {
+        follow_ups.extend(
+            state
+                .monsters
+                .iter()
+                .filter(|monster| monster.alive)
+                .map(|monster| InternalAction::EscapeMonster { target: monster.id }),
+        );
     }
     Ok(follow_ups)
 }
@@ -2890,6 +2944,14 @@ fn apply_monster_death_non_stasis_hooks(
     state: &mut CombatState,
     monster_id: MonsterId,
 ) -> SimResult<()> {
+    apply_monster_death_non_stasis_hooks_with_escape_mode(state, monster_id, true)
+}
+
+fn apply_monster_death_non_stasis_hooks_with_escape_mode(
+    state: &mut CombatState,
+    monster_id: MonsterId,
+    escape_gremlin_leader_minions_immediately: bool,
+) -> SimResult<()> {
     let dead_monster_content_id = state
         .monsters
         .iter()
@@ -2913,7 +2975,9 @@ fn apply_monster_death_non_stasis_hooks(
             monster.back_attack = false;
         }
     }
-    apply_gremlin_leader_death_escape(&mut state.monsters, monster_id);
+    if escape_gremlin_leader_minions_immediately {
+        apply_gremlin_leader_death_escape(&mut state.monsters, monster_id);
+    }
     apply_reptomancer_death_escape(&mut state.monsters, monster_id);
     apply_collector_death_escape(&mut state.monsters, monster_id);
     apply_spore_cloud_on_monster_death(state, monster_id)
@@ -17334,6 +17398,285 @@ mod tests {
         assert_eq!(
             next.player.powers.strength, 1,
             "original 3rd attack must still trigger Shuriken when copy is skipped"
+        );
+    }
+
+    #[test]
+    fn headbutt_killing_gremlin_leader_opens_grid_before_minions_escape() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        let minion = monster_state(
+            &crate::content::monsters::GREMLIN_WARRIOR_A0,
+            MonsterId::new(1),
+        );
+        let mut leader = monster_state(
+            &crate::content::monsters::GREMLIN_LEADER_A0,
+            MonsterId::new(2),
+        );
+        leader.hp = 5;
+        state.monsters = vec![minion, leader];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HEADBUTT_ID)];
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+
+        let opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(MonsterId::new(2)),
+            },
+        )
+        .expect("Headbutt kills Gremlin Leader and opens discard grid");
+        assert_eq!(opened.phase, CombatPhase::WaitingForPlayer);
+        assert!(
+            opened.discard_select().is_some(),
+            "Headbutt GRID must open before Gremlin Leader's queued EscapeAction runs"
+        );
+        assert!(
+            opened.monsters[0].alive,
+            "minion must remain alive while Headbutt GRID is open"
+        );
+        assert!(!opened.monsters[1].alive);
+
+        let mut confirmed = opened;
+        choose_discard_select(&mut confirmed, 0).expect("choose discard card");
+        confirm_discard_select(&mut confirmed).expect("confirm Headbutt");
+        assert!(!confirmed.monsters[0].alive, "minion escapes after confirm");
+        assert_eq!(confirmed.phase, CombatPhase::Won);
+    }
+
+    #[test]
+    fn double_tap_cleave_killing_gremlin_leader_escapes_minions_before_copy() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.double_tap_pending = 1;
+        state.player.authority.relics = vec![Relic::Shuriken];
+        state.relic_counters.shuriken_attacks_this_turn = 1;
+        let mut minion = monster_state(
+            &crate::content::monsters::GREMLIN_WARRIOR_A0,
+            MonsterId::new(1),
+        );
+        minion.hp = 50;
+        let mut leader = monster_state(
+            &crate::content::monsters::GREMLIN_LEADER_A0,
+            MonsterId::new(2),
+        );
+        leader.hp = 5;
+        state.monsters = vec![minion, leader];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), CLEAVE_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap Cleave kills Gremlin Leader");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert!(!next.monsters[0].alive);
+        assert!(!next.monsters[1].alive);
+        assert_eq!(
+            next.relic_counters.shuriken_attacks_this_turn, 2,
+            "EscapeMonster must finish before the Double Tap copy executes"
+        );
+    }
+
+    #[test]
+    fn double_tap_hemokinesis_killing_gremlin_leader_escapes_minions() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.double_tap_pending = 1;
+        let mut minion = monster_state(
+            &crate::content::monsters::GREMLIN_WARRIOR_A0,
+            MonsterId::new(1),
+        );
+        minion.hp = 50;
+        let mut leader = monster_state(
+            &crate::content::monsters::GREMLIN_LEADER_A0,
+            MonsterId::new(2),
+        );
+        leader.hp = 10;
+        state.monsters = vec![minion, leader];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HEMOKINESIS_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(MonsterId::new(2)),
+            },
+        )
+        .expect("Double Tap Hemokinesis kills Gremlin Leader");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert!(
+            !next.monsters[0].alive,
+            "EscapeMonster must not be dropped by SkipCopiedCardEffectsIfTargetDead"
+        );
+        assert!(!next.monsters[1].alive);
+    }
+
+    #[test]
+    fn double_tap_headbutt_with_gremlin_horn_drains_horn_before_minion_escape() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.double_tap_pending = 1;
+        state.player.authority.relics = vec![Relic::GremlinHorn];
+        let mut minion = monster_state(
+            &crate::content::monsters::GREMLIN_WARRIOR_A0,
+            MonsterId::new(1),
+        );
+        minion.hp = 50;
+        let mut leader = monster_state(
+            &crate::content::monsters::GREMLIN_LEADER_A0,
+            MonsterId::new(2),
+        );
+        leader.hp = 5;
+        state.monsters = vec![minion, leader];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HEADBUTT_ID)];
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+
+        let opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(MonsterId::new(2)),
+            },
+        )
+        .expect("Double Tap Headbutt opens discard select before minion escape");
+        let pending = &opened
+            .discard_select()
+            .expect("Headbutt opens discard select")
+            .pending_actions;
+        let horn_pos = pending
+            .iter()
+            .position(|action| matches!(action, InternalAction::ApplyGremlinHornOnDeath))
+            .expect("Gremlin Horn must be queued");
+        let escape_pos = pending
+            .iter()
+            .position(|action| matches!(action, InternalAction::EscapeMonster { .. }))
+            .expect("EscapeMonster must be queued");
+        let skip_pos = pending
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
+                )
+            })
+            .expect("Double Tap skip guard must be queued");
+        assert!(
+            horn_pos < escape_pos && escape_pos < skip_pos,
+            "pending_actions order must be ApplyGremlinHornOnDeath ({horn_pos}) < EscapeMonster ({escape_pos}) < SkipCopiedCardEffectsIfTargetDead ({skip_pos})"
+        );
+
+        let mut confirmed = opened;
+        choose_discard_select(&mut confirmed, 0).expect("choose Strike_R");
+        confirm_discard_select(&mut confirmed).expect("confirm Headbutt");
+        assert_eq!(confirmed.phase, CombatPhase::Won);
+        assert!(!confirmed.monsters[0].alive);
+        assert!(!confirmed.monsters[1].alive);
+        assert_eq!(
+            confirmed.player.energy, 3,
+            "Gremlin Horn gains 1 energy (3 - 1 Headbutt + 1 Horn)"
+        );
+        assert_eq!(
+            confirmed
+                .piles
+                .hand
+                .iter()
+                .map(|card| card.content_id)
+                .collect::<Vec<_>>(),
+            vec![STRIKE_R_ID],
+            "Gremlin Horn draws the card Headbutt put on top of draw pile before combat ends"
+        );
+    }
+
+    #[test]
+    fn double_tap_cleave_with_gremlin_horn_drains_horn_before_copy() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.hp = 50;
+        state.double_tap_pending = 1;
+        state.player.authority.relics = vec![Relic::GremlinHorn];
+        let mut dying = monster_state(
+            &crate::content::monsters::GREMLIN_WARRIOR_A0,
+            MonsterId::new(1),
+        );
+        dying.hp = 5;
+        let mut survivor = monster_state(
+            &crate::content::monsters::GREMLIN_WARRIOR_A0,
+            MonsterId::new(2),
+        );
+        survivor.hp = 50;
+        state.monsters = vec![dying, survivor];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), CLEAVE_ID)];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(2), PAIN_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap Cleave with Gremlin Horn");
+        assert_eq!(next.phase, CombatPhase::WaitingForPlayer);
+        assert!(!next.monsters[0].alive);
+        assert!(next.monsters[1].alive);
+        assert_eq!(next.monsters[1].hp, 34, "both Cleave copies hit survivor");
+        assert_eq!(
+            next.player.hp, 49,
+            "Gremlin Horn draws Pain before Double Tap copy plays, so the copy triggers Pain"
+        );
+    }
+
+    #[test]
+    fn whirlwind_killing_gremlin_leader_hits_minion_on_remaining_hits_before_escape() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        let mut surviving_minion = monster_state(
+            &crate::content::monsters::GREMLIN_WARRIOR_A0,
+            MonsterId::new(1),
+        );
+        surviving_minion.hp = 50;
+        let mut dying_minion = monster_state(
+            &crate::content::monsters::GREMLIN_WARRIOR_A0,
+            MonsterId::new(2),
+        );
+        dying_minion.hp = 10;
+        let mut leader = monster_state(
+            &crate::content::monsters::GREMLIN_LEADER_A0,
+            MonsterId::new(3),
+        );
+        leader.hp = 5;
+        state.monsters = vec![surviving_minion, dying_minion, leader];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Whirlwind kills Gremlin Leader on hit 1 and resolves remaining hits");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert!(!next.monsters[0].alive);
+        assert!(!next.monsters[1].alive);
+        assert!(!next.monsters[2].alive);
+        assert_eq!(
+            next.monsters[0].hp, 35,
+            "all 3 Whirlwind hits (3 x 5) land before EscapeMonster removes the surviving minion"
+        );
+        assert_eq!(
+            next.monsters[1].hp, 0,
+            "second minion dies on hit 2 and EscapeMonster cleanly no-ops"
         );
     }
 }
