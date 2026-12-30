@@ -786,9 +786,11 @@ mod tests {
         )
         .expect("Blessing remains legal during selection");
         let blessed_combat = blessed.combat.as_ref().expect("combat remains active");
+        // BlessingOfTheForge.use addToBots ArmamentsAction(true), which waits
+        // behind the open Armaments hand select until CONFIRM.
         assert_eq!(blessed_combat.piles.hand[0].content_id, ARMAMENTS_ID);
-        assert_eq!(blessed_combat.piles.hand[1].content_id, STRIKE_R_PLUS_ID);
-        assert_eq!(blessed_combat.piles.hand[2].content_id, DEFEND_R_PLUS_ID);
+        assert_eq!(blessed_combat.piles.hand[1].content_id, STRIKE_R_ID);
+        assert_eq!(blessed_combat.piles.hand[2].content_id, DEFEND_R_ID);
 
         let snapshot_json =
             serde_json::to_string(&blessed).expect("open selection snapshot serializes");

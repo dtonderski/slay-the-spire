@@ -1,20 +1,17 @@
 use crate::{
     card::{CardInstance, CardType, TargetRequirement},
-    combat::damage::deal_unmodified_damage_to_monster,
     combat::transition::{
-        apply_monster_death_hooks, choose_discard_select, choose_draw_select,
-        choose_exhaust_select, choose_hand_select, close_discovery_source_card_with_force_exhaust,
-        confirm_discard_select, confirm_draw_select, confirm_exhaust_select_with_dead_branch_count,
-        confirm_hand_select, confirm_hand_select_without_retrieval,
-        discard_select_ui_to_discard_index, draw_select_ui_to_draw_index,
-        flush_pending_player_spikes_damage_if_ready, hand_select_ui_to_hand_index,
+        choose_discard_select, choose_draw_select, choose_exhaust_select, choose_hand_select,
+        close_discovery_source_card_with_force_exhaust, confirm_discard_select,
+        confirm_draw_select, confirm_exhaust_select_with_dead_branch_count, confirm_hand_select,
+        confirm_hand_select_without_retrieval, discard_select_ui_to_discard_index,
+        draw_select_ui_to_draw_index, flush_pending_player_spikes_damage_if_ready,
+        hand_select_ui_to_hand_index,
     },
     combat::{
         apply_burning_blood, CombatDecisionState, CombatPhase, CombatState, DiscardSelectPurpose,
         ExhaustSelectPurpose, HandSelectPurpose, PotionCardRewardKind,
     },
-    content::cards::upgrade_card_instance,
-    content::monsters::wake_lagavulin_on_damage,
     content::shop_pool::{
         burn_all_discovery_card_choice_generations,
         burn_colorless_discovery_card_choice_generations, burn_discovery_card_choice_generations,
@@ -29,7 +26,6 @@ use crate::{
         HEART_OF_IRON_METALLICIZE, LIQUID_BRONZE_THORNS, REGEN_POTION_REGEN, SNECKO_OIL_DRAW,
         SPEED_POTION_TEMP_DEXTERITY, STRENGTH_POTION_STRENGTH, SWIFT_POTION_DRAW, WEAK_POTION_WEAK,
     },
-    power::{apply_monster_vulnerable, apply_monster_weak},
     relic::Relic,
     run::reward::{
         apply_dead_branch_for_exhaust_count, enter_final_boss_victory, target_elite_combat_gold,
@@ -1272,27 +1268,19 @@ pub(crate) fn apply_validated_potion_action_owned(
             let mut defer_potion_use_relics = false;
             match potion {
                 Potion::Fire => {
+                    defer_potion_use_relics = true;
                     let target = target.expect("validated fire potion target");
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    let killed = {
-                        let monster = combat
-                            .monsters
-                            .iter_mut()
-                            .find(|monster| monster.id == target)
-                            .expect("validated potion target");
-                        let hp_damage = deal_unmodified_damage_to_monster(
-                            monster,
-                            FIRE_POTION_DAMAGE * multiplier,
-                        );
-                        wake_lagavulin_on_damage(monster, hp_damage);
-                        !monster.alive
-                    };
-                    if killed {
-                        apply_monster_death_hooks(combat, target)?;
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::DealFirePotionDamage {
+                            target,
+                            amount: FIRE_POTION_DAMAGE * multiplier,
+                        },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
                     }
-                    if combat.monsters.iter().all(|monster| !monster.alive) {
-                        combat.phase = CombatPhase::Won;
-                    }
+                    victory_healing_applied = combat.phase == CombatPhase::Won;
                 }
                 Potion::Block => {
                     defer_potion_use_relics = true;
@@ -1306,22 +1294,30 @@ pub(crate) fn apply_validated_potion_action_owned(
                     }
                 }
                 Potion::Fear => {
+                    defer_potion_use_relics = true;
                     let target = target.expect("validated fear potion target");
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    let monster = combat
-                        .monsters
-                        .iter_mut()
-                        .find(|monster| monster.id == target)
-                        .expect("validated potion target");
-                    apply_monster_vulnerable(
-                        &mut monster.powers,
-                        FEAR_POTION_VULNERABLE * multiplier,
-                    )?;
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::ApplyMonsterVulnerableFromPotion {
+                            target,
+                            amount: FEAR_POTION_VULNERABLE * multiplier,
+                        },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+                    }
                 }
                 Potion::Blood => {
                     if let Some(combat) = next.combat.as_mut() {
+                        defer_potion_use_relics = true;
                         let heal = blood_potion_heal(combat.player.max_hp, multiplier)?;
-                        crate::relic::heal_combat_player_with_relics(combat, heal)?;
+                        let actions =
+                            std::collections::VecDeque::from([crate::InternalAction::HealPlayer {
+                                amount: heal,
+                            }]);
+                        if queue_combat_potion_actions(combat, actions)? {
+                            next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+                        }
                     } else {
                         let heal = blood_potion_heal(next.max_hp, multiplier)?;
                         next.heal_player(heal)?;
@@ -1341,20 +1337,27 @@ pub(crate) fn apply_validated_potion_action_owned(
                     }
                 }
                 Potion::HeartOfIron => {
+                    defer_potion_use_relics = true;
+                    let amount =
+                        checked_potion_stat_gain(0, HEART_OF_IRON_METALLICIZE, multiplier)?;
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    combat.player.powers.metallicize = checked_potion_stat_gain(
-                        combat.player.powers.metallicize,
-                        HEART_OF_IRON_METALLICIZE,
-                        multiplier,
-                    )?;
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::GainMetallicizeFromPotion { amount },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+                    }
                 }
                 Potion::Cultist => {
+                    defer_potion_use_relics = true;
+                    let amount = checked_potion_stat_gain(0, CULTIST_POTION_RITUAL, multiplier)?;
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    combat.player.powers.ritual = checked_potion_stat_gain(
-                        combat.player.powers.ritual,
-                        CULTIST_POTION_RITUAL,
-                        multiplier,
-                    )?;
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::GainRitualFromPotion { amount },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+                    }
                 }
                 Potion::Dexterity => {
                     defer_potion_use_relics = true;
@@ -1393,50 +1396,39 @@ pub(crate) fn apply_validated_potion_action_owned(
                     }
                 }
                 Potion::Explosive => {
+                    defer_potion_use_relics = true;
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    let targets = combat
-                        .monsters
-                        .iter()
-                        .filter(|monster| monster.alive)
-                        .map(|monster| monster.id)
-                        .collect::<Vec<_>>();
-                    for target in targets {
-                        let killed = {
-                            let monster = combat
-                                .monsters
-                                .iter_mut()
-                                .find(|monster| monster.id == target)
-                                .expect("target was collected from combat");
-                            let hp_damage = deal_unmodified_damage_to_monster(
-                                monster,
-                                EXPLOSIVE_POTION_DAMAGE * multiplier,
-                            );
-                            wake_lagavulin_on_damage(monster, hp_damage);
-                            !monster.alive
-                        };
-                        if killed {
-                            apply_monster_death_hooks(combat, target)?;
-                        }
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::DealExplosivePotionDamage {
+                            amount: EXPLOSIVE_POTION_DAMAGE * multiplier,
+                        },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
                     }
-                    if combat.monsters.iter().all(|monster| !monster.alive) {
-                        combat.phase = CombatPhase::Won;
-                    }
+                    victory_healing_applied = combat.phase == CombatPhase::Won;
                 }
                 Potion::LiquidBronze => {
+                    defer_potion_use_relics = true;
+                    let amount = checked_potion_stat_gain(0, LIQUID_BRONZE_THORNS, multiplier)?;
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    combat.player.powers.thorns = checked_potion_stat_gain(
-                        combat.player.powers.thorns,
-                        LIQUID_BRONZE_THORNS,
-                        multiplier,
-                    )?;
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::GainThornsFromPotion { amount },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+                    }
                 }
                 Potion::Regen => {
+                    defer_potion_use_relics = true;
+                    let amount = checked_potion_stat_gain(0, REGEN_POTION_REGEN, multiplier)?;
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    combat.player.powers.regen = checked_potion_stat_gain(
-                        combat.player.powers.regen,
-                        REGEN_POTION_REGEN,
-                        multiplier,
-                    )?;
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::GainRegenFromPotion { amount },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+                    }
                 }
                 Potion::Strength => {
                     defer_potion_use_relics = true;
@@ -1589,27 +1581,25 @@ pub(crate) fn apply_validated_potion_action_owned(
                     )?;
                 }
                 Potion::BlessingOfTheForge => {
+                    defer_potion_use_relics = true;
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    // A played card remains in our hand representation while its
-                    // modal selection is open, but desktop keeps it in cardInUse.
-                    // Blessing therefore must not upgrade that delayed source.
-                    let delayed_source = combat
-                        .hand_select()
-                        .map(|selection| selection.source_card_id);
-                    for card in &mut combat.piles.hand {
-                        if Some(card.id) == delayed_source {
-                            continue;
-                        }
-                        if let Some(upgraded) = upgrade_card_instance(*card)? {
-                            *card = upgraded;
-                        }
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::UpgradeHandCardsFromPotion,
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
                     }
                 }
                 Potion::Duplication => {
+                    defer_potion_use_relics = true;
+                    let amount = checked_potion_stat_gain(0, 1, multiplier)?;
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    combat.duplication_potion_stacks =
-                        checked_potion_stat_gain(combat.duplication_potion_stacks, 1, multiplier)?;
-                    combat.duplication_potion_pending = false;
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::GainDuplicationFromPotion { amount },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+                    }
                 }
                 Potion::DistilledChaos => {
                     defer_potion_use_relics = true;
@@ -1649,14 +1639,18 @@ pub(crate) fn apply_validated_potion_action_owned(
                     }
                 }
                 Potion::Weak => {
+                    defer_potion_use_relics = true;
                     let target = target.expect("validated weak potion target");
                     let combat = next.combat.as_mut().expect("validated combat state");
-                    let monster = combat
-                        .monsters
-                        .iter_mut()
-                        .find(|monster| monster.id == target)
-                        .expect("validated potion target");
-                    apply_monster_weak(&mut monster.powers, WEAK_POTION_WEAK * multiplier)?;
+                    let actions = std::collections::VecDeque::from([
+                        crate::InternalAction::ApplyMonsterWeakFromPotion {
+                            target,
+                            amount: WEAK_POTION_WEAK * multiplier,
+                        },
+                    ]);
+                    if queue_combat_potion_actions(combat, actions)? {
+                        next.card_random_rng_counter = combat.rng.card_random_rng.counter();
+                    }
                 }
                 Potion::FruitJuice => {
                     let max_hp = FRUIT_JUICE_MAX_HP * multiplier;
@@ -1716,7 +1710,13 @@ pub(crate) fn apply_validated_potion_action_owned(
                 }
             }
             if defer_potion_use_relics {
-                // The deferred combat selection applies potion-use relics when it closes.
+                // Any queued combat potion that resolved immediately through
+                // `process_internal_queue` already ran `settle_combat_end_from_current_hp`
+                // (including Burning Blood / Black Blood / Meat on the Bone).
+                victory_healing_applied = next
+                    .combat
+                    .as_ref()
+                    .is_some_and(|combat| combat.phase == CombatPhase::Won);
             } else if let Some(combat) = next.combat.as_mut() {
                 crate::relic::apply_potion_use_relics_to_combat(combat)?;
             } else {
@@ -1809,14 +1809,26 @@ mod tests {
             });
         }
 
-        let next = apply_run_action(
+        let queued = apply_run_action(
             &run,
             RunAction::UsePotion {
                 slot: 0,
                 target: Some(monster_id),
             },
         )
-        .expect("lethal fire potion applies during an open Headbutt select");
+        .expect("lethal fire potion queues behind an open Headbutt select");
+        queued
+            .validate()
+            .expect("queued potion keeps open Headbutt select valid");
+        assert_eq!(queued.phase, crate::RunPhase::Combat);
+        assert_eq!(
+            queued.combat.as_ref().expect("combat").monsters[0].hp,
+            5,
+            "FirePotion DamageAction waits behind the open DiscardSelect"
+        );
+
+        let next = apply_discard_select_choice(&queued, 0)
+            .expect("confirming Headbutt drains the queued lethal Fire Potion");
         next.validate()
             .expect("potion victory does not keep a stale combat select");
         assert_ne!(next.phase, crate::RunPhase::Combat);
@@ -4865,6 +4877,461 @@ mod tests {
             after_lm.hp,
             50 + 2 * crate::relic::TOY_ORNITHOPTER_HEAL,
             "Liquid Memories' Toy Ornithopter heal runs after its grid closes"
+        );
+    }
+
+    #[test]
+    fn combat_potions_queue_behind_open_hand_select_and_resolve_on_confirm() {
+        let mut run = RunState::combat_fixture();
+        run.hp = 50;
+        run.max_hp = 80;
+        run.relics.push(Relic::ToyOrnithopter);
+        run.potions = vec![Potion::Fire, Potion::Weak, Potion::HeartOfIron];
+        run.empty_potion_slots = Vec::new();
+        let target_id;
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.monsters.truncate(1);
+            combat.monsters[0].hp = 60;
+            combat.monsters[0].max_hp = 60;
+            target_id = combat.monsters[0].id;
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(12_000), WARCRY_ID),
+                CardInstance::new(CardId::new(12_001), STRIKE_R_ID),
+                CardInstance::new(CardId::new(12_002), DEFEND_R_ID),
+            ];
+            combat.piles.draw_pile = vec![CardInstance::new(CardId::new(12_003), BASH_ID)];
+        }
+
+        let selecting = apply_combat_action_on_run(
+            &run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(12_000),
+                target: None,
+            },
+        )
+        .expect("Warcry opens HAND_SELECT");
+        let after_fire = apply_potion_action(
+            &selecting,
+            RunAction::UsePotion {
+                slot: 0,
+                target: Some(target_id),
+            },
+        )
+        .expect("Fire Potion queues behind Warcry HAND_SELECT");
+        let after_weak = apply_potion_action(
+            &after_fire,
+            RunAction::UsePotion {
+                slot: 1,
+                target: Some(target_id),
+            },
+        )
+        .expect("Weak Potion queues behind Warcry HAND_SELECT");
+        let after_hoi = apply_potion_action(
+            &after_weak,
+            RunAction::UsePotion {
+                slot: 2,
+                target: None,
+            },
+        )
+        .expect("Heart of Iron queues behind Warcry HAND_SELECT");
+
+        let combat_open = after_hoi.combat.as_ref().expect("combat");
+        assert!(combat_open.hand_select().is_some());
+        assert_eq!(combat_open.monsters[0].hp, 60);
+        assert_eq!(combat_open.monsters[0].powers.weak, 0);
+        assert_eq!(combat_open.player.powers.metallicize, 0);
+        assert_eq!(after_hoi.hp, 50);
+
+        let chosen = apply_run_action(&after_hoi, RunAction::ChooseHandSelect { index: 0 })
+            .expect("select card for Warcry");
+        let confirmed =
+            apply_run_action(&chosen, RunAction::ConfirmHandSelect).expect("confirm Warcry");
+        let combat_done = confirmed.combat.as_ref().expect("combat");
+        assert!(combat_done.decision.is_none());
+        assert_eq!(combat_done.monsters[0].hp, 60 - FIRE_POTION_DAMAGE);
+        assert_eq!(combat_done.monsters[0].powers.weak, WEAK_POTION_WEAK);
+        assert_eq!(
+            combat_done.player.powers.metallicize,
+            HEART_OF_IRON_METALLICIZE
+        );
+        assert_eq!(confirmed.hp, 50 + 3 * crate::relic::TOY_ORNITHOPTER_HEAL);
+    }
+
+    #[test]
+    fn blessing_of_the_forge_during_queued_elixir_upgrades_warcry_dead_branch_card() {
+        let mut run = RunState::combat_fixture();
+        run.relics.push(Relic::DeadBranch);
+        run.potions = vec![Potion::Elixir, Potion::BlessingOfTheForge];
+        run.empty_potion_slots = vec![2];
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(12_100), WARCRY_ID),
+                CardInstance::new(CardId::new(12_101), STRIKE_R_ID),
+                CardInstance::new(CardId::new(12_102), DEFEND_R_ID),
+            ];
+            combat.piles.draw_pile = vec![CardInstance::new(CardId::new(12_103), BASH_ID)];
+        }
+
+        let warcry_open = apply_combat_action_on_run(
+            &run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(12_100),
+                target: None,
+            },
+        )
+        .expect("Warcry opens HAND_SELECT");
+        let warcry_chosen =
+            apply_run_action(&warcry_open, RunAction::ChooseHandSelect { index: 0 })
+                .expect("select card");
+        let with_elixir = apply_potion_action(
+            &warcry_chosen,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Elixir queues behind Warcry");
+        let elixir_open = apply_run_action(&with_elixir, RunAction::ConfirmHandSelect)
+            .expect("Warcry settles, queues Dead Branch behind Elixir, and opens Elixir");
+        assert!(elixir_open
+            .combat
+            .as_ref()
+            .unwrap()
+            .exhaust_select()
+            .is_some());
+        assert_eq!(
+            elixir_open.combat.as_ref().unwrap().piles.hand.len(),
+            2,
+            "Dead Branch card waits behind Elixir"
+        );
+
+        let with_blessing = apply_potion_action(
+            &elixir_open,
+            RunAction::UsePotion {
+                slot: 1,
+                target: None,
+            },
+        )
+        .expect("Blessing queues behind Elixir and Dead Branch");
+        assert!(
+            with_blessing
+                .combat
+                .as_ref()
+                .unwrap()
+                .piles
+                .hand
+                .iter()
+                .all(|card| card.upgrades == 0),
+            "Blessing does not upgrade while Elixir selection is open"
+        );
+
+        let after_elixir = apply_exhaust_select_confirm(&with_blessing).expect("confirm Elixir");
+        let hand = &after_elixir.combat.as_ref().unwrap().piles.hand;
+        assert_eq!(hand.len(), 3, "Dead Branch added 1 card to hand");
+        assert!(hand[2].combat_only, "third card is the Dead Branch card");
+        for card in hand {
+            if crate::content::cards::upgrade_card_instance(*card)
+                .unwrap()
+                .is_some()
+            {
+                panic!("expected BlessingOfTheForge to upgrade every upgradeable card in hand, found {card:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn combat_blood_and_power_potions_queue_behind_toolbox_card_reward() {
+        let mut run = RunState::combat_fixture();
+        run.hp = 40;
+        run.max_hp = 80;
+        run.potions = vec![Potion::Blood, Potion::Duplication, Potion::LiquidBronze];
+        run.empty_potion_slots = Vec::new();
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.decision = Some(CombatDecisionState::ToolboxCardReward {
+                choices: vec![
+                    CardInstance::new(CardId::new(12_200), STRIKE_R_ID),
+                    CardInstance::new(CardId::new(12_201), DEFEND_R_ID),
+                    CardInstance::new(CardId::new(12_202), BASH_ID),
+                ],
+                pending_actions: Default::default(),
+            });
+        }
+
+        let after_blood = apply_potion_action(
+            &run,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Blood Potion queues behind Toolbox");
+        let after_dup = apply_potion_action(
+            &after_blood,
+            RunAction::UsePotion {
+                slot: 1,
+                target: None,
+            },
+        )
+        .expect("Duplication Potion queues behind Toolbox");
+        let after_bronze = apply_potion_action(
+            &after_dup,
+            RunAction::UsePotion {
+                slot: 2,
+                target: None,
+            },
+        )
+        .expect("Liquid Bronze queues behind Toolbox");
+
+        assert_eq!(after_bronze.hp, 40);
+        let open = after_bronze.combat.as_ref().unwrap();
+        assert_eq!(open.duplication_potion_stacks, 0);
+        assert_eq!(open.player.powers.thorns, 0);
+
+        let chosen = apply_combat_card_reward_choice(&after_bronze, 0).expect("choose Toolbox");
+        assert_eq!(chosen.hp, 40 + (80 * BLOOD_POTION_HEAL_PERCENT / 100));
+        let done = chosen.combat.as_ref().unwrap();
+        assert_eq!(done.duplication_potion_stacks, 1);
+        assert_eq!(done.player.powers.thorns, LIQUID_BRONZE_THORNS);
+    }
+
+    #[test]
+    fn fire_and_explosive_potions_reduce_lagavulin_sleep_metallicize() {
+        for potion in [Potion::Fire, Potion::Explosive] {
+            let mut run = RunState::combat_fixture();
+            run.potions = vec![potion];
+            run.empty_potion_slots = vec![1, 2];
+            let target_id;
+            {
+                let combat = run.combat.as_mut().expect("combat");
+                let mut lagavulin =
+                    monster_state(&crate::content::monsters::LAGAVULIN_A0, MonsterId::new(1));
+                lagavulin.block = 0;
+                lagavulin.sleep_turns_remaining = 3;
+                lagavulin.powers.metallicize = 8;
+                target_id = lagavulin.id;
+                combat.monsters = vec![lagavulin];
+            }
+            let target = potion.requires_target().then_some(target_id);
+            let after = apply_potion_action(&run, RunAction::UsePotion { slot: 0, target })
+                .expect("potion wakes Lagavulin");
+            let lagavulin = &after.combat.as_ref().unwrap().monsters[0];
+            assert_eq!(lagavulin.sleep_turns_remaining, 0);
+            assert_eq!(
+                lagavulin.powers.metallicize, 0,
+                "{potion:?} must remove Lagavulin's 8 sleep Metallicize on wake"
+            );
+        }
+    }
+
+    #[test]
+    fn lethal_sadistic_debuff_and_damage_potions_apply_victory_healing_once() {
+        for potion in [Potion::Fear, Potion::Weak] {
+            let mut run = RunState::combat_fixture_with_relics(vec![Relic::BurningBlood]);
+            run.hp = 50;
+            run.max_hp = 80;
+            run.potions = vec![potion];
+            run.empty_potion_slots = vec![1, 2];
+            let target_id;
+            {
+                let combat = run.combat.as_mut().expect("combat");
+                combat.player.powers.sadistic_nature = 5;
+                combat.monsters.truncate(1);
+                combat.monsters[0].hp = 5;
+                target_id = combat.monsters[0].id;
+            }
+            let after = apply_potion_action(
+                &run,
+                RunAction::UsePotion {
+                    slot: 0,
+                    target: Some(target_id),
+                },
+            )
+            .expect("Sadistic Nature lethal debuff potion wins combat");
+            assert_ne!(after.phase, crate::RunPhase::Combat);
+            assert_eq!(
+                after.hp,
+                50 + crate::content::character::BURNING_BLOOD_HEAL_AMOUNT,
+                "{potion:?} lethal via Sadistic Nature must apply Burning Blood once"
+            );
+        }
+
+        for potion in [Potion::Fire, Potion::Explosive] {
+            let mut run = RunState::combat_fixture_with_relics(vec![
+                Relic::BurningBlood,
+                Relic::ToyOrnithopter,
+            ]);
+            run.hp = 50;
+            run.max_hp = 80;
+            run.potions = vec![potion];
+            run.empty_potion_slots = vec![1, 2];
+            let target_id;
+            {
+                let combat = run.combat.as_mut().expect("combat");
+                combat.monsters.truncate(1);
+                combat.monsters[0].hp = 5;
+                target_id = combat.monsters[0].id;
+            }
+            let target = potion.requires_target().then_some(target_id);
+            let after = apply_potion_action(&run, RunAction::UsePotion { slot: 0, target })
+                .expect("lethal damage potion wins combat");
+            assert_ne!(after.phase, crate::RunPhase::Combat);
+            assert_eq!(
+                after.hp,
+                50 + crate::relic::TOY_ORNITHOPTER_HEAL
+                    + crate::content::character::BURNING_BLOOD_HEAL_AMOUNT,
+                "{potion:?} must heal Toy Ornithopter + single Burning Blood on lethal"
+            );
+        }
+    }
+
+    #[test]
+    fn burning_pact_post_source_potions_respect_modal_lethal_and_draw_ordering() {
+        // 1. Modal potion (Elixir) parks Evolve and Dark Embrace behind its selection.
+        let mut run = RunState::combat_fixture();
+        run.potions = vec![Potion::Elixir];
+        run.empty_potion_slots = vec![1, 2];
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.player.powers.evolve = 1;
+            combat.player.powers.dark_embrace = 1;
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(13_000), BURNING_PACT_ID),
+                CardInstance::new(CardId::new(13_001), STRIKE_R_ID),
+                CardInstance::new(CardId::new(13_006), DEFEND_R_ID),
+            ];
+            combat.piles.draw_pile = vec![
+                CardInstance::new(CardId::new(13_002), BASH_ID),
+                CardInstance::new(CardId::new(13_003), DEFEND_R_ID),
+                CardInstance::new(CardId::new(13_004), DAZED_ID),
+                CardInstance::new(CardId::new(13_005), CLEAVE_ID),
+            ];
+        }
+        let bp_open = apply_combat_action_on_run(
+            &run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(13_000),
+                target: None,
+            },
+        )
+        .expect("Burning Pact opens exhaust select");
+        let bp_chosen = apply_exhaust_select_choice(&bp_open, 0).expect("choose Strike");
+        let with_elixir = apply_potion_action(
+            &bp_chosen,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Elixir queues behind Burning Pact");
+        let elixir_open = apply_exhaust_select_confirm(&with_elixir)
+            .expect("Burning Pact settles, then Elixir opens before Evolve/Dark Embrace");
+        let elixir_combat = elixir_open.combat.as_ref().unwrap();
+        assert!(elixir_combat.exhaust_select().is_some());
+        assert!(
+            elixir_combat
+                .piles
+                .discard_pile
+                .iter()
+                .any(|card| card.id == CardId::new(13_000)),
+            "Burning Pact must settle to discard before Elixir opens"
+        );
+        assert_eq!(
+            elixir_combat.piles.hand.len(),
+            3,
+            "Evolve and Dark Embrace draws must stay parked behind Elixir"
+        );
+        let after_elixir = apply_exhaust_select_confirm(&elixir_open).expect("confirm Elixir");
+        assert!(after_elixir.combat.as_ref().unwrap().decision.is_none());
+        assert_eq!(
+            after_elixir.combat.as_ref().unwrap().piles.hand.len(),
+            5,
+            "Evolve and Dark Embrace draws resolve once Elixir closes"
+        );
+
+        // 2. Lethal Fire Potion behind Burning Pact cancels post-combat Evolve/Dead Branch draws.
+        let mut lethal_run = RunState::combat_fixture_with_relics(vec![Relic::DeadBranch]);
+        lethal_run.potions = vec![Potion::Fire];
+        lethal_run.empty_potion_slots = vec![1, 2];
+        let target_id;
+        {
+            let combat = lethal_run.combat.as_mut().expect("combat");
+            combat.monsters.truncate(1);
+            combat.monsters[0].hp = 10;
+            target_id = combat.monsters[0].id;
+            combat.player.powers.dark_embrace = 1;
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(13_100), BURNING_PACT_ID),
+                CardInstance::new(CardId::new(13_101), STRIKE_R_ID),
+                CardInstance::new(CardId::new(13_105), DEFEND_R_ID),
+            ];
+            combat.piles.draw_pile = vec![
+                CardInstance::new(CardId::new(13_102), BASH_ID),
+                CardInstance::new(CardId::new(13_103), DEFEND_R_ID),
+                CardInstance::new(CardId::new(13_104), CLEAVE_ID),
+            ];
+        }
+        let bp_open = apply_combat_action_on_run(
+            &lethal_run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(13_100),
+                target: None,
+            },
+        )
+        .expect("Burning Pact opens");
+        let bp_chosen = apply_exhaust_select_choice(&bp_open, 0).expect("choose Strike");
+        let with_fire = apply_potion_action(
+            &bp_chosen,
+            RunAction::UsePotion {
+                slot: 0,
+                target: Some(target_id),
+            },
+        )
+        .expect("Fire queues behind Burning Pact");
+        let won = apply_exhaust_select_confirm(&with_fire).expect("lethal Fire wins combat");
+        assert_ne!(won.phase, crate::RunPhase::Combat);
+
+        // 3. Snecko Oil behind Burning Pact keeps DrawCards(5) after Burning Pact enters discard.
+        let mut snecko_run = RunState::combat_fixture();
+        snecko_run.potions = vec![Potion::SneckoOil];
+        snecko_run.empty_potion_slots = vec![1, 2];
+        {
+            let combat = snecko_run.combat.as_mut().expect("combat");
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(13_200), BURNING_PACT_ID),
+                CardInstance::new(CardId::new(13_201), STRIKE_R_ID),
+                CardInstance::new(CardId::new(13_204), DEFEND_R_ID),
+            ];
+            combat.piles.draw_pile = vec![
+                CardInstance::new(CardId::new(13_202), BASH_ID),
+                CardInstance::new(CardId::new(13_203), DEFEND_R_ID),
+            ];
+            combat.piles.discard_pile = Vec::new();
+        }
+        let bp_open = apply_combat_action_on_run(
+            &snecko_run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(13_200),
+                target: None,
+            },
+        )
+        .expect("Burning Pact opens");
+        let bp_chosen = apply_exhaust_select_choice(&bp_open, 0).expect("choose Strike");
+        let with_snecko = apply_potion_action(
+            &bp_chosen,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Snecko Oil queues behind Burning Pact");
+        let confirmed = apply_exhaust_select_confirm(&with_snecko).expect("confirm Burning Pact");
+        let hand = &confirmed.combat.as_ref().unwrap().piles.hand;
+        assert!(
+            hand.iter().any(|card| card.id == CardId::new(13_200)),
+            "Burning Pact entered discard before Snecko Oil's DrawCards(5) shuffled and drew it"
         );
     }
 }

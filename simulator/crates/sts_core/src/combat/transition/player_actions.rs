@@ -909,6 +909,104 @@ pub(super) fn gain_artifact_from_potion(
     Ok(Vec::new())
 }
 
+pub(super) fn gain_metallicize_from_potion(
+    state: &mut CombatState,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    state.player.powers.metallicize =
+        state
+            .player
+            .powers
+            .metallicize
+            .checked_add(amount)
+            .ok_or(SimError::InvalidState(
+                "combat potion stat gain overflows i32",
+            ))?;
+    Ok(Vec::new())
+}
+
+pub(super) fn gain_ritual_from_potion(
+    state: &mut CombatState,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    state.player.powers.ritual =
+        state
+            .player
+            .powers
+            .ritual
+            .checked_add(amount)
+            .ok_or(SimError::InvalidState(
+                "combat potion stat gain overflows i32",
+            ))?;
+    Ok(Vec::new())
+}
+
+pub(super) fn gain_thorns_from_potion(
+    state: &mut CombatState,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    state.player.powers.thorns =
+        state
+            .player
+            .powers
+            .thorns
+            .checked_add(amount)
+            .ok_or(SimError::InvalidState(
+                "combat potion stat gain overflows i32",
+            ))?;
+    Ok(Vec::new())
+}
+
+pub(super) fn gain_regen_from_potion(
+    state: &mut CombatState,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    state.player.powers.regen =
+        state
+            .player
+            .powers
+            .regen
+            .checked_add(amount)
+            .ok_or(SimError::InvalidState(
+                "combat potion stat gain overflows i32",
+            ))?;
+    Ok(Vec::new())
+}
+
+pub(super) fn gain_duplication_from_potion(
+    state: &mut CombatState,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    state.duplication_potion_stacks =
+        state
+            .duplication_potion_stacks
+            .checked_add(amount)
+            .ok_or(SimError::InvalidState(
+                "combat potion stat gain overflows i32",
+            ))?;
+    state.duplication_potion_pending = false;
+    Ok(Vec::new())
+}
+
+pub(super) fn upgrade_hand_cards_from_potion(
+    state: &mut CombatState,
+) -> SimResult<Vec<InternalAction>> {
+    let excluded = state.card_in_use.or_else(|| {
+        state
+            .hand_select()
+            .map(|selection| selection.source_card_id)
+    });
+    for card in &mut state.piles.hand {
+        if Some(card.id) == excluded {
+            continue;
+        }
+        if let Some(upgraded) = crate::content::cards::upgrade_card_instance(*card)? {
+            *card = upgraded;
+        }
+    }
+    Ok(Vec::new())
+}
+
 pub(super) fn gain_artifact(
     state: &mut CombatState,
     amount: i32,
