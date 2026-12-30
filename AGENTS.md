@@ -81,9 +81,11 @@ substitute for corpus replay.
 
 ## Corpus and collection
 
-`simulator/verification/corpus/permanent_traces/` holds the reviewed schema-6
-corpus. The verifier accepts schemas 6 and 7; schema 7 adds stronger
-command-settlement fences for new captures. Never rewrite old payloads.
+`simulator/verification/corpus/permanent_traces/` holds the permanent corpus
+(schemas 6 and 7, backed by `dtonderski/sts-permanent-traces`). Schema 7 adds
+stronger command-settlement fences for new captures. Valid traces that fail
+due to real simulator bugs stay in the corpus until fixed; never rewrite old
+payloads.
 
 `simulator/tools/communication/random_fidelity_collector.js` only collects
 immutable traces. Verification and promotion are separate manual operations.
