@@ -226,6 +226,9 @@ pub(super) fn remove_card(
     from: CardPile,
 ) -> SimResult<Vec<InternalAction>> {
     remove_card_from_pile(state, card_id, from)?;
+    if state.card_in_use == Some(card_id) {
+        state.card_in_use = None;
+    }
     if from == CardPile::Hand && state.piles.hand.is_empty() {
         apply_unceasing_top_after_hand_emptied(state)?;
     }

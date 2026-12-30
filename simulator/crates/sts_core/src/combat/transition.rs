@@ -666,6 +666,22 @@ fn process_internal_queue_owned(
         let gremlin_horn_expansion =
             matches!(internal_action, InternalAction::ApplyGremlinHornOnDeath);
         let mut gremlin_horn_insert_index = 0;
+        let exhausted_is_card_in_use = match internal_action {
+            InternalAction::CardExhausted { card_id }
+            | InternalAction::HandCardExhausted { card_id } => next.card_in_use == Some(card_id),
+            _ => false,
+        };
+        if exhausted_is_card_in_use {
+            next.card_in_use = None;
+        }
+        let whirlwind_in_use = card_in_use_is_whirlwind(&next)
+            || matches!(
+                internal_action,
+                InternalAction::PlayCardCopy {
+                    content_id: WHIRLWIND_ID | WHIRLWIND_PLUS_ID,
+                    ..
+                }
+            );
         for follow_up in follow_ups {
             if matches!(
                 internal_action,
@@ -698,13 +714,6 @@ fn process_internal_queue_owned(
                 // Pain's addToBot GainBlock therefore precedes Beat of Death's
                 // onAfterUseCard damage, but remains behind Sharp Hide damage
                 // already queued from onUseCard.
-                let exhausted_is_card_in_use = match internal_action {
-                    InternalAction::CardExhausted { card_id }
-                    | InternalAction::HandCardExhausted { card_id } => {
-                        next.card_in_use == Some(card_id)
-                    }
-                    _ => false,
-                };
                 if !exhausted_is_card_in_use
                     && matches!(follow_up, InternalAction::GainBlockFromExhaust { .. })
                 {
@@ -723,10 +732,10 @@ fn process_internal_queue_owned(
                 if let Some(index) = queue.iter().position(is_copied_card_boundary) {
                     queue.insert(index, follow_up);
                 } else {
-                    push_follow_up(&mut queue, follow_up, card_in_use_is_whirlwind(&next));
+                    push_follow_up(&mut queue, follow_up, whirlwind_in_use);
                 }
             } else {
-                push_follow_up(&mut queue, follow_up, card_in_use_is_whirlwind(&next));
+                push_follow_up(&mut queue, follow_up, whirlwind_in_use);
             }
         }
         if !queue.is_empty() {
@@ -2302,6 +2311,7 @@ fn apply_internal_action_with_defer(
             let card = remove_card_from_pile(state, card_id, CardPile::Hand)?;
             // Geometry is insert(0) = bottom of the bottom-first vec, despite the name.
             state.piles.insert_draw_bottom(card);
+            clear_card_in_use_if_matches(state, card_id);
             Ok(Vec::new())
         }
         InternalAction::CopyHandCardToHand { card_id } => {
@@ -4146,7 +4156,7 @@ pub(crate) fn flush_deferred_mayhem_play_top_draw_inserts(
         };
         let transition = process_internal_queue(&next, VecDeque::from([movement]))?;
         next = transition.state;
-        if next.card_in_use != Some(card_id) {
+        if next.card_in_use.is_some_and(|id| id != card_id) {
             return Err(SimError::InvalidState(
                 "deferred Mayhem settlement lost cardInUse ownership",
             ));
@@ -4408,10 +4418,12 @@ fn resolve_top_draw_card(
                 definition.card_type,
                 definition.id,
             )?);
-            follow_ups.extend(crate::relic::apply_on_card_play_relics(
-                state,
-                definition.card_type,
-            )?);
+            let previous_in_use = state.card_in_use;
+            state.card_in_use = Some(card_id);
+            let relic_follow_ups =
+                crate::relic::apply_on_card_play_relics(state, definition.card_type);
+            state.card_in_use = previous_in_use;
+            follow_ups.extend(relic_follow_ups?);
             state.last_played_card_type = Some(definition.card_type);
             apply_mummified_hand_on_power_play(state, card_id, definition.card_type)?;
             follow_ups.extend(apply_on_card_play_powers(
@@ -4544,7 +4556,14 @@ fn end_play_top_card_resolution(
     if state.decision.is_none() {
         state.play_top_force_exhaust_active = previous_force_exhaust;
     }
-    state.card_in_use = previous_card_in_use;
+    state.card_in_use = previous_card_in_use.filter(|prev_id| {
+        state
+            .piles
+            .hand
+            .iter()
+            .chain(state.piles.limbo.iter())
+            .any(|card| card.id == *prev_id)
+    });
     Ok(std::mem::take(&mut state.deferred_play_top_monster_blocks)
         .into_iter()
         .map(|(target, amount)| InternalAction::GainMonsterBlock { target, amount })
@@ -4744,6 +4763,9 @@ pub fn confirm_hand_select_with_time_warp_policy(
         resume_actions_after_hand_select(state, copied_effects)?;
     }
     state.activate_next_queued_decision_if_idle();
+    if state.decision.is_none() && state.phase != CombatPhase::Lost {
+        state.card_in_use = None;
+    }
     if settle_time_warp {
         settle_time_warp_end_turn_if_ready(state)?;
     }
@@ -5052,6 +5074,7 @@ pub fn confirm_hand_select_without_retrieval(state: &mut CombatState) -> SimResu
             resume_actions_after_hand_select(state, copied_effects)?;
             state.defer_time_warp_end_turn = previous_defer_time_warp;
             state.activate_next_queued_decision_if_idle();
+            clear_card_in_use_if_idle(state);
             settle_time_warp_end_turn_if_ready(state)?;
             Ok(handled_dead_branch_count)
         }
@@ -5129,6 +5152,7 @@ fn confirm_hand_select_skipped_armaments_retrieval(state: &mut CombatState) -> S
     state.play_top_force_exhaust_active = false;
     resume_actions_after_hand_select(state, pending_actions)?;
     state.activate_next_queued_decision_if_idle();
+    clear_card_in_use_if_idle(state);
     settle_time_warp_end_turn_if_ready(state)?;
     Ok(handled_dead_branch_count)
 }
@@ -5261,6 +5285,7 @@ pub(super) fn confirm_prepared_discard(
             .position(|card| card.id == source_card_id)
             .ok_or(SimError::IllegalAction("Prepared source card is missing"))?;
         let source = state.piles.limbo.remove(position);
+        clear_card_in_use_if_matches(state, source_card_id);
         match forced_source_card_destination(state, source_definition) {
             CardPile::ExhaustPile => {
                 state.piles.exhaust_pile.push(source);
@@ -5388,6 +5413,7 @@ pub fn confirm_draw_select(state: &mut CombatState) -> SimResult<usize> {
         }
     };
     state.activate_next_queued_decision_if_idle();
+    clear_card_in_use_if_idle(state);
     Ok(dead_branch_count)
 }
 
@@ -5466,6 +5492,7 @@ fn confirm_scry_select(
             .map(|index| state.piles.limbo.remove(index))
             .ok_or(SimError::IllegalAction("scry source card missing"))?;
         state.piles.discard_pile.push(source);
+        clear_card_in_use_if_matches(state, source_card_id);
     } else {
         move_draw_select_source_card(state, source_card_id, source_definition)?;
     }
@@ -5502,6 +5529,7 @@ fn move_draw_select_source_card(
         .position(|card| card.id == source_card_id)
     {
         let card = state.piles.limbo.remove(index);
+        clear_card_in_use_if_matches(state, source_card_id);
         let destination = delayed_source_card_destination(state, source_definition);
         match destination {
             CardPile::ExhaustPile => {
@@ -5687,6 +5715,9 @@ fn move_delayed_played_source_with_exhaust_policy(
         *state = transition.state;
         return Ok(usize::from(generated));
     }
+    if state.card_in_use == Some(source_card_id) {
+        state.card_in_use = None;
+    }
     apply_on_exhaust_effects(state, source_card_id)?;
     Ok(0)
 }
@@ -5799,9 +5830,18 @@ pub fn close_discovery_source_card_with_force_exhaust(
             )?;
             *state = transition.state;
         }
-        CardPile::DiscardPile => state.piles.discard_pile.push(source),
-        CardPile::Hand => state.piles.hand.push(source),
-        CardPile::DrawPile => state.piles.push_draw_top(source),
+        CardPile::DiscardPile => {
+            state.piles.discard_pile.push(source);
+            clear_card_in_use_if_matches(state, source_card_id);
+        }
+        CardPile::Hand => {
+            state.piles.hand.push(source);
+            clear_card_in_use_if_matches(state, source_card_id);
+        }
+        CardPile::DrawPile => {
+            state.piles.push_draw_top(source);
+            clear_card_in_use_if_matches(state, source_card_id);
+        }
     }
     Ok(())
 }
@@ -6114,6 +6154,9 @@ pub(super) fn confirm_dual_wield_select(
         {
             let source = state.piles.hand.remove(position);
             state.piles.exhaust_pile.push(source);
+            if state.card_in_use == Some(source_card_id) {
+                state.card_in_use = None;
+            }
             apply_on_exhaust_effects(state, source_card_id)?;
         } else if !state
             .piles
@@ -6211,6 +6254,7 @@ fn confirm_dual_wield_select_skipped_retrieval_with_restore(
         {
             let source = state.piles.hand.remove(position);
             state.piles.exhaust_pile.push(source);
+            clear_card_in_use_if_matches(state, hand_select.source_card_id);
             apply_on_exhaust_effects(state, hand_select.source_card_id)?;
         } else if !state
             .piles
@@ -6240,6 +6284,7 @@ fn confirm_dual_wield_select_skipped_retrieval_with_restore(
         *state = transition.state;
     }
     state.activate_next_queued_decision_if_idle();
+    clear_card_in_use_if_idle(state);
     settle_time_warp_end_turn_if_ready(state)?;
     Ok(())
 }
@@ -6385,6 +6430,7 @@ pub fn confirm_liquid_memories_select(state: &mut CombatState) -> SimResult<()> 
     }
     resume_actions_after_discard_select(state, discard_select.pending_actions)?;
     state.activate_next_queued_decision_if_idle();
+    clear_card_in_use_if_idle(state);
     Ok(())
 }
 
@@ -6445,6 +6491,7 @@ fn confirm_hologram_select(state: &mut CombatState) -> SimResult<usize> {
     state.play_top_force_exhaust_active = false;
     resume_actions_after_discard_select(state, discard_select.pending_actions)?;
     state.activate_next_queued_decision_if_idle();
+    clear_card_in_use_if_idle(state);
     Ok(dead_branch_count)
 }
 
@@ -6528,6 +6575,7 @@ pub fn confirm_headbutt_select(state: &mut CombatState) -> SimResult<usize> {
         flush_pending_monster_death_relics_if_ready(state)?;
     }
     state.activate_next_queued_decision_if_idle();
+    clear_card_in_use_if_idle(state);
     Ok(dead_branch_count)
 }
 
@@ -6540,6 +6588,7 @@ pub(super) fn settle_headbutt_source_after_discard_select(
         return Ok(0);
     };
     let source_id = source.id;
+    clear_card_in_use_if_matches(state, source_id);
     if force_exhaust {
         let definition = get_card_definition(source.content_id)
             .ok_or(SimError::UnknownContent(source.content_id))?;
@@ -6630,6 +6679,9 @@ fn confirm_headbutt_select_skipped_retrieval_with_time_warp_policy(
         flush_pending_monster_death_relics_if_ready(state)?;
     }
     state.activate_next_queued_decision_if_idle();
+    if state.decision.is_none() && state.phase != CombatPhase::Lost {
+        state.card_in_use = None;
+    }
     if settle_time_warp {
         settle_time_warp_end_turn_if_ready(state)?;
     }
@@ -6884,7 +6936,14 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
             }
         }
     }
-    state.card_in_use = previous_card_in_use;
+    state.card_in_use = previous_card_in_use.filter(|prev_id| {
+        state
+            .piles
+            .hand
+            .iter()
+            .chain(state.piles.limbo.iter())
+            .any(|card| card.id == *prev_id)
+    });
     // When deferred Hex MakeTempCardInDrawPile lands on an empty draw pile,
     // CardGroup.addToRandomSpot just group.add(c) — no cardRandomRng roll
     // (see desktop-1.0 CardGroup.addToRandomSpot). Do not burn a phantom
@@ -6902,6 +6961,9 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
     settle_combat_end_from_current_hp(state)?;
     state.defer_time_warp_end_turn = previous_defer_time_warp;
     state.activate_next_queued_decision_if_idle();
+    if state.decision.is_none() && state.phase != CombatPhase::Lost {
+        state.card_in_use = None;
+    }
     if settle_time_warp {
         settle_time_warp_end_turn_if_ready(state)?;
     }
@@ -6984,6 +7046,9 @@ fn confirm_true_grit_select(
 
     if let Some(source_card) = exhaust_select.source_card {
         let source_id = source_card.id;
+        if state.card_in_use == Some(source_id) {
+            state.card_in_use = None;
+        }
         if exhaust_select.source_card_force_exhaust {
             let definition = get_card_definition(source_card.content_id)
                 .ok_or(SimError::UnknownContent(source_card.content_id))?;
@@ -7020,6 +7085,9 @@ fn confirm_true_grit_select(
             .position(|card| card.id == source_card_id)
         {
             let source_card = state.piles.hand.remove(source_position);
+            if state.card_in_use == Some(source_card_id) {
+                state.card_in_use = None;
+            }
             if exhaust_select.source_card_force_exhaust {
                 let definition = get_card_definition(source_card.content_id)
                     .ok_or(SimError::UnknownContent(source_card.content_id))?;
@@ -7106,6 +7174,9 @@ fn confirm_recycle_select(
     // Forced top-deck play may already have settled it before this screen;
     // source_card == None then means there is nothing left to move.
     if let Some(source) = exhaust_select.source_card {
+        if state.card_in_use == Some(source.id) {
+            state.card_in_use = None;
+        }
         let definition = get_card_definition(source.content_id)
             .ok_or(SimError::UnknownContent(source.content_id))?;
         let destination = if exhaust_select.source_card_force_exhaust {
@@ -7315,6 +7386,9 @@ fn confirm_burning_pact_select(
             delayed_source_card_destination(state, definition)
         };
         let source_id = source_card.id;
+        if state.card_in_use == Some(source_id) {
+            state.card_in_use = None;
+        }
         match destination {
             CardPile::ExhaustPile => {
                 state.piles.exhaust_pile.push(source_card);
@@ -7495,6 +7569,9 @@ fn confirm_burning_pact_select_skipped_retrieval_with_time_warp_policy(
     }
     state.defer_time_warp_end_turn = previous_defer_time_warp;
     state.activate_next_queued_decision_if_idle();
+    if state.decision.is_none() && state.phase != CombatPhase::Lost {
+        state.card_in_use = None;
+    }
     if settle_time_warp {
         settle_time_warp_end_turn_if_ready(state)?;
     }
@@ -7598,6 +7675,7 @@ fn confirm_purity_select(
         .position(|card| card.id == source_card_id)
     {
         let source_card = state.piles.limbo.remove(source_index);
+        clear_card_in_use_if_matches(state, source_card_id);
         let source_destination = purity_source_destination(state);
         push_card_to_pile(state, source_card, source_destination);
         if source_destination == CardPile::ExhaustPile {
@@ -7611,6 +7689,7 @@ fn confirm_purity_select(
     {
         let source_destination = purity_source_destination(state);
         move_card(state, source_card_id, CardPile::Hand, source_destination)?;
+        clear_card_in_use_if_matches(state, source_card_id);
         if source_destination == CardPile::ExhaustPile {
             dead_branch_count += apply_purity_card_exhausted(state, source_card_id)?;
         }
@@ -7824,15 +7903,18 @@ fn move_exhume_source_to_exhaust(
 ) -> SimResult<bool> {
     if let Some(source_card) = exhaust_select.source_card {
         state.piles.exhaust_pile.push(source_card);
+        clear_card_in_use_if_matches(state, source_card_id);
     } else if state
         .piles
         .exhaust_pile
         .iter()
         .any(|card| card.id == source_card_id)
     {
+        clear_card_in_use_if_matches(state, source_card_id);
         return Ok(false);
     } else {
         move_card(state, source_card_id, CardPile::Hand, CardPile::ExhaustPile)?;
+        clear_card_in_use_if_matches(state, source_card_id);
     }
     Ok(true)
 }
@@ -8032,6 +8114,12 @@ fn move_card(
             if !is_played_power {
                 state.piles.discard_pile.push(card);
             }
+            // UseCardAction.update clears AbstractPlayer.cardInUse as soon as
+            // the played card settles out of play so later draws in the same
+            // action queue treat a redrawn copy as an ordinary hand card.
+            if state.card_in_use == Some(card_id) {
+                state.card_in_use = None;
+            }
             Ok(())
         }
         CardPile::ExhaustPile => {
@@ -8044,11 +8132,24 @@ fn move_card(
             } else {
                 state.piles.hand.push(card);
             }
+            clear_card_in_use_if_matches(state, card_id);
             Ok(())
         }
         CardPile::DrawPile => Err(SimError::IllegalAction(
             "card move destination is not implemented",
         )),
+    }
+}
+
+fn clear_card_in_use_if_matches(state: &mut CombatState, card_id: CardId) {
+    if state.card_in_use == Some(card_id) {
+        state.card_in_use = None;
+    }
+}
+
+fn clear_card_in_use_if_idle(state: &mut CombatState) {
+    if state.decision.is_none() && state.phase != CombatPhase::Lost {
+        state.card_in_use = None;
     }
 }
 
@@ -17794,5 +17895,309 @@ mod tests {
             next.relic_counters.shuriken_attacks_this_turn, 2,
             "Double Tap copy must not execute after Bronze Automaton and its orbs die"
         );
+    }
+
+    #[test]
+    fn sever_soul_redrawn_by_dark_embrace_respects_ten_card_hand_cap() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.dark_embrace = 1;
+        state.player.powers.evolve = 5;
+        state.monsters[0].max_hp = 100;
+        state.monsters[0].hp = 100;
+        // 4 attacks stay in hand + 4 non-attacks exhaust -> 4 Dark Embrace draws.
+        // Draw pile has 2 cards (including Dazed to trigger Evolve 5) and discard
+        // has 3 cards before Sever Soul enters discard (4 total after shuffle), so
+        // Dark Embrace + Evolve 5 are guaranteed to draw Sever Soul into hand while
+        // trying to draw past the 10-card cap.
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), STRIKE_R_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), STRIKE_R_ID),
+            CardInstance::new(CardId::new(5), DEFEND_R_ID),
+            CardInstance::new(CardId::new(6), DEFEND_R_ID),
+            CardInstance::new(CardId::new(7), WOUND_ID),
+            CardInstance::new(CardId::new(8), DAZED_ID),
+            CardInstance::new(CardId::new(9), SEVER_SOUL_ID),
+        ];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(10), DAZED_ID),
+            CardInstance::new(CardId::new(11), STRIKE_R_ID),
+        ];
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(12), STRIKE_R_ID),
+            CardInstance::new(CardId::new(13), STRIKE_R_ID),
+            CardInstance::new(CardId::new(14), STRIKE_R_ID),
+            CardInstance::new(CardId::new(15), STRIKE_R_ID),
+        ];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(9),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("Sever Soul resolves cleanly");
+        assert_eq!(next.card_in_use, None);
+        assert!(
+            next.piles.hand.iter().any(|card| card.id == CardId::new(9)),
+            "Sever Soul must actually be redrawn into hand to exercise the bug"
+        );
+        assert_eq!(
+            next.piles.hand.len(),
+            crate::combat::draw::MAX_HAND_SIZE,
+            "redrawn Sever Soul must count toward the 10-card hand cap"
+        );
+        assert_eq!(next.piles.draw_pile.len(), 1);
+        next.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn burning_pact_redrawn_by_evolve_respects_ten_card_hand_cap() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.evolve = 1;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), STRIKE_R_ID),
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+            CardInstance::new(CardId::new(3), WOUND_ID),
+            CardInstance::new(CardId::new(4), WOUND_ID),
+            CardInstance::new(CardId::new(5), WOUND_ID),
+            CardInstance::new(CardId::new(6), WOUND_ID),
+            CardInstance::new(CardId::new(7), BURNING_PACT_PLUS_ID),
+        ];
+        // Draw pile top-last: Burning Pact+ draws 3 (Strike, Wound, Wound), queueing
+        // two Evolve draws (hand reaches 8). Advance shuffle_rng once so the 3-card
+        // reshuffle (2 Wounds + Burning Pact+) puts Burning Pact+ in the top 2 draws,
+        // guaranteeing Burning Pact+ is redrawn while a Wound queues a third Evolve draw
+        // at the 10-card cap with 1 card remaining in draw_pile.
+        let _ = state.rng.shuffle_rng.random_long();
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(8), WOUND_ID),
+            CardInstance::new(CardId::new(9), WOUND_ID),
+            CardInstance::new(CardId::new(10), STRIKE_R_ID),
+        ];
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(11), WOUND_ID),
+            CardInstance::new(CardId::new(12), WOUND_ID),
+        ];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(7),
+                target: None,
+            },
+        )
+        .expect("Burning Pact+ opens exhaust select");
+        choose_exhaust_select(&mut opened, 1).expect("select Defend_R");
+        confirm_exhaust_select(&mut opened).expect("confirm Burning Pact+");
+        assert_eq!(opened.card_in_use, None);
+        assert!(
+            opened
+                .piles
+                .hand
+                .iter()
+                .any(|card| card.id == CardId::new(7)),
+            "Burning Pact+ must actually be redrawn into hand to exercise the bug"
+        );
+        assert_eq!(
+            opened.piles.hand.len(),
+            crate::combat::draw::MAX_HAND_SIZE,
+            "redrawn Burning Pact+ must count toward the 10-card hand cap"
+        );
+        assert_eq!(opened.piles.draw_pile.len(), 1);
+        opened.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn havoc_dual_wield_confirm_clears_card_in_use_before_later_draws() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), HAVOC_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), BASH_ID),
+        ];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(4), DUAL_WIELD_ID)];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Havoc plays Dual Wield and opens hand select");
+        assert!(opened.hand_select().is_some());
+        choose_hand_select(&mut opened, 0).expect("choose Strike_R");
+        confirm_hand_select(&mut opened).expect("confirm Dual Wield");
+        assert_eq!(
+            opened.card_in_use, None,
+            "EndPlayTopCardResolution must not restore Havoc into card_in_use after Havoc already settled"
+        );
+
+        // Even if Havoc is later redrawn into a 10-card hand, drawing another card must stop at 10.
+        let havoc = opened.piles.discard_pile.remove(
+            opened
+                .piles
+                .discard_pile
+                .iter()
+                .position(|card| card.id == CardId::new(1))
+                .expect("Havoc in discard"),
+        );
+        opened.piles.hand.push(havoc);
+        while opened.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
+            let next_id = opened.reserve_card_instance_ids(1).expect("reserve id");
+            opened
+                .piles
+                .hand
+                .push(CardInstance::new(CardId::new(next_id), DEFEND_R_ID));
+        }
+        let extra_id = opened.reserve_card_instance_ids(1).expect("reserve id");
+        opened
+            .piles
+            .draw_pile
+            .push(CardInstance::new(CardId::new(extra_id), STRIKE_R_ID));
+        player_draw_cards(&mut opened, 1).expect("draw at 10-card cap");
+        assert_eq!(opened.piles.hand.len(), crate::combat::draw::MAX_HAND_SIZE);
+        assert_eq!(opened.piles.draw_pile.len(), 1);
+    }
+
+    #[test]
+    fn double_tap_whirlwind_with_rage_blocks_spiker_thorns_on_copy() {
+        let mut state = CombatState::initial_fixture();
+        state.player.hp = 50;
+        state.player.energy = 1;
+        state.player.temp_rage_block = 5;
+        state.double_tap_pending = 1;
+        let mut spiker = monster_state(&crate::content::monsters::SPIKER_A0, MonsterId::new(1));
+        spiker.max_hp = 100;
+        spiker.hp = 100;
+        spiker.powers.spikes = 5;
+        state.monsters = vec![spiker];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap Whirlwind with Rage vs Spiker");
+        assert_eq!(
+            next.player.hp, 50,
+            "copied Whirlwind must gain Rage block before its hit takes Spiker thorns"
+        );
+        assert_eq!(next.player.block, 0);
+        assert_eq!(next.card_in_use, None);
+        next.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn non_modal_headbutt_redrawn_clears_card_in_use_before_ten_card_draw() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.authority.relics = vec![Relic::UnceasingTop];
+        state.player.powers.evolve = 10;
+        state.monsters[0].max_hp = 100;
+        state.monsters[0].hp = 100;
+        // 0-discard Headbutt settles synchronously via settle_headbutt_source_after_discard_select,
+        // emptying hand so Unceasing Top draws the top Wound. Evolve 10 draws the remaining 8
+        // cards from draw_pile, shuffles Headbutt into draw, and draws Headbutt as card #10 while
+        // a second queued Evolve 10 tries to draw card #11.
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HEADBUTT_ID)];
+        state.piles.discard_pile.clear();
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), STRIKE_R_ID),
+            CardInstance::new(CardId::new(5), STRIKE_R_ID),
+            CardInstance::new(CardId::new(6), STRIKE_R_ID),
+            CardInstance::new(CardId::new(7), STRIKE_R_ID),
+            CardInstance::new(CardId::new(8), STRIKE_R_ID),
+            CardInstance::new(CardId::new(9), STRIKE_R_ID),
+            CardInstance::new(CardId::new(10), WOUND_ID),
+            CardInstance::new(CardId::new(2), WOUND_ID),
+        ];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("0-discard Headbutt resolves synchronously");
+        assert_eq!(next.card_in_use, None);
+        assert!(
+            next.piles.hand.iter().any(|card| card.id == CardId::new(1)),
+            "Headbutt must be redrawn into hand"
+        );
+        assert_eq!(
+            next.piles.hand.len(),
+            crate::combat::draw::MAX_HAND_SIZE,
+            "redrawn synchronous Headbutt must respect 10-card cap"
+        );
+        next.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn end_play_top_does_not_resurrect_already_settled_card_in_use() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), BURNING_PACT_ID),
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), BASH_ID),
+        ];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(5), DUAL_WIELD_ID),
+            CardInstance::new(CardId::new(6), STRIKE_R_ID),
+            CardInstance::new(CardId::new(7), STRIKE_R_ID),
+        ];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Burning Pact opens exhaust select");
+        opened
+            .exhaust_select_mut()
+            .expect("Burning Pact exhaust select open")
+            .pending_actions
+            .push_back(InternalAction::PlayTopDrawCard {
+                target: None,
+                exhaust_played_card: false,
+                random_living_target: true,
+            });
+        choose_exhaust_select(&mut opened, 0).expect("choose Defend_R");
+        confirm_exhaust_select(&mut opened).expect("confirm Burning Pact");
+        assert!(
+            opened.hand_select().is_some(),
+            "Dual Wield from queued PlayTopDrawCard must open HandSelect"
+        );
+        assert!(
+            opened
+                .piles
+                .discard_pile
+                .iter()
+                .any(|card| card.id == CardId::new(1)),
+            "Burning Pact already settled to discard"
+        );
+
+        choose_hand_select(&mut opened, 0).expect("choose attack for Dual Wield");
+        confirm_hand_select(&mut opened).expect("confirm Dual Wield");
+        assert_eq!(
+            opened.card_in_use, None,
+            "EndPlayTopCardResolution must not resurrect already-settled Burning Pact into card_in_use"
+        );
+        opened.validate().expect("combat state remains valid");
     }
 }
