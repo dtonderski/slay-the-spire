@@ -1271,7 +1271,6 @@ mod tests {
         content::monsters::{monster_state, BRONZE_ORB_A0, GUARDIAN_A0, LOOTER_A0},
         CardId, CardInstance, CombatAction, MonsterId, RunAction, RunDecisionAction, StsRng,
     };
-    use sts_core::snapshot::{restore_run_snapshot_json, Snapshot, SNAPSHOT_SCHEMA_VERSION};
 
     fn observation(run: &RunState) -> FairCombatObservation {
         fair_combat_observation(run).expect("fixture projects")
@@ -2598,13 +2597,10 @@ mod tests {
         let cloned = run.clone();
         assert_eq!(observation_bytes(&run), observation_bytes(&cloned));
 
-        let snapshot = Snapshot {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            state: run.clone(),
-        };
-        let json = snapshot.canonical_json().expect("snapshot serializes");
-        let restored = restore_run_snapshot_json(&json).expect("snapshot restores");
-        assert_eq!(known_keys(&run), known_keys(&restored.state));
+        let json = serde_json::to_string(&run).expect("snapshot serializes");
+        let restored: RunState = serde_json::from_str(&json).expect("snapshot restores");
+        restored.validate().expect("snapshot validates");
+        assert_eq!(known_keys(&run), known_keys(&restored));
 
         let rejected = apply_run_decision_action(
             &run,

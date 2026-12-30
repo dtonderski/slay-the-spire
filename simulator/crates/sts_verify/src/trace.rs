@@ -1,12 +1,12 @@
 //! Current CommunicationMod trace schema.
 
 use serde::de::Error as _;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use sts_core::adapter_internals::content::encounters::BossUnlockState;
 use sts_core::adapter_internals::ExternalRngInput;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TraceLine {
     Metadata(TraceMetadata),
@@ -16,19 +16,18 @@ pub enum TraceLine {
     Error(TraceError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TraceExternalRng {
     pub step: u32,
     pub draws: Vec<ExternalRngInput>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TraceError {
     pub step: u32,
-    pub message: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TraceMetadata {
     pub schema: u32,
     pub source: String,
@@ -38,25 +37,25 @@ pub struct TraceMetadata {
     pub run_config: Option<TraceRunConfig>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TraceRunConfig {
     pub profile: Option<TraceProfile>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TraceProfile {
     pub note_card: Option<String>,
     pub note_upgrades: u8,
     pub final_act_available: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TraceState {
     pub step: u32,
     pub message: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TraceAction {
     pub step: u32,
     pub command: String,
@@ -404,11 +403,11 @@ fn validate_visible_screen_schema(
     game: &serde_json::Map<String, Value>,
     command_ready: Option<bool>,
 ) -> Result<(), serde_json::Error> {
-    let required_collection = match screen_type {
+    match screen_type {
         "CARD_REWARD" => return validate_card_reward_screen_schema(step, game),
         "BOSS_REWARD" => return validate_boss_reward_screen_schema(step, game),
         "CHEST" => return validate_chest_screen_schema(step, game),
-        "COMBAT_REWARD" => Some("rewards"),
+        "COMBAT_REWARD" => {}
         "EVENT" => return validate_event_screen_schema(step, game, command_ready),
         "MAP" => return validate_map_screen_schema(step, game, command_ready),
         "GRID" => return validate_grid_screen_schema(step, game),
@@ -417,7 +416,7 @@ fn validate_visible_screen_schema(
         "SHOP_ROOM" => return validate_shop_room_schema(step, game),
         "SHOP_SCREEN" => return validate_shop_screen_schema(step, game),
         _ => return validate_optional_screen_state(step, game),
-    };
+    }
     let screen = game
         .get("screen_state")
         .and_then(Value::as_object)
@@ -426,12 +425,10 @@ fn validate_visible_screen_schema(
                 "trace state at step {step} {screen_type} screen requires an object game_state.screen_state"
             ))
         })?;
-    if let Some(field) = required_collection {
-        if screen.get(field).and_then(Value::as_array).is_none() {
-            return Err(serde_json::Error::custom(format!(
-                "trace state at step {step} {screen_type} screen requires an array game_state.screen_state.{field}"
-            )));
-        }
+    if screen.get("rewards").and_then(Value::as_array).is_none() {
+        return Err(serde_json::Error::custom(format!(
+            "trace state at step {step} {screen_type} screen requires an array game_state.screen_state.rewards"
+        )));
     }
     validate_screen_state_collections(step, screen)
 }

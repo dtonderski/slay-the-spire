@@ -27,8 +27,6 @@ from run_training.contracts import PolicyAction
 from run_training.metrics import BehaviorStats
 from run_training.model import (
     FEATURE_VERSION,
-    HEALTH_FEATURE_VERSION,
-    HealthMacroModel,
     MacroModel,
     encode,
 )
@@ -545,9 +543,8 @@ class RunTrainerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, key):
                     load_warm_start(target, path, {**config, key: "changed"})
 
-    def test_warm_start_current_map_versions_and_explicit_legacy_transfer(self):
+    def test_warm_start_current_map_versions(self):
         self.assertEqual(FEATURE_VERSION, 4)
-        self.assertEqual(HEALTH_FEATURE_VERSION, 5)
         config = {
             "protocol": "same",
             "feature_version": FEATURE_VERSION,
@@ -591,36 +588,11 @@ class RunTrainerTests(unittest.TestCase):
             for parent in (
                 {**config, "feature_version": 3},  # No known encoder-v3 producer.
                 {**config, "encoder": "hashed", "feature_version": 2},
-                {**config, "encoder": "health", "feature_version": 3},
                 {**config, "encoder": None},
             ):
                 save(parent, self.model)
                 with self.assertRaisesRegex(ValueError, "feature_version|encoder"):
                     load_warm_start(MacroModel(8), path, settings)
-            health = HealthMacroModel(8)
-            health_config = {
-                **config,
-                "encoder": "health",
-                "feature_version": HEALTH_FEATURE_VERSION,
-            }
-            save(health_config, health)
-            load_warm_start(HealthMacroModel(8), path, health_config)
-            save({**health_config, "feature_version": 2}, health)
-            with self.assertRaisesRegex(ValueError, "feature_version"):
-                load_warm_start(HealthMacroModel(8), path, health_config)
-
-            legacy = {**config, "feature_version": 2, "observation_schema": 8}
-            target = {**settings, "observation_schema": 9}
-            save(legacy, self.model)
-            with self.assertRaisesRegex(ValueError, "feature_version"):
-                load_warm_start(MacroModel(8), path, target)
-            metadata = load_warm_start(
-                MacroModel(8), path, target, adapt_legacy_map=True
-            )
-            self.assertIsNotNone(metadata["parent_map_adapter"])
-            save({**legacy, "observation_schema": 7}, self.model)
-            with self.assertRaisesRegex(ValueError, "Legacy map adapter"):
-                load_warm_start(MacroModel(8), path, target, adapt_legacy_map=True)
 
     def test_root_hp_metric_names_must_be_unique(self):
         with tempfile.TemporaryDirectory() as directory:

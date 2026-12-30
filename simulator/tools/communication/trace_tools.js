@@ -7,10 +7,6 @@ function usage() {
   console.error("Usage:");
   console.error("  node simulator/tools/communication/trace_tools.js validate <trace.jsonl>");
   console.error("  node simulator/tools/communication/trace_tools.js report <trace.jsonl>");
-  console.error("  node simulator/tools/communication/trace_tools.js trim-valid-prefix <input.jsonl> <output.jsonl>");
-  console.error("  node simulator/tools/communication/trace_tools.js extract-run <input.jsonl> <run-index> <output.jsonl>");
-  console.error("  node simulator/tools/communication/trace_tools.js extract-best-run <input.jsonl> <output.jsonl>");
-  console.error("  node simulator/tools/communication/trace_tools.js collapse-card-reward-loop <input.jsonl> <output.jsonl>");
   process.exit(2);
 }
 
@@ -26,11 +22,6 @@ function readTrace(filePath) {
         throw new Error(`${filePath}:${index + 1}: ${error.message}`);
       }
     });
-}
-
-function writeTrace(filePath, records) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
 }
 
 function matchingResponseSteps(records) {
@@ -257,145 +248,8 @@ function validate(records) {
   return { ok: missing.length === 0, missing, summary: summarize(records) };
 }
 
-function trimValidPrefix(records, sourcePath) {
-  const missing = missingActionResponses(records);
-  if (missing.length === 0) return { records, trimmed: false, missing: [] };
-
-  const firstMissing = missing[0];
-  const kept = records.slice(0, firstMissing.index);
-  kept.push({
-    type: "metadata",
-    event: "truncated",
-    reason: "missing_state_after_action",
-    source_trace: path.basename(sourcePath),
-    missing_step: firstMissing.record.step,
-    missing_command: firstMissing.record.command,
-    truncated_at_line: firstMissing.index + 1,
-    created_at: new Date().toISOString(),
-  });
-  return {
-    records: kept,
-    trimmed: true,
-    missing: missing.map(({ record, index }) => ({
-      line: index + 1,
-      step: record.step,
-      command: record.command,
-    })),
-  };
-}
-
-function extractRun(records, sourcePath, runIndex) {
-  const starts = startRecords(records);
-  const selected = starts[runIndex];
-  if (!selected) {
-    throw new Error(`run index ${runIndex} not found; found ${starts.length} START actions`);
-  }
-  const next = starts[runIndex + 1];
-  const firstIndex =
-    selected.index > 0 && isPreStartPreamble(records[selected.index - 1])
-      ? selected.index - 1
-      : selected.index;
-  const lastIndex = next ? next.index : records.length;
-  const stepOffset = selected.record.step - 1;
-  const extracted = records.slice(firstIndex, lastIndex).map((record) => {
-    const copy = { ...record };
-    if (typeof copy.step === "number") copy.step -= stepOffset;
-    return copy;
-  });
-  extracted.unshift({
-    type: "metadata",
-    schema: 1,
-    source: "communication_mod",
-    event: "extracted_run",
-    source_trace: path.basename(sourcePath),
-    source_run_index: runIndex,
-    source_start_step: selected.record.step,
-    created_at: new Date().toISOString(),
-  });
-  return extracted;
-}
-
-function extractBestRun(records, sourcePath) {
-  const runs = splitRuns(records, sourcePath);
-  const selected = bestRun(runs);
-  if (!selected) {
-    throw new Error("no START actions found");
-  }
-  const extracted = extractRun(records, sourcePath, selected.run_index);
-  extracted.unshift({
-    type: "metadata",
-    schema: 1,
-    source: "communication_mod",
-    event: "extracted_best_run",
-    source_trace: path.basename(sourcePath),
-    source_run_index: selected.run_index,
-    source_start_step: selected.start_step,
-    score: selected.validation.summary.coverage?.score ?? null,
-    max_floor: selected.validation.summary.max_floor ?? null,
-    elite_rooms: selected.validation.summary.elite_rooms ?? 0,
-    boss_rooms: selected.validation.summary.boss_rooms ?? 0,
-    deaths: selected.validation.summary.deaths ?? 0,
-    created_at: new Date().toISOString(),
-  });
-  return { records: extracted, selected };
-}
-
-function cardRewardSignature(record) {
-  const game = record?.message?.game_state;
-  if (record?.type !== "state" || game?.screen_type !== "CARD_REWARD") return null;
-  const choices = (game.choice_list || []).map((choice) =>
-    typeof choice === "string" ? choice : choice?.label || ""
-  );
-  const cards = (game.screen_state?.cards || []).map((card) => `${card.id || ""}:${card.name || ""}`);
-  return JSON.stringify({ choices, cards, floor: game.floor, gold: game.gold, deck: (game.deck || []).length });
-}
-
-function isPendingCombatCardReward(record) {
-  const game = record?.message?.game_state;
-  if (record?.type !== "state" || game?.screen_type !== "COMBAT_REWARD") return false;
-  return (game.screen_state?.rewards || []).some((reward) => reward.reward_type === "CARD");
-}
-
-function collapseCardRewardLoop(records, sourcePath) {
-  const collapsed = [];
-  let removedPairs = 0;
-  for (let index = 0; index < records.length; index += 1) {
-    const previousSignature = cardRewardSignature(collapsed[collapsed.length - 1]);
-    const skipAction = records[index];
-    const skipState = records[index + 1];
-    const reopenAction = records[index + 2];
-    const reopenState = records[index + 3];
-    if (
-      previousSignature &&
-      skipAction?.type === "action" &&
-      skipAction.command?.trim().toUpperCase() === "SKIP" &&
-      isPendingCombatCardReward(skipState) &&
-      reopenAction?.type === "action" &&
-      /^CHOOSE\s+\d+$/i.test(reopenAction.command || "") &&
-      cardRewardSignature(reopenState) === previousSignature
-    ) {
-      removedPairs += 1;
-      index += 3;
-      continue;
-    }
-    collapsed.push(records[index]);
-  }
-  if (removedPairs > 0) {
-    collapsed.unshift({
-      type: "metadata",
-      schema: 1,
-      source: "communication_mod",
-      event: "collapsed_card_reward_loop",
-      source_trace: path.basename(sourcePath),
-      removed_skip_reopen_pairs: removedPairs,
-      created_at: new Date().toISOString(),
-    });
-  }
-  return { records: collapsed, removedPairs };
-}
-
 if (require.main === module) {
-  const [command, inputPath, outputPath] = process.argv.slice(2);
+  const [command, inputPath] = process.argv.slice(2);
   if (!command || !inputPath) usage();
 
   if (command === "validate") {
@@ -410,52 +264,10 @@ if (require.main === module) {
     process.exit(result.validation.ok ? 0 : 1);
   }
 
-  if (command === "trim-valid-prefix") {
-    if (!outputPath) usage();
-    const result = trimValidPrefix(readTrace(inputPath), inputPath);
-    writeTrace(outputPath, result.records);
-    const validation = validate(result.records);
-    console.log(JSON.stringify({ ...result, records: result.records.length, validation }, null, 2));
-    process.exit(validation.ok ? 0 : 1);
-  }
-
-  if (command === "extract-run") {
-    const runIndex = Number.parseInt(outputPath, 10);
-    const destination = process.argv[5];
-    if (!Number.isInteger(runIndex) || !destination) usage();
-    const extracted = extractRun(readTrace(inputPath), inputPath, runIndex);
-    writeTrace(destination, extracted);
-    const validation = validate(extracted);
-    console.log(JSON.stringify({ records: extracted.length, validation }, null, 2));
-    process.exit(validation.ok ? 0 : 1);
-  }
-
-  if (command === "extract-best-run") {
-    if (!outputPath) usage();
-    const result = extractBestRun(readTrace(inputPath), inputPath);
-    writeTrace(outputPath, result.records);
-    const validation = validate(result.records);
-    console.log(JSON.stringify({ records: result.records.length, selected: result.selected, validation }, null, 2));
-    process.exit(validation.ok ? 0 : 1);
-  }
-
-  if (command === "collapse-card-reward-loop") {
-    if (!outputPath) usage();
-    const result = collapseCardRewardLoop(readTrace(inputPath), inputPath);
-    writeTrace(outputPath, result.records);
-    const validation = validate(result.records);
-    console.log(JSON.stringify({ ...result, records: result.records.length, validation }, null, 2));
-    process.exit(validation.ok ? 0 : 1);
-  }
-
   usage();
 }
 
 module.exports = {
-  cardRewardSignature,
-  collapseCardRewardLoop,
-  extractBestRun,
-  extractRun,
   bestRun,
   isPassivePollAction,
   missingActionResponses,
@@ -466,6 +278,5 @@ module.exports = {
   summarizeTerminal,
   splitRuns,
   startRecords,
-  trimValidPrefix,
   validate,
 };

@@ -21,7 +21,7 @@ import sts_sim
 import torch
 from run_training import collector, trainer
 from run_training.environment import episode_environment_seed
-from run_training.model import HealthMacroModel, MacroModel
+from run_training.model import MacroModel
 from run_training.parallel import (
     JobSpec,
     ParallelCollector,
@@ -152,9 +152,7 @@ def main():
     torch.set_num_threads(1)
     torch.manual_seed(1234)
     saved = torch.load(args.macro_checkpoint, weights_only=True, map_location="cpu")
-    kind = {"health": HealthMacroModel, "tokens": TokenMacroModel}.get(
-        saved["config"].get("encoder"), MacroModel
-    )
+    kind = TokenMacroModel if saved["config"].get("encoder") == "tokens" else MacroModel
     model = kind(saved["config"]["model_width"]).to(args.device)
     final_card_skip = args.final_card_skip or saved["config"].get(
         "final_card_skip", False

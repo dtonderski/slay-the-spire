@@ -211,10 +211,6 @@ class CombatObservation:
     screen: CombatScreen
 
 
-ORB_TYPES: tuple[type[Orb], ...] = (LightningOrb, FrostOrb, DarkOrb)
-INTENT_TYPES: tuple[type[MonsterIntent], ...] = (HiddenIntent, NoneIntent, VisibleIntent)
-
-
 def decode_combat_screen(value: object, path: str, previous: _Previous = None) -> CombatScreen:
     """``previous`` (payload, screen) lets unchanged hand and piles be shared."""
     data = _exact(value, path, CombatScreen)

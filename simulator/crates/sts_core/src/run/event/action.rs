@@ -90,6 +90,7 @@ fn require_event_handler(handled: bool) -> SimResult<()> {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn apply_event_action(run: &RunState, action: EventAction) -> SimResult<RunState> {
     validate_event_action(run, action)?;
     apply_validated_event_action(run.clone(), action)

@@ -1755,6 +1755,7 @@ impl Relic {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn from_content_id(id: ContentId) -> Option<Self> {
         match id {
@@ -2284,10 +2285,6 @@ pub fn apply_potion_use_relics_to_combat(combat: &mut CombatState) -> SimResult<
         heal_combat_player_with_relics(combat, TOY_ORNITHOPTER_HEAL)?;
     }
     Ok(())
-}
-
-pub fn apply_player_hp_loss_relics(state: &mut CombatState, hp_loss: i32) -> SimResult<()> {
-    apply_player_hp_loss_relics_with_draw_policy(state, hp_loss, HpLossDrawPolicy::Immediate)
 }
 
 /// Whether Centennial Puzzle / Runic Cube draw effects resolve immediately or
@@ -2980,28 +2977,9 @@ pub fn open_nilrys_codex_card_reward(state: &mut CombatState) -> SimResult<()> {
     Ok(())
 }
 
-/// Park a Nilry choice without inserting into the draw pile (FIDL00451 first/second
-/// offer frames where CommMod keeps pre-discard piles unchanged).
-pub fn nilrys_codex_park_choice_without_insert(
-    state: &mut CombatState,
-    index: usize,
-) -> SimResult<()> {
-    use crate::combat::state::CombatDecisionState;
-
-    let Some(CombatDecisionState::NilrysCodexCardReward { choices }) = state.decision.take() else {
-        return Err(SimError::IllegalAction("no Nilry Codex reward is open"));
-    };
-    choices.get(index).ok_or(SimError::IllegalAction(
-        "Nilry Codex choice index out of range",
-    ))?;
-    // The first offer is a pure UI pause in the two-step publication window;
-    // its choice is not inserted. Only the second offer is committed when the
-    // paused end-turn resumes.
-    Ok(())
-}
-
 /// Close a stage-3 Codex offer and park the chosen card for insert after the
 /// leftover hand draw (FIDL01807 CHOOSE 1167).
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn nilrys_codex_park_choice_for_deferred_draw_insert(
     state: &mut CombatState,
     index: usize,
@@ -3017,26 +2995,6 @@ pub fn nilrys_codex_park_choice_for_deferred_draw_insert(
     state
         .pending_nilrys_codex_draw_inserts
         .push(choice.content_id);
-    Ok(())
-}
-
-/// Closing the first Codex offer continues `callEndOfTurnActions` power
-/// hooks that grant block (Plated Armor / Metallicize) while the hand is
-/// still held (FIDL01486 CHOOSE 461: Thread and Needle +4).
-pub fn nilrys_codex_apply_paused_end_turn_block_powers(state: &mut CombatState) -> SimResult<()> {
-    if state.player.powers.metallicize > 0 {
-        crate::combat::transition::apply_player_end_turn_automatic_block_gain(
-            state,
-            state.player.powers.metallicize,
-        )?;
-    }
-    if state.player.powers.plated_armor > 0 {
-        crate::combat::transition::apply_player_end_turn_automatic_block_gain(
-            state,
-            state.player.powers.plated_armor,
-        )?;
-    }
-    state.time_warp_end_powers_applied = true;
     Ok(())
 }
 
@@ -3099,20 +3057,6 @@ pub fn apply_player_frail_with_relics(
         crate::power::apply_player_frail(powers, amount)
     } else {
         Ok(false)
-    }
-}
-
-#[must_use]
-pub fn attack_damage_with_vulnerable_relics(base: i32, vulnerable: i32, relics: &[Relic]) -> i32 {
-    if relics.contains(&Relic::PaperPhrog) {
-        crate::power::attack_damage_with_vulnerable_bonus(
-            base,
-            vulnerable,
-            PAPER_PHROG_VULNERABLE_BONUS_NUMERATOR,
-            PAPER_PHROG_VULNERABLE_BONUS_DENOMINATOR,
-        )
-    } else {
-        crate::power::attack_damage_with_vulnerable(base, vulnerable)
     }
 }
 

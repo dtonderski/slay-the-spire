@@ -575,47 +575,6 @@ pub fn open_event_remove_return_to_event_grid(run: &mut RunState, event: Event) 
     });
 }
 
-pub fn open_falling_card_grid(run: &mut RunState, card_type: CardType) {
-    let cards = run
-        .deck
-        .iter()
-        .copied()
-        .filter(|card| {
-            !card.bottled
-                && get_card_definition(card.content_id)
-                    .is_some_and(|definition| definition.card_type == card_type)
-        })
-        .collect::<Vec<_>>();
-    if cards.is_empty() {
-        return;
-    }
-
-    let mut misc_rng = run.rng_for_stream(crate::run::state::RunRngStream::Misc);
-    let selected = cards[misc_rng.random_int((cards.len() - 1) as i32) as usize];
-    run.store_rng_counter(crate::run::state::RunRngStream::Misc, &misc_rng);
-    run.card_grid = Some(CardGridScreen {
-        cards: vec![selected],
-        purpose: GridPurpose::EventRemoveReturnToEvent {
-            event: Event::Falling,
-        },
-        selected: None,
-        selected_indices: Vec::new(),
-    });
-}
-
-pub fn open_event_obtain_card_grid(run: &mut RunState, cards: Vec<CardInstance>) {
-    if cards.is_empty() {
-        return;
-    }
-
-    run.card_grid = Some(CardGridScreen {
-        cards,
-        purpose: GridPurpose::EventObtainCard,
-        selected: None,
-        selected_indices: Vec::new(),
-    });
-}
-
 pub fn open_event_obtain_card_return_to_event_grid(
     run: &mut RunState,
     event: Event,
@@ -628,25 +587,6 @@ pub fn open_event_obtain_card_return_to_event_grid(
     run.card_grid = Some(CardGridScreen {
         cards,
         purpose: GridPurpose::EventObtainCardReturnToEvent { event },
-        selected: None,
-        selected_indices: Vec::new(),
-    });
-}
-
-pub fn open_event_transform_grid(run: &mut RunState, count: u8) {
-    let cards = run
-        .deck
-        .iter()
-        .filter(|card| is_purgeable_card(card))
-        .copied()
-        .collect::<Vec<_>>();
-    if cards.is_empty() || count == 0 {
-        return;
-    }
-
-    run.card_grid = Some(CardGridScreen {
-        cards,
-        purpose: GridPurpose::EventTransform { count },
         selected: None,
         selected_indices: Vec::new(),
     });
@@ -669,25 +609,6 @@ pub fn open_event_transform_return_to_event_grid(run: &mut RunState, event: Even
     run.card_grid = Some(CardGridScreen {
         cards,
         purpose: GridPurpose::EventTransformReturnToEvent { event, count },
-        selected: None,
-        selected_indices: Vec::new(),
-    });
-}
-
-pub fn open_event_upgrade_grid(run: &mut RunState) {
-    let cards = run
-        .deck
-        .iter()
-        .copied()
-        .filter(card_instance_is_upgradeable)
-        .collect::<Vec<_>>();
-    if cards.is_empty() {
-        return;
-    }
-
-    run.card_grid = Some(CardGridScreen {
-        cards,
-        purpose: GridPurpose::EventUpgrade,
         selected: None,
         selected_indices: Vec::new(),
     });
@@ -958,6 +879,7 @@ pub(crate) fn validate_grid_select(run: &RunState, index: usize) -> SimResult<()
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn select_grid_card(run: &RunState, index: usize) -> SimResult<RunState> {
     validate_grid_select(run, index)?;
     apply_validated_grid_select(run.clone(), index)

@@ -78,6 +78,7 @@ pub const CORRUPT_HEART_ID: ContentId = ContentId::new(159);
 pub const SPIRE_SHIELD_ID: ContentId = ContentId::new(160);
 pub const SPIRE_SPEAR_ID: ContentId = ContentId::new(161);
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) const RED_LOUSE_BITE_DAMAGE: i32 = 6;
 pub(crate) const LOUSE_CURL_STRENGTH: i32 = 3;
 
@@ -483,20 +484,7 @@ pub enum TargetSpawnIntent {
     AddDazedToDraw { count: i32 },
 }
 
-impl TargetSpawnIntent {
-    #[must_use]
-    pub const fn trace_label(self) -> &'static str {
-        match self {
-            Self::PendingAiRoll => "DEBUG",
-            Self::Attack { .. } => "Attack",
-            Self::AttackAndBlock { .. } => "AttackAndBlock",
-            Self::StrengthAndBlock { .. } => "StrengthAndBlock",
-            Self::ApplyPlayerFrailAndWeak { .. } => "ApplyPlayerFrailAndWeak",
-            Self::AttackAddSlimedToDiscard { .. } => "AttackAddSlimedToDiscard",
-            Self::AddDazedToDraw { .. } => "AddDazedToDraw",
-        }
-    }
-}
+impl TargetSpawnIntent {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetEncounterMember {
@@ -508,7 +496,6 @@ pub struct TargetEncounterMember {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetEncounterGroup {
     pub encounter_key: String,
-    pub display_name: &'static str,
     pub members: Vec<TargetEncounterMember>,
 }
 
@@ -1718,26 +1705,6 @@ pub fn target_large_slime_hp_roll(seed: i64, floor_num: u32, ascension: u8) -> T
 }
 
 #[must_use]
-pub fn target_two_louse_kinds(seed: i64, floor_num: u32) -> [LouseKind; 2] {
-    let mut misc_rng = StsRng::new(seed_for_floor(seed, floor_num));
-    [
-        target_louse_kind(&mut misc_rng),
-        target_louse_kind(&mut misc_rng),
-    ]
-}
-
-#[must_use]
-pub fn target_two_louse_hp_rolls(seed: i64, floor_num: u32, ascension: u8) -> Vec<TargetMonsterHp> {
-    target_two_louse_spawn_states(seed, floor_num, ascension, false)
-        .into_iter()
-        .map(|spawn| TargetMonsterHp {
-            name: spawn.name,
-            hp: spawn.max_hp,
-        })
-        .collect()
-}
-
-#[must_use]
 pub fn target_two_louse_spawn_states(
     seed: i64,
     floor_num: u32,
@@ -1811,22 +1778,10 @@ pub fn target_normal_encounter_spawn_at_combat_index(
 }
 
 #[must_use]
-pub fn target_city_normal_encounter_group_at_combat_index(
-    seed: i64,
-    combat_index: usize,
-) -> Option<TargetEncounterGroup> {
-    use crate::content::encounters::city_normal_encounter_key_at_combat_index;
-
-    let encounter_key = city_normal_encounter_key_at_combat_index(seed, combat_index)?;
-    target_city_encounter_group_for_key(&encounter_key)
-}
-
-#[must_use]
 pub fn target_city_encounter_group_for_key(encounter_key: &str) -> Option<TargetEncounterGroup> {
     let member = |monster_name, x, y| TargetEncounterMember { monster_name, x, y };
-    let group = |display_name, members| TargetEncounterGroup {
+    let group = |_display_name: &'static str, members| TargetEncounterGroup {
         encounter_key: encounter_key.to_owned(),
-        display_name,
         members,
     };
 
@@ -1933,52 +1888,6 @@ pub fn target_city_encounter_group_for_key(encounter_key: &str) -> Option<Target
         )),
         _ => None,
     }
-}
-
-#[must_use]
-pub fn executable_city_member_definition(monster_name: &str) -> Option<&'static MonsterDefinition> {
-    match monster_name {
-        "Cultist" => Some(&CULTIST_A0),
-        "Looter" => Some(&LOOTER_A0),
-        "Sentry" => Some(&SENTRY_A0),
-        "SphericGuardian" | "Spheric Guardian" => Some(&SPHERIC_GUARDIAN_A0),
-        "Mugger" => Some(&MUGGER_A0),
-        "Chosen" => Some(&CHOSEN_A0),
-        "SnakePlant" | "Snake Plant" => Some(&SNAKE_PLANT_A0),
-        "Snecko" => Some(&SNECKO_A0),
-        "Centurion" => Some(&CENTURION_A0),
-        "Healer" => Some(&HEALER_A0),
-        "Byrd" => Some(&BYRD_A0),
-        "ShelledParasite" | "Shell Parasite" | "Shelled Parasite" => Some(&SHELLED_PARASITE_A0),
-        "BookOfStabbing" | "Book of Stabbing" => Some(&BOOK_OF_STABBING_A0),
-        "Taskmaster" | "SlaverBoss" => Some(&TASKMASTER_A0),
-        "GremlinLeader" | "Gremlin Leader" => Some(&GREMLIN_LEADER_A0),
-        "FungiBeast" | "Fungi Beast" => Some(&FUNGI_BEAST_A0),
-        "SlaverBlue" | "Blue Slaver" => Some(&SLAVER_BLUE_A0),
-        "SlaverRed" | "Red Slaver" => Some(&SLAVER_RED_A0),
-        "random gremlin" | "GremlinWarrior" | "Gremlin Warrior" => Some(&GREMLIN_WARRIOR_A0),
-        "GremlinThief" | "Gremlin Thief" => Some(&GREMLIN_THIEF_A0),
-        "GremlinFat" | "Gremlin Fat" => Some(&GREMLIN_FAT_A0),
-        "GremlinTsundere" | "Gremlin Tsundere" => Some(&GREMLIN_TSUNDERE_A0),
-        "GremlinWizard" | "Gremlin Wizard" => Some(&GREMLIN_WIZARD_A0),
-        _ => None,
-    }
-}
-
-#[must_use]
-pub fn executable_city_encounter_monsters_for_key(
-    encounter_key: &str,
-) -> Option<Vec<MonsterState>> {
-    let group = target_city_encounter_group_for_key(encounter_key)?;
-    group
-        .members
-        .iter()
-        .enumerate()
-        .map(|(index, member)| {
-            let definition = executable_city_member_definition(member.monster_name)?;
-            Some(monster_state(definition, MonsterId::new(index as u64 + 1)))
-        })
-        .collect()
 }
 
 #[must_use]
@@ -4016,6 +3925,7 @@ fn lagavulin_opening_moves_executed(definition: &MonsterDefinition) -> u32 {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 #[must_use]
 pub fn boss_monsters_for_ascension(
     definition: &MonsterDefinition,
@@ -4930,37 +4840,6 @@ fn looter_lunge_damage(ascension: u8) -> i32 {
 }
 
 #[must_use]
-pub fn target_looter_next_intent_from_roll(
-    move_history: &[u8],
-    roll: i32,
-    ascension: u8,
-) -> MonsterIntent {
-    if last_two_moves(move_history, 1) {
-        if roll < 50 {
-            MonsterIntent::Block {
-                block: LOOTER_SMOKE_BOMB_BLOCK,
-            }
-        } else {
-            MonsterIntent::AttackStealGold {
-                damage: looter_lunge_damage(ascension),
-                amount: looter_theft(ascension),
-            }
-        }
-    } else if last_move(move_history, 4) {
-        MonsterIntent::Block {
-            block: LOOTER_SMOKE_BOMB_BLOCK,
-        }
-    } else if last_move(move_history, 2) || last_move(move_history, 3) {
-        MonsterIntent::Escape
-    } else {
-        MonsterIntent::AttackStealGold {
-            damage: looter_swipe_damage(ascension),
-            amount: looter_theft(ascension),
-        }
-    }
-}
-
-#[must_use]
 pub fn target_looter_direct_next_intent_after_turn(
     move_history: &[u8],
     moves_executed: u32,
@@ -5155,16 +5034,6 @@ fn chosen_intent(moves_executed: u32, ascension: u8) -> MonsterIntent {
 }
 
 #[must_use]
-pub fn target_chosen_next_intent(
-    move_history: &[u8],
-    rng: &mut StsRng,
-    ascension: u8,
-) -> MonsterIntent {
-    let roll = rng.random_int(99);
-    target_chosen_next_intent_from_roll(move_history, roll, ascension)
-}
-
-#[must_use]
 pub fn target_chosen_next_intent_from_roll(
     move_history: &[u8],
     roll: i32,
@@ -5343,16 +5212,6 @@ fn snake_plant_intent(moves_executed: u32, ascension: u8) -> MonsterIntent {
             weak: SNAKE_PLANT_SPORES_DEBUFF,
         },
     }
-}
-
-#[must_use]
-pub fn target_snake_plant_next_intent(
-    move_history: &[u8],
-    rng: &mut StsRng,
-    ascension: u8,
-) -> MonsterIntent {
-    let roll = rng.random_int(99);
-    target_snake_plant_next_intent_from_roll(move_history, roll, ascension)
 }
 
 #[must_use]
@@ -5948,15 +5807,6 @@ fn shelled_parasite_intent(moves_executed: u32, ascension: u8) -> MonsterIntent 
         },
         _ => shelled_parasite_fell_intent(ascension),
     }
-}
-
-pub fn target_shelled_parasite_next_intent(
-    move_history: &[u8],
-    rng: &mut crate::rng::StsRng,
-    ascension: u8,
-) -> MonsterIntent {
-    let roll = rng.random_int(99);
-    shelled_parasite_intent_from_target_roll(roll, move_history, rng, ascension)
 }
 
 pub fn target_shelled_parasite_next_intent_from_roll(
@@ -6881,6 +6731,7 @@ fn book_of_stabbing_intent(moves_executed: u32, ascension: u8) -> MonsterIntent 
     }
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn target_book_of_stabbing_next_intent_from_roll(
     move_history: &[u8],
@@ -6933,6 +6784,7 @@ pub fn target_book_of_stabbing_next_intent_from_roll_with_stab_count(
     }
 }
 
+#[cfg(test)]
 fn book_of_stabbing_current_stab_count_from_history(move_history: &[u8], ascension: u8) -> i32 {
     let previous_stabs = move_history
         .iter()
@@ -9830,53 +9682,6 @@ fn jaw_worm_intent(moves_executed: u32) -> MonsterIntent {
 }
 
 #[must_use]
-pub fn target_jaw_worm_next_intent(
-    previous_intent: MonsterIntent,
-    rng: &mut StsRng,
-) -> MonsterIntent {
-    let roll = rng.random_int(99);
-    target_jaw_worm_next_intent_from_previous_roll(previous_intent, roll)
-}
-
-#[must_use]
-pub fn target_jaw_worm_next_intent_from_previous_roll(
-    previous_intent: MonsterIntent,
-    roll: i32,
-) -> MonsterIntent {
-    if roll < 25
-        && !matches!(
-            previous_intent,
-            MonsterIntent::StrengthAndBlock {
-                strength: JAW_WORM_BELLOW_STRENGTH,
-                block: JAW_WORM_BELLOW_BLOCK,
-            }
-        )
-    {
-        return MonsterIntent::StrengthAndBlock {
-            strength: JAW_WORM_BELLOW_STRENGTH,
-            block: JAW_WORM_BELLOW_BLOCK,
-        };
-    }
-    if roll < 55
-        && !matches!(
-            previous_intent,
-            MonsterIntent::AttackAndBlock {
-                damage: JAW_WORM_THRASH_DAMAGE,
-                block: JAW_WORM_THRASH_BLOCK,
-            }
-        )
-    {
-        return MonsterIntent::AttackAndBlock {
-            damage: JAW_WORM_THRASH_DAMAGE,
-            block: JAW_WORM_THRASH_BLOCK,
-        };
-    }
-    MonsterIntent::Attack {
-        damage: JAW_WORM_CHOMP_DAMAGE,
-    }
-}
-
-#[must_use]
 pub fn target_jaw_worm_next_intent_from_roll(
     move_history: &[u8],
     roll: i32,
@@ -9933,16 +9738,6 @@ fn jaw_worm_bellow_intent() -> MonsterIntent {
         strength: JAW_WORM_BELLOW_STRENGTH,
         block: JAW_WORM_BELLOW_BLOCK,
     }
-}
-
-#[must_use]
-pub fn target_large_acid_slime_next_intent(
-    move_history: &[u8],
-    rng: &mut StsRng,
-    ascension: u8,
-) -> MonsterIntent {
-    let roll = rng.random_int(99);
-    target_large_acid_slime_next_intent_from_roll(move_history, roll, rng, ascension)
 }
 
 #[must_use]
@@ -10051,7 +9846,8 @@ pub fn target_large_acid_slime_next_intent_from_roll(
     }
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_monster_intent_with_card_rng(
     monster: &mut MonsterState,
     player: &mut crate::PlayerState,

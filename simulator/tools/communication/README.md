@@ -6,11 +6,7 @@ TCP control socket used by the browser UI and collectors.
 
 ## Bridge and manual control
 
-- `run_bridge.cmd`: interactive bridge.
-- `run_passive_bridge.cmd`: state-polling bridge.
 - `trace_client.js`: stdin/stdout protocol bridge.
-- `action_speed.js`: action-gap and settle-poll diagnostics.
-- `send_command.ps1` / `get_state.ps1`: legacy manual helpers.
 - `trace_ui/`: current Node browser UI; run `npm start` there. It listens on
   `127.0.0.1:8787` by default.
 
@@ -79,28 +75,12 @@ Important environment variables:
 - Legacy `STS_RANDOM_RETRY_DELAY_MS` / `STS_RANDOM_MAX_RETRY_DELAY_MS` no longer
   enable retries.
 
-The legacy `collection_overnight_monitor.sh` and
-`random_fidelity_game_watchdog.js` entrypoints are disabled: their automatic
-restart and PID-discovery behavior could kill another owner or retry an
-interrupted accepted command. Launch the game/bridge explicitly, then start
-one collector/campaign. Neither entrypoint performs cleanup or recovery.
-
-Older guided and heuristic collector scripts remain for diagnostics only; they
-are not the supported fidelity workflow.
-
 ## Diagnostics and tests
 
 - `trace_tools.js validate <trace.jsonl>` checks action/state pairing.
 - `trace_tools.js report <trace.jsonl>` summarizes multi-run traces.
-- `bridge_probe.js` checks bridge liveness.
-- `audit_hand_select_retrieval.py` is a read-only diagnostic. It binds the current
-  explicit selection (including UUIDs where captured), rather than combining
-  adjacent HAND_SELECT owners. Its legacy fallback stops at owner changes.
-  A flag still requires source/capture review; zero flags do not certify a trace.
-- `harvest_status.js` inspects legacy harvest reports without mutation.
-- `run_communication_checks.cmd` runs the tool regression suite.
 
-From the repository root, the current Node tests can also be run directly:
+From the repository root, the current Node tests can be run directly:
 
 ```bash
 node simulator/tools/communication/trace_client.test.js
@@ -109,14 +89,8 @@ node --test simulator/tools/communication/random_fidelity_fail_closed.test.js
 node --test simulator/tools/communication/collection_review_regressions.test.js
 node --test simulator/tools/communication/choice_contract.test.js
 node simulator/tools/communication/run_random_fidelity_campaign.test.js
-node simulator/tools/communication/random_fidelity_game_watchdog.test.js
+node simulator/tools/communication/trace_tools.test.js
 node simulator/tools/communication/trace_ui/server.test.js
-```
-
-The audit's synthetic infrastructure regressions run through `uv`:
-
-```bash
-uv run python -m unittest discover -s simulator/tools/communication -p 'audit_hand_select_retrieval_test.py'
 ```
 
 New random collection requires CommunicationMod `choice_index_schema: 1` before

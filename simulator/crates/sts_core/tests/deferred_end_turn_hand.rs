@@ -154,20 +154,6 @@ fn pending_generated_cards_participate_in_duplicate_id_validation() {
 }
 
 #[test]
-fn missing_legacy_callback_context_is_rejected_not_inferred() {
-    let mut c = setup();
-    c.pending_end_turn_feel_no_pain_block = 1;
-    let before = serde_json::to_value(&c).unwrap();
-    assert_eq!(
-        end_player_turn(&c),
-        Err(sts_core::adapter_internals::SimError::InvalidState(
-            "legacy deferred block requires per-exhaust action context"
-        ))
-    );
-    assert_eq!(serde_json::to_value(&c).unwrap(), before);
-}
-
-#[test]
 fn rejected_publication_rolls_back_whole_state() {
     let mut c = setup();
     c.nilrys_end_powers_pending = true;

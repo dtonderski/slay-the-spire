@@ -235,10 +235,6 @@ class State:
         """Create an A0 combat from explicit JSON inputs, before combat-start effects."""
         return State(_native.State.from_synthetic_spec(spec_json))
 
-    def synthetic_combat_root(self, hp: int = 100) -> State:
-        """Independent HP/max-HP-normalized combat root; does not mutate this state."""
-        return State(self._native.synthetic_combat_root(hp))
-
     def synthetic_rest_root(self, hp: int) -> State:
         """Independent synthetic unused A0 Act-1 campfire; current HP only.
 
@@ -282,9 +278,6 @@ class State:
     def player_hp(self) -> int:
         """Public context HP, identical to ``observation().context.player_hp``."""
         return self._native.player_hp()
-
-    def legal_actions(self) -> list[Action]:
-        return self._native.legal_actions()
 
     def decision(self) -> Decision:
         return self._project(self._native.decision())

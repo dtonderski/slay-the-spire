@@ -28,7 +28,6 @@ from run_training.contracts import PolicyAction
 from run_training.model import (
     BUCKETS,
     FORWARD_TILE_ROWS,
-    HealthMacroModel,
     MacroInput,
     MacroModel,
     _context_features,
@@ -96,7 +95,7 @@ class MacroBatchTests(unittest.TestCase):
 
     def compare(self, device):
         inputs = public_inputs()
-        for kind in (MacroModel, HealthMacroModel):
+        for kind in (MacroModel,):
             model = learned_model(kind, device)
             packed = model.pack(inputs)
             logits, values = model.forward_batch(packed)
@@ -283,7 +282,7 @@ class MacroBatchTests(unittest.TestCase):
 
     def fixed_shape_compare(self, device):
         rows = public_inputs()
-        for kind in (MacroModel, HealthMacroModel):
+        for kind in (MacroModel,):
             model = learned_model(kind, device)
             # Center a nontrivial score near zero: an absolute comparison is most
             # sensitive here. Do not relax the learner's existing tolerances.
@@ -375,7 +374,7 @@ class MacroBatchTests(unittest.TestCase):
             model.pack([MacroInput((), ())])
 
     def test_loss_gradients_update_and_chunk_normalization(self):
-        for kind in (MacroModel, HealthMacroModel):
+        for kind in (MacroModel,):
             model = learned_model(kind, "cpu")
             rows = public_inputs()
             steps = []

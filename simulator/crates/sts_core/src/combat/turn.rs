@@ -104,13 +104,6 @@ pub(crate) fn end_player_turn_owned(mut next: CombatState) -> SimResult<CombatSt
             "deferred end-turn hand callbacks have no publication marker",
         ));
     }
-    // Old debug aggregates lost nominal amounts and per-exhaust callbacks.
-    // Do not infer that missing queue context from current or observed block.
-    if next.pending_end_turn_feel_no_pain_block != 0 {
-        return Err(SimError::InvalidState(
-            "legacy deferred block requires per-exhaust action context",
-        ));
-    }
     let started_with_living_monster = next.monsters.iter().any(|monster| monster.alive);
     let resuming_after_nilrys = next.resume_end_turn_after_nilrys_codex;
     let resuming_time_warp_monster_action = next.time_warp_pending_monster_action;
@@ -1415,46 +1408,6 @@ fn reset_turn_only_temp_costs(state: &mut CombatState) {
     }
 }
 
-/// Advance the first queued monster action without running end-of-monster-turn
-/// cleanup or starting a new player turn. SuperFastMode can accept a duplicate
-/// obtain END while that MonsterQueueItem is already settling (FIDL01595).
-pub fn run_first_monster_action_without_cleanup(state: &mut CombatState) -> SimResult<()> {
-    let Some(actor_id) = state
-        .monsters
-        .iter()
-        .find(|monster| monster.alive)
-        .map(|monster| monster.id)
-    else {
-        return Ok(());
-    };
-    let Some(index) = state
-        .monsters
-        .iter()
-        .position(|monster| monster.id == actor_id)
-    else {
-        return Ok(());
-    };
-    let ascension = state.ascension;
-    let relics = state.player.authority.relics.clone();
-    let mut skip_ritual_tick = Vec::new();
-    clear_lagavulin_metallicize_if_awake(&mut state.monsters[index]);
-    if execute_state_oriented_special_intent(state, actor_id, index, ascension)? {
-        return Ok(());
-    }
-    if execute_spawning_or_targeted_special_intent(state, actor_id, index, ascension, false)? {
-        return Ok(());
-    }
-    let _ = execute_generic_monster_intent(
-        state,
-        actor_id,
-        index,
-        ascension,
-        &relics,
-        &mut skip_ritual_tick,
-    )?;
-    Ok(())
-}
-
 fn run_monster_turn(state: &mut CombatState) -> SimResult<()> {
     let ascension = state.ascension;
     let relics = state.player.authority.relics.clone();
@@ -2653,7 +2606,6 @@ fn apply_monster_pending_effects(
                 damage,
                 HpLossDrawPolicy::Immediate,
                 PlayerDamageType::Thorns,
-                DamageDrawContext::MonsterAction,
             )?
         } else if burn_to_discard > 0 || burn_to_discard_and_draw > 0 {
             deal_damage_to_player_with_draw_policy(state, damage, HpLossDrawPolicy::DeferDraws)?
@@ -2815,24 +2767,6 @@ pub(crate) fn deal_damage_to_player(state: &mut CombatState, amount: i32) -> Sim
     deal_damage_to_player_with_draw_policy(state, amount, HpLossDrawPolicy::Immediate)
 }
 
-pub(crate) fn deal_thorns_damage_to_player(state: &mut CombatState, amount: i32) -> SimResult<i32> {
-    // The only caller settles legacy deferred BeatOfDeathPower DamageActions.
-    // Their DamageInfo is THORNS, not HP_LOSS or an ordinary attack.
-    deal_player_damage_with_type(
-        state,
-        amount,
-        HpLossDrawPolicy::Immediate,
-        PlayerDamageType::Thorns,
-        DamageDrawContext::LegacyConfirm,
-    )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DamageDrawContext {
-    MonsterAction,
-    LegacyConfirm,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlayerDamageType {
     Normal,
@@ -2844,13 +2778,7 @@ fn deal_damage_to_player_with_draw_policy(
     amount: i32,
     draw_policy: HpLossDrawPolicy,
 ) -> SimResult<i32> {
-    deal_player_damage_with_type(
-        state,
-        amount,
-        draw_policy,
-        PlayerDamageType::Normal,
-        DamageDrawContext::MonsterAction,
-    )
+    deal_player_damage_with_type(state, amount, draw_policy, PlayerDamageType::Normal)
 }
 
 fn deal_player_damage_with_type(
@@ -2858,7 +2786,6 @@ fn deal_player_damage_with_type(
     amount: i32,
     draw_policy: HpLossDrawPolicy,
     damage_type: PlayerDamageType,
-    draw_context: DamageDrawContext,
 ) -> SimResult<i32> {
     let incoming = crate::combat::hp_loss::cap_player_damage_with_intangible(&state.player, amount);
     let blocked = state.player.block.min(incoming);
@@ -2875,9 +2802,7 @@ fn deal_player_damage_with_type(
     state.player.hp = (state.player.hp - hp_damage).max(0);
     // wasHPLost queues draws while HP is zero, before Fairy/Lizard Tail can
     // revive. Preserve those requests, not a guessed post-revival hand.
-    let draws_across_revival = draw_context == DamageDrawContext::MonsterAction
-        && draw_policy == HpLossDrawPolicy::Immediate
-        && state.player.hp <= 0;
+    let draws_across_revival = draw_policy == HpLossDrawPolicy::Immediate && state.player.hp <= 0;
     let hook_policy = if draws_across_revival {
         HpLossDrawPolicy::DeferDraws
     } else {

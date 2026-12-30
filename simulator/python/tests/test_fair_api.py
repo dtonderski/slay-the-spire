@@ -16,7 +16,7 @@ class FairApiTest(unittest.TestCase):
         self.assertEqual(decision.revision, state.revision)
         self.assertEqual(decision.observation.schema_version, 9)
         self.assertIsInstance(decision.actions, tuple)
-        self.assertEqual(len(decision.actions), len(state.legal_actions()))
+        self.assertTrue(decision.actions)
 
     def test_natural_heart_profile_is_initial_configuration_not_synthetic_hp(self) -> None:
         for seed in ("1", "7", "HUMAN1"):

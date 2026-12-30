@@ -99,7 +99,6 @@ class EncounterSpec:
     floor: int
     act: int
     kind: Literal["normal", "elite", "boss"]
-    pool: Literal["weak", "strong", "elite", "boss"]
     encounter: str
     ascension: int = 0
 
@@ -112,23 +111,22 @@ def sample_encounter(rng: random.Random, floor: int, config: ScenarioConfig = DE
     if floor not in COMBAT_FLOORS or not config.min_floor <= floor <= config.max_floor:
         raise ValueError(f"Not a configured combat floor: {floor}")
     if floor == 54:
-        return EncounterSpec(floor, 4, "elite", "elite", "Shield and Spear")
+        return EncounterSpec(floor, 4, "elite", "Shield and Spear")
     if floor == 55:
-        return EncounterSpec(floor, 4, "boss", "boss", "Corrupt Heart")
+        return EncounterSpec(floor, 4, "boss", "Corrupt Heart")
     index, local = divmod(floor - 1, 17)
     local += 1
     kind: Literal["normal", "elite", "boss"]
-    pool: Literal["weak", "strong", "elite", "boss"]
     if local == 16:
-        kind, pool, candidates = "boss", "boss", BOSSES[index]
+        kind, candidates = "boss", BOSSES[index]
     elif local >= 6 and rng.random() < config.elite_probability:
-        kind, pool, candidates = "elite", "elite", ELITES[index]
+        kind, candidates = "elite", ELITES[index]
     elif local <= config.weak_floor_windows[index]:
-        kind, pool, candidates = "normal", "weak", WEAK[index]
+        kind, candidates = "normal", WEAK[index]
     else:
-        kind, pool, candidates = "normal", "strong", STRONG[index]
+        kind, candidates = "normal", STRONG[index]
     names, weights = zip(*candidates)
-    return EncounterSpec(floor, index + 1, kind, pool, rng.choices(names, weights=weights, k=1)[0])
+    return EncounterSpec(floor, index + 1, kind, rng.choices(names, weights=weights, k=1)[0])
 
 
 def sample_scenario(rng: random.Random, config: ScenarioConfig = DEFAULT_CONFIG) -> EncounterSpec:

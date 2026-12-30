@@ -26,22 +26,13 @@ from .common import (
     Phase,
     RunContext,
     decode_card,
-    decode_card_key,
     decode_card_slot,
-    decode_potion_key,
-    decode_relic_key,
 )
 from .maps import (
     MapNode as MapNode,  # noqa: PLC0414 -- compatibility re-export
 )
 from .maps import (
     MapScreen as MapScreen,  # noqa: PLC0414
-)
-from .maps import (
-    RoomKind as RoomKind,  # noqa: PLC0414
-)
-from .maps import (
-    decode_map_screen as decode_map_screen,  # noqa: PLC0414
 )
 
 ChestSize = Literal["small", "medium", "large", "boss"]
@@ -299,19 +290,6 @@ class CompleteObservation:
     screen: None
 
 
-REST_OPTION_TYPES: tuple[type[RestOption], ...] = (
-    RestHeal,
-    RestOpenSmith,
-    RestOpenRemove,
-    RestSmith,
-    RestRemoveCard,
-    RestLift,
-    RestDig,
-    RestRecall,
-    RestProceed,
-)
-
-
 def decode_event_screen(value: object, path: str) -> EventScreen:
     data = _exact(value, path, EventScreen)
     return EventScreen(
@@ -352,7 +330,11 @@ def decode_reward_screen(value: object, path: str) -> RewardScreen:
         potion_offer=_optional_present_enum(
             data["potion_offer"], f"{path}.potion_offer", PotionKey
         ),
-        potion_offers=_seq(data["potion_offers"], f"{path}.potion_offers", decode_potion_key),
+        potion_offers=_seq(
+            data["potion_offers"],
+            f"{path}.potion_offers",
+            lambda v, p: _enum(v, p, PotionKey),
+        ),
         relic_offer=_optional_present_enum(data["relic_offer"], f"{path}.relic_offer", RelicKey),
         relic_offers=_seq(data["relic_offers"], f"{path}.relic_offers", decode_relic_offer),
         sapphire_key_relic_slot=_optional(
@@ -360,7 +342,9 @@ def decode_reward_screen(value: object, path: str) -> RewardScreen:
         ),
         emerald_key_offer=_bool(data["emerald_key_offer"], f"{path}.emerald_key_offer"),
         boss_relic_choices=_seq(
-            data["boss_relic_choices"], f"{path}.boss_relic_choices", decode_relic_key
+            data["boss_relic_choices"],
+            f"{path}.boss_relic_choices",
+            lambda v, p: _enum(v, p, RelicKey),
         ),
         card_reward_flow=_literal(
             data["card_reward_flow"], f"{path}.card_reward_flow", get_args(CardRewardFlow)
@@ -372,7 +356,7 @@ def decode_relic_offer(value: object, path: str) -> RelicOffer:
     data = _exact(value, path, RelicOffer)
     return RelicOffer(
         slot=_int(data["slot"], f"{path}.slot"),
-        content_key=decode_relic_key(data["content_key"], f"{path}.content_key"),
+        content_key=_enum(data["content_key"], f"{path}.content_key", RelicKey),
     )
 
 
@@ -446,14 +430,22 @@ def decode_shop_screen(value: object, path: str) -> ShopScreen:
         merchant_open=_bool(data["merchant_open"], f"{path}.merchant_open"),
         remove_cost=_optional(data["remove_cost"], f"{path}.remove_cost", _int),
         cards=_seq(data["cards"], f"{path}.cards", decode_shop_card_offer),
-        relics=_seq(data["relics"], f"{path}.relics", decode_shop_relic_offer),
-        potions=_seq(data["potions"], f"{path}.potions", decode_shop_potion_offer),
+        relics=_seq(
+            data["relics"],
+            f"{path}.relics",
+            lambda v, p: decode_shop_offer(v, p, lambda iv, ip: _enum(iv, ip, RelicKey)),
+        ),
+        potions=_seq(
+            data["potions"],
+            f"{path}.potions",
+            lambda v, p: decode_shop_offer(v, p, lambda iv, ip: _enum(iv, ip, PotionKey)),
+        ),
     )
 
 
 def decode_shop_card_offer(value: object, path: str) -> ShopCardOffer:
     data = _exact(value, path, ShopCardOffer)
-    content_key = decode_card_key(data["content_key"], f"{path}.content_key")
+    content_key = _enum(data["content_key"], f"{path}.content_key", CardKey)
     card = decode_card(data["card"], f"{path}.card")
     if card.content_key != content_key:
         raise ValueError(f"{path}: inconsistent shop card identity")
@@ -464,14 +456,6 @@ def decode_shop_card_offer(value: object, path: str) -> ShopCardOffer:
         price=_int(data["price"], f"{path}.price"),
         sold=_bool(data["sold"], f"{path}.sold"),
     )
-
-
-def decode_shop_relic_offer(value: object, path: str) -> ShopOffer[RelicKey]:
-    return decode_shop_offer(value, path, decode_relic_key)
-
-
-def decode_shop_potion_offer(value: object, path: str) -> ShopOffer[PotionKey]:
-    return decode_shop_offer(value, path, decode_potion_key)
 
 
 def decode_shop_offer[IdentityT](

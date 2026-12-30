@@ -68,11 +68,6 @@ class SyntheticRestRootTests(unittest.TestCase):
             self.assertEqual(source.observation(), original.observation)
             self.assertEqual(source.revision, original.revision)
 
-    def test_obsolete_preview_prefix_is_rejected_not_repaired(self) -> None:
-        legacy = json.loads((FIXTURES / "metadata.json").read_text())[1]
-        with self.assertRaisesRegex(ValueError, "action index unavailable"):
-            natural_campfire(legacy)
-
     def test_non_rest_constructor_rejected(self) -> None:
         with self.assertRaises(ValueError):
             State.new("1").synthetic_rest_root(25)

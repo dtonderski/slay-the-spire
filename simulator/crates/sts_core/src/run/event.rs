@@ -60,11 +60,11 @@ use crate::{
 };
 
 mod action;
+#[cfg(any(test, feature = "test-fixtures"))]
 pub use action::apply_event_action;
 pub(crate) use action::apply_validated_event_action;
 
 pub const SCRAP_OOZE_REACH_HP_LOSS: i32 = 3;
-pub const SCRAP_OOZE_DEEPER_HP_LOSS: i32 = 4;
 pub const WING_STATUE_PRAY_HP_LOSS: i32 = 7;
 pub const WING_STATUE_REQUIRED_DAMAGE: i32 = 10;
 pub const WING_STATUE_MIN_GOLD: i32 = 50;
@@ -98,8 +98,6 @@ pub const SHINING_LIGHT_HP_PERCENT: f32 = 0.20;
 pub const THE_LIBRARY_HEAL_PERCENT: f32 = 0.33;
 pub const THE_LIBRARY_A15_HEAL_PERCENT: f32 = 0.20;
 pub const THE_LIBRARY_READ_CARD_COUNT: usize = 20;
-pub const MAUSOLEUM_A15_CURSE_CHANCE: i32 = 100;
-pub const MAUSOLEUM_CURSE_CHANCE: i32 = 50;
 pub const VAMPIRES_HP_LOSS_PERCENT: f32 = 0.30;
 pub const VAMPIRES_BITE_COUNT: usize = 5;
 pub const CURSED_TOME_PAGE_1_HP_LOSS: i32 = 1;
@@ -136,11 +134,6 @@ pub fn golden_shrine_gold(ascension: u8) -> i32 {
 #[must_use]
 pub fn shining_light_hp_loss(max_hp: i32) -> i32 {
     (max_hp as f32 * SHINING_LIGHT_HP_PERCENT).round() as i32
-}
-
-#[must_use]
-pub fn the_library_heal(max_hp: i32) -> i32 {
-    (max_hp as f32 * THE_LIBRARY_HEAL_PERCENT).round() as i32
 }
 
 #[must_use]
@@ -3834,6 +3827,7 @@ pub fn match_and_keep_group_index_for_label(
     }
 }
 
+#[cfg(test)]
 pub fn match_and_keep_label_index_for_group(
     group_index: usize,
     card_count: usize,
@@ -5170,18 +5164,14 @@ mod tests {
             },
         )
         .unwrap();
-        let snapshot = crate::snapshot::Snapshot {
-            schema_version: crate::snapshot::SNAPSHOT_SCHEMA_VERSION,
-            state: map.clone(),
-        };
-        let restored =
-            crate::snapshot::restore_run_snapshot_json(&snapshot.canonical_json().unwrap())
-                .unwrap();
+        let restored: RunState =
+            serde_json::from_str(&serde_json::to_string(&map).unwrap()).unwrap();
+        restored.validate().unwrap();
         assert_eq!(
             crate::run::apply_run_decision_action(&map, crate::run::RunDecisionAction::MapReturn)
                 .unwrap(),
             crate::run::apply_run_decision_action(
-                &restored.state,
+                &restored,
                 crate::run::RunDecisionAction::MapReturn
             )
             .unwrap()
@@ -5240,15 +5230,11 @@ mod tests {
         let gained = apply_event_action(&run, EventAction::Choose { choice_index: 0 }).unwrap();
         assert_eq!(gained.gold, run.gold + 222);
         let map = apply_event_action(&gained, EventAction::Choose { choice_index: 0 }).unwrap();
-        let snapshot = crate::snapshot::Snapshot {
-            schema_version: crate::snapshot::SNAPSHOT_SCHEMA_VERSION,
-            state: map,
-        };
-        let restored =
-            crate::snapshot::restore_run_snapshot_json(&snapshot.canonical_json().unwrap())
-                .unwrap();
+        let restored: RunState =
+            serde_json::from_str(&serde_json::to_string(&map).unwrap()).unwrap();
+        restored.validate().unwrap();
         let returned = crate::run::apply_run_decision_action(
-            &restored.state,
+            &restored,
             crate::run::RunDecisionAction::MapReturn,
         )
         .unwrap();

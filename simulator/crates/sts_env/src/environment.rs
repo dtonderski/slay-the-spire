@@ -38,10 +38,6 @@ impl FairEnvironment {
         Ok(env)
     }
 
-    pub fn new_ironclad(seed: u64, ascension: u8) -> Result<Self, FairError> {
-        Self::new_ironclad_with_final_act(seed, ascension, false)
-    }
-
     /// Ordinary initial run with an explicit pre-run Heart-unlocked profile.
     /// Uses natural starting HP/deck; grants no keys and offers no state repair.
     /// The profile is installed once before the first policy decision.
@@ -88,32 +84,10 @@ impl FairEnvironment {
         if hp <= 0 {
             return Err(FairError::InvalidChoice);
         }
-        let mut env = Self::new_ironclad(seed, ascension)?;
+        let mut env = Self::new_ironclad_with_final_act(seed, ascension, final_act)?;
         env.state.hp = hp;
         env.state.max_hp = hp;
-        if final_act {
-            env.state
-                .set_final_act_available(Some(true))
-                .map_err(|_| FairError::DecisionUnavailable)?;
-        }
         Ok(env)
-    }
-
-    /// Create an independent synthetic combat scenario. The source is unchanged.
-    /// This changes HP only, not already-resolved combat-start effects or RNG.
-    pub fn synthetic_combat_root(&self, hp: i32) -> Result<Self, FairError> {
-        if hp <= 0 || self.state.phase != sts_core::adapter_internals::RunPhase::Combat {
-            return Err(FairError::InvalidChoice);
-        }
-        let mut root = self.clone();
-        root.state.hp = hp;
-        root.state.max_hp = hp;
-        root.revision = self
-            .revision
-            .checked_next()
-            .ok_or(FairError::RevisionExhausted)?;
-        root.decision()?;
-        Ok(root)
     }
 
     /// Independent synthetic initial state at an unused A0 Act-1 campfire.
@@ -159,11 +133,6 @@ impl FairEnvironment {
     #[must_use]
     pub fn public_player_hp(&self) -> i32 {
         self.state.hp
-    }
-
-    pub fn legal_choices(&self) -> Result<Vec<PublicChoice>, FairError> {
-        projected_choices(&self.state)
-            .map(|choices| choices.into_iter().map(|(choice, _)| choice).collect())
     }
 
     pub fn decision(&self) -> Result<FairDecision, FairError> {
@@ -248,7 +217,8 @@ mod tests {
     #[test]
     fn ordinary_final_act_constructor_preserves_natural_inputs_and_profile_rng() {
         for seed in [1, 7, 42] {
-            let legacy = FairEnvironment::new_ironclad(seed, 0).expect("ordinary run");
+            let legacy =
+                FairEnvironment::new_ironclad_with_final_act(seed, 0, false).expect("ordinary run");
             let explicit =
                 FairEnvironment::new_ironclad_with_final_act(seed, 0, false).expect("ordinary run");
             assert_eq!(legacy.state, explicit.state);
@@ -326,7 +296,7 @@ mod tests {
         let mut higher_ascension = source.clone();
         higher_ascension.state.ascension = 1;
         assert!(higher_ascension.synthetic_rest_root(20).is_err());
-        assert!(FairEnvironment::new_ironclad(1, 0)
+        assert!(FairEnvironment::new_ironclad_with_final_act(1, 0, false)
             .unwrap()
             .synthetic_rest_root(20)
             .is_err());
@@ -334,7 +304,8 @@ mod tests {
 
     #[test]
     fn stale_and_invalid_choices_are_atomic() {
-        let mut env = FairEnvironment::new_ironclad(1, 0).expect("environment");
+        let mut env =
+            FairEnvironment::new_ironclad_with_final_act(1, 0, false).expect("environment");
         let before = env.decision().expect("decision");
         let stale = PublicChoiceRequest {
             revision: DecisionRevision::new(99),
@@ -353,7 +324,8 @@ mod tests {
 
     #[test]
     fn public_index_step_matches_choice_step_and_rejects_without_advancing() {
-        let mut by_choice = FairEnvironment::new_ironclad(1, 0).expect("environment");
+        let mut by_choice =
+            FairEnvironment::new_ironclad_with_final_act(1, 0, false).expect("environment");
         let mut by_index = by_choice.clone();
         for _ in 0..30 {
             let decision = by_choice.decision().expect("decision");
@@ -373,7 +345,8 @@ mod tests {
                 .expect("index step");
             assert_eq!(left, right);
         }
-        let mut stale = FairEnvironment::new_ironclad(3, 0).expect("environment");
+        let mut stale =
+            FairEnvironment::new_ironclad_with_final_act(3, 0, false).expect("environment");
         let before = stale.decision().expect("decision");
         assert_eq!(
             stale.step_at_public_index(DecisionRevision::new(99), 0),
@@ -389,7 +362,8 @@ mod tests {
 
     #[test]
     fn accepted_choice_increments_revision_once() {
-        let mut env = FairEnvironment::new_ironclad(1, 0).expect("environment");
+        let mut env =
+            FairEnvironment::new_ironclad_with_final_act(1, 0, false).expect("environment");
         let first = env.decision().expect("decision");
         let choice = *first.choices.first().expect("initial choice");
         let second = env
@@ -404,7 +378,7 @@ mod tests {
 
     #[test]
     fn public_player_hp_matches_observation_context_without_rng() {
-        let env = FairEnvironment::new_ironclad(7, 0).expect("environment");
+        let env = FairEnvironment::new_ironclad_with_final_act(7, 0, false).expect("environment");
         let before = env.clone();
         assert_eq!(
             env.public_player_hp(),
@@ -415,7 +389,7 @@ mod tests {
 
     #[test]
     fn clone_preserves_decision_and_revision() {
-        let env = FairEnvironment::new_ironclad(42, 5).expect("environment");
+        let env = FairEnvironment::new_ironclad_with_final_act(42, 5, false).expect("environment");
         let cloned = env.clone();
         assert_eq!(cloned.revision(), env.revision());
         assert_eq!(cloned.decision(), env.decision());
@@ -434,7 +408,6 @@ mod tests {
             assert_eq!(comparable, strict.state);
             let before = training.state.clone();
             let _ = training.observation().expect("observation");
-            let _ = training.legal_choices().expect("choices");
             let _ = training.decision().expect("decision");
             let _ = training.clone();
             assert_eq!(
@@ -601,7 +574,8 @@ mod tests {
             CardId, CardInstance,
         };
 
-        let mut env = FairEnvironment::new_ironclad(1, 0).expect("environment");
+        let mut env =
+            FairEnvironment::new_ironclad_with_final_act(1, 0, false).expect("environment");
         env.state.relics.push(Relic::PrismaticShard);
         env.state
             .deck

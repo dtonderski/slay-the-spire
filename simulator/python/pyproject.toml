@@ -26,7 +26,7 @@ features = ["extension-module"]
 python-version = "3.12"
 
 [tool.ty.src]
-include = ["sts_sim", "examples"]
+include = ["sts_sim"]
 
 [tool.ty.rules]
 missing-type-argument = "error"

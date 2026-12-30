@@ -3,7 +3,7 @@ import torch
 from jaxtyping import Float
 from torch import Tensor, nn
 
-from .numeric import FeatureArrays, NumericBatch, upload_features
+from .numeric import FeatureArrays, NumericBatch
 from .vocabulary import CARD_TO_INDEX
 
 CARD_EMBEDDING_DIM = 16
@@ -45,9 +45,3 @@ class CardEncoder(nn.Module):
                 CARD_TABLES, features.split(sizes), self.projection(features).split(sizes), strict=True
             )
         }
-
-    def numeric(
-        self, batch: NumericBatch
-    ) -> dict[str, tuple[Float[Tensor, "n_cards card_features"], Float[Tensor, "n_cards d_model"], list[int]]]:
-        raw = self.prepare(batch)
-        return self.encode(upload_features({"cards": raw}, self.embedding.weight)["cards"], raw.lengths)

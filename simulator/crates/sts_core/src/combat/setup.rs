@@ -37,6 +37,7 @@ fn card_instance_is_innate(card: &CardInstance) -> SimResult<bool> {
     card_has_innate(card.content_id)
 }
 
+#[cfg(test)]
 pub fn card_starts_in_opening_hand(card: &CardInstance) -> SimResult<bool> {
     let innate = card_instance_is_innate(card)?;
     Ok(card.bottled || innate)

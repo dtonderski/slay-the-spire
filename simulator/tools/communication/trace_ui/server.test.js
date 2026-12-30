@@ -100,7 +100,7 @@ async function testTcpCommandPathUsesExpectedStateAndNoFileWrite() {
   });
 }
 
-async function testFileFallbackWritesCommandMetadata() {
+async function testMissingControlSocketRejects() {
   fs.rmSync(sessionDir, { recursive: true, force: true });
   fs.mkdirSync(sessionDir, { recursive: true });
   writeJson("status.json", { status: "waiting" });
@@ -110,19 +110,12 @@ async function testFileFallbackWritesCommandMetadata() {
     available_commands: ["state"],
   });
 
-  const result = await sendCommandToBridge("state");
-  const commandMeta = JSON.parse(fs.readFileSync(path.join(sessionDir, "next_command.json"), "utf8"));
-
-  assert.strictEqual(result.transport, "file");
-  assert.strictEqual(fs.readFileSync(path.join(sessionDir, "next_command.txt"), "utf8"), "state\n");
-  assert.strictEqual(commandMeta.command, "state");
-  assert.strictEqual(commandMeta.source_state_id, "state-file");
-  assert.strictEqual(commandMeta.metadata.source, "trace_ui");
+  await assert.rejects(() => sendCommandToBridge("state"), /bridge control socket is unavailable/);
 }
 
 Promise.resolve()
   .then(testTcpCommandPathUsesExpectedStateAndNoFileWrite)
-  .then(testFileFallbackWritesCommandMetadata)
+  .then(testMissingControlSocketRejects)
   .then(() => {
     console.log("trace_ui server tests passed");
   })

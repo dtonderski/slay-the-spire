@@ -48,8 +48,6 @@ cargo run -p sts_verify --bin sts_verify -- simulator/verification/corpus/perman
 ```
 
 The verifier accepts a schema-6/7 trace file or a directory of those traces.
-The committed `corpus/manual/milestone1.jsonl` file is a unit-test fixture, not
-a strict verifier trace.
 
 ## Random combat robustness probes
 
@@ -125,8 +123,7 @@ uv sync --project simulator/python --reinstall-package sts-sim
 cd simulator/python
 uv run maturin develop --uv
 uv run ty check
-uv run ruff check sts_sim examples
-uv run python examples/showcase.py
+uv run ruff check sts_sim
 ```
 
 See [`docs/python_api.md`](docs/python_api.md).

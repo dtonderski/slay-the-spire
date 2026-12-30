@@ -423,14 +423,6 @@ const IRONCLAD_TRANSFORM_POOL: &[ContentId] = &[
     IMMOLATE_ID,
 ];
 
-#[must_use]
-pub fn ironclad_reward_content_ids() -> Vec<ContentId> {
-    IRONCLAD_REWARD_ENTRIES
-        .iter()
-        .map(|entry| entry.content_id)
-        .collect()
-}
-
 pub fn ironclad_transform_card_content_id(source: ContentId, rng: &mut StsRng) -> ContentId {
     let pool = ironclad_transform_card_pool(source);
     let pick = rng.random_int((pool.len() - 1) as i32) as usize;

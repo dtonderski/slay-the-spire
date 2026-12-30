@@ -14,7 +14,7 @@ from unittest.mock import patch
 import torch
 from run_training.collector import MacroStep, RunEpisode
 from run_training.exploration import exploration_controls
-from run_training.model import HealthMacroModel, MacroModel, encode
+from run_training.model import MacroModel, encode
 from run_training.restrictions import restrict_batch_logits, restrict_logits
 from run_training.trainer import main, update
 from sts_sim import RelicKey
@@ -97,7 +97,7 @@ class ExplorationTests(unittest.TestCase):
     def test_tempered_forward_cpu_cuda_batch_gradients_and_integrity(self):
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for device in devices:
-            for cls in (MacroModel, HealthMacroModel):
+            for cls in (MacroModel,):
                 model = cls(8).to(device)
                 with torch.no_grad():
                     for param in model.parameters():

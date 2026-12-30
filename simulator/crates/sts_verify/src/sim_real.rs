@@ -56,7 +56,7 @@ fn legal_rest_decisions(run: &RunState) -> sts_core::adapter_internals::SimResul
 #[derive(Debug)]
 pub struct SimRealReport {
     pub total_actions: usize,
-    pub verified_actions: usize,
+    verified_actions: usize,
     pub terminal: bool,
     pub failure: Option<SeedStartBoundary>,
     unexpected_diff: Option<UnexpectedDiff>,
@@ -90,7 +90,6 @@ impl StartRunCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedStartBoundary {
     pub path: String,
-    pub category: String,
     pub reason: String,
 }
 
@@ -293,7 +292,7 @@ fn verify_seed_start_reader<R: BufRead>(reader: R) -> Result<SimRealReport, SimR
                     });
                 }
                 if command_head_eq(&action.command, "CHOOSE")
-                    && command_choose_index(&action.command).is_none()
+                    && choose_index(&action.command).is_none()
                 {
                     return Err(SimRealError::MalformedChooseCommand {
                         step: action.step,
@@ -648,7 +647,6 @@ fn seed_start_take_first_diff_boundary(report: &mut SimRealReport) -> Option<See
     let diff = report.unexpected_diff.take()?;
     Some(SeedStartBoundary {
         path: format!("$.actions[step={}].command", diff.action_step),
-        category: "state_mismatch".to_owned(),
         reason: format!("{}: {}", diff.command, diff.diffs.join("; ")),
     })
 }
@@ -732,15 +730,6 @@ fn seed_text_to_long(seed: &str) -> Result<i64, String> {
             .map_err(|error| format!("invalid numeric seed {trimmed:?}: {error}"));
     }
     try_sts_seed_string_to_long(trimmed).map_err(|error| error.to_string())
-}
-
-fn command_choose_index(command: &str) -> Option<usize> {
-    let parts: Vec<_> = command.split_whitespace().collect();
-    if parts.len() == 2 && parts[0].eq_ignore_ascii_case("CHOOSE") {
-        parts[1].parse::<usize>().ok()
-    } else {
-        None
-    }
 }
 
 fn seed_start_observed_subset(message: &Value) -> Value {
@@ -3823,22 +3812,6 @@ fn parse_potion_use(command: &str) -> Option<ParsedPotionUse> {
             Some(ParsedPotionUse {
                 slot: slot.parse().ok()?,
                 target: Some(MonsterId::new(target.parse::<u64>().ok()? + 1)),
-            })
-        }
-        [head, slot, target]
-            if head.eq_ignore_ascii_case("potion") && !slot.eq_ignore_ascii_case("USE") =>
-        {
-            Some(ParsedPotionUse {
-                slot: slot.parse().ok()?,
-                target: Some(MonsterId::new(target.parse::<u64>().ok()? + 1)),
-            })
-        }
-        [head, slot]
-            if head.eq_ignore_ascii_case("potion") && !slot.eq_ignore_ascii_case("USE") =>
-        {
-            Some(ParsedPotionUse {
-                slot: slot.parse().ok()?,
-                target: None,
             })
         }
         _ => None,

@@ -437,9 +437,7 @@ mod tests {
             PURITY_ID, RECYCLE_ANY_COLOR_ID, SECRET_WEAPON_ID, STRIKE_R_ID, STRIKE_R_PLUS_ID,
             THINKING_AHEAD_ID, TRUE_GRIT_PLUS_ID,
         },
-        legal_map_actions_on_run,
-        snapshot::{restore_run_snapshot_json, Snapshot, SNAPSHOT_SCHEMA_VERSION},
-        CardGridScreen, CardId, CardInstance, GridPurpose, Relic,
+        legal_map_actions_on_run, CardGridScreen, CardId, CardInstance, GridPurpose, Relic,
     };
 
     #[test]
@@ -792,15 +790,13 @@ mod tests {
         assert_eq!(blessed_combat.piles.hand[1].content_id, STRIKE_R_PLUS_ID);
         assert_eq!(blessed_combat.piles.hand[2].content_id, DEFEND_R_PLUS_ID);
 
-        let snapshot_json = Snapshot {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            state: blessed.clone(),
-        }
-        .canonical_json()
-        .expect("open selection snapshot serializes");
-        let blessed = restore_run_snapshot_json(&snapshot_json)
-            .expect("open selection snapshot restores")
-            .state;
+        let snapshot_json =
+            serde_json::to_string(&blessed).expect("open selection snapshot serializes");
+        let blessed: RunState =
+            serde_json::from_str(&snapshot_json).expect("open selection snapshot restores");
+        blessed
+            .validate()
+            .expect("open selection snapshot validates");
 
         let mut invalid = blessed.clone();
         invalid

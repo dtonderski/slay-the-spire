@@ -1,12 +1,10 @@
 """Infrastructure tests only; synthetic observations do not establish game parity."""
 
 import json
-import math
 import unittest
 from dataclasses import fields, replace
 
 from run_training.contracts import PolicyAction, controller, outcome, terminal_reward
-from run_training.targets import Transition, generalized_advantages
 from sts_sim import (
     FAIR_RUN_OBSERVATION_SCHEMA_VERSION,
     CompleteObservation,
@@ -136,80 +134,6 @@ class ContractTests(unittest.TestCase):
                 return
             decision = native.step(decision.actions[0])
         self.fail("Expected a macro choice after Neow Talk")
-
-
-class TargetTests(unittest.TestCase):
-    def terminal(self, reward=1, value=0.3):
-        return Transition(reward, value, 0, 0, 1, boundary=True, terminated=True)
-
-    def test_undiscounted_lambda_one_is_monte_carlo(self):
-        rows = [Transition(0, 0.2, 0.3, 1, 1), self.terminal()]
-        targets = generalized_advantages(rows)
-        for actual in targets.returns:
-            self.assertAlmostEqual(actual, 1)
-        self.assertAlmostEqual(targets.advantages[0], 0.8)
-
-    def test_failure_still_trains_value(self):
-        targets = generalized_advantages([self.terminal(0)])
-        self.assertAlmostEqual(targets.advantages[0], -0.3)
-        self.assertAlmostEqual(targets.returns[0], 0)
-
-    def test_cutoff_bootstraps_instead_of_becoming_death(self):
-        row = Transition(0, 0.2, 0.7, 1, 0.95, boundary=True)
-        targets = generalized_advantages([row])
-        self.assertAlmostEqual(targets.returns[0], 0.7)
-
-    def test_trace_does_not_cross_reset(self):
-        rows = [Transition(0, 0.2, 0.7, 1, 0.95, boundary=True), self.terminal(10)]
-        targets = generalized_advantages(rows)
-        self.assertAlmostEqual(targets.returns[0], 0.7)
-        self.assertAlmostEqual(targets.returns[1], 10)
-
-    def test_lambda_zero_one_step_td(self):
-        rows = [Transition(0, 0.2, 0.3, 1, 0), self.terminal()]
-        self.assertAlmostEqual(generalized_advantages(rows).returns[0], 0.3)
-
-    def test_explicit_variable_duration_discount(self):
-        rows = [Transition(0, 0.2, 0.3, 0.9**7, 1), self.terminal()]
-        targets = generalized_advantages(rows)
-        self.assertAlmostEqual(targets.returns[0], 0.9**7)
-
-    def test_gamma_one_is_duration_independent(self):
-        for duration in (1, 10, 1000):
-            rows = [Transition(0, 0.2, 0.3, 1**duration, 1), self.terminal()]
-            self.assertAlmostEqual(generalized_advantages(rows).returns[0], 1)
-
-    def test_empty(self):
-        self.assertEqual(generalized_advantages([]).returns, ())
-
-    def test_bad_discount_decay_nonfinite(self):
-        for row in (
-            Transition(0, 0, 0, -1, 1, True),
-            Transition(0, 0, 0, 1, 1.1, True),
-            Transition(math.nan, 0, 0, 1, 1, True),
-            Transition(0, math.inf, 0, 1, 1, True),
-        ):
-            with self.assertRaises(ValueError):
-                generalized_advantages([row])
-
-    def test_finite_input_overflow_refused(self):
-        with self.assertRaisesRegex(ValueError, "overflowed"):
-            generalized_advantages([Transition(1e308, -1e308, 0, 0, 1, True, True)])
-
-    def test_terminal_requires_no_bootstrap(self):
-        for row in (
-            Transition(1, 0, 0.5, 0, 1, True, True),
-            Transition(1, 0, 0, 1, 1, True, True),
-            Transition(1, 0, 0, 0, 1, False, True),
-        ):
-            with self.assertRaises(ValueError):
-                generalized_advantages([row])
-
-    def test_missing_boundary_and_mismatched_successor_fail(self):
-        with self.assertRaises(ValueError):
-            generalized_advantages([Transition(0, 0.2, 0.3, 1, 1)])
-        with self.assertRaises(ValueError):
-            generalized_advantages([Transition(0, 0.2, 0.4, 1, 1), self.terminal()])
 
 
 if __name__ == "__main__":

@@ -4976,48 +4976,6 @@ pub const UPPERCUT_PLUS: CardDefinition = CardDefinition {
     keywords: CARD_KEYWORDS_NONE,
 };
 
-pub const IRONCLAD_STARTER_CARDS: [CardDefinition; 3] = [STRIKE_R, DEFEND_R, BASH];
-pub const STATUS_CARDS: [CardDefinition; 6] = [WOUND, DAZED, BURN, SLIMED, VOID, ASCENDERS_BANE];
-pub const MECHANIC_TEST_CARDS: [CardDefinition; 2] = [ETHEREAL_STRIKE, RETAIN_DEFEND];
-pub const MILESTONE5_ATTACK_CARDS: [CardDefinition; 10] = [
-    ANGER,
-    CLEAVE,
-    TWIN_STRIKE,
-    ANGER_PLUS,
-    CLEAVE_PLUS,
-    TWIN_STRIKE_PLUS,
-    POMMEL_STRIKE,
-    POMMEL_STRIKE_PLUS,
-    WHIRLWIND,
-    WHIRLWIND_PLUS,
-];
-pub const MILESTONE5_SKILL_CARDS: [CardDefinition; 13] = [
-    SHRUG_IT_OFF,
-    SHRUG_IT_OFF_PLUS,
-    TRUE_GRIT,
-    BURNING_PACT,
-    BURNING_PACT_PLUS,
-    BATTLE_TRANCE,
-    SEEING_RED,
-    BATTLE_TRANCE_PLUS,
-    SEEING_RED_PLUS,
-    FLEX,
-    SPOT_WEAKNESS,
-    FLEX_PLUS,
-    SPOT_WEAKNESS_PLUS,
-];
-pub const MILESTONE5_COMPLEX_CARDS: [CardDefinition; 8] = [
-    HAVOC,
-    HAVOC_PLUS,
-    WARCRY,
-    WARCRY_PLUS,
-    DUAL_WIELD,
-    DUAL_WIELD_PLUS,
-    SEARING_BLOW,
-    SEARING_BLOW_PLUS,
-];
-pub const MILESTONE5_POWER_CARDS: [CardDefinition; 4] =
-    [FEEL_NO_PAIN, DARK_EMBRACE, INFLAME, INFLAME_PLUS];
 pub static ALL_CARDS: [CardDefinition; 251] = [
     STRIKE_R,
     STRIKE_R_PLUS,

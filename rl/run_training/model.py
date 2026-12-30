@@ -24,7 +24,6 @@ from run_training.restrictions import ClosedCardRewards, macro_eligibility
 # Both encoders now receive the inspectable current-act map before Neow and
 # at every macro decision, rather than only stale map-screen history.
 FEATURE_VERSION = 4
-HEALTH_FEATURE_VERSION = 5
 BUCKETS = 8192
 # Every macro dense head uses this shape in collection, verification and backward.
 # Cohort-dependent GEMM shapes can otherwise change FP32 rounding near zero.
@@ -365,14 +364,6 @@ class MacroModel(MacroPolicy):
         nn.init.zeros_(self.value.weight)
         nn.init.zeros_(self.value.bias)
 
-    def pool(self, rows: Features) -> Tensor:
-        device = self.embedding.weight.device
-        ids = torch.tensor([i for i, _ in rows], device=device, dtype=torch.long)
-        weights = torch.tensor([w for _, w in rows], device=device, dtype=torch.float32)
-        return (self.embedding(ids) * weights[:, None]).sum(0) / max(
-            1, len(rows)
-        ) ** 0.5
-
     def pack(self, inputs: list[MacroInput]) -> MacroBatch:
         if not inputs or any(not row.candidates for row in inputs):
             raise ValueError("A macro batch requires nonempty complete candidate sets")
@@ -474,38 +465,3 @@ class MacroModel(MacroPolicy):
         # collection and ragged learning, not a second reduction implementation.
         logits, values = self.forward_batch(self.pack([inputs]))
         return logits[0, : len(inputs.candidates)], values[0]
-
-
-class HealthMacroModel(MacroModel):
-    """Ablation: normalized public HP bypasses the pooled/saturated context.
-
-    No heuristic action preference or known healing effect is installed. Candidate
-    semantics remain the same hashed features; all candidates are still scored.
-    Zero output heads preserve uniform initial policy and zero initial value.
-    """
-
-    def __init__(self, width: int = 64) -> None:
-        super().__init__(width)
-        self.health_value = nn.Sequential(
-            nn.Linear(3, width), nn.ReLU(), nn.Linear(width, 1)
-        )
-        self.health_policy = nn.Sequential(
-            nn.Linear(width + 3, width), nn.ReLU(), nn.Linear(width, 1)
-        )
-        for head in (self.health_value, self.health_policy):
-            output = head[-1]
-            assert isinstance(output, nn.Linear)
-            nn.init.zeros_(output.weight)
-            nn.init.zeros_(output.bias)
-
-    def _batch_heads(
-        self, context: Tensor, candidates: Tensor, batch: MacroBatch
-    ) -> tuple[Tensor, Tensor]:
-        logits, values = super()._batch_heads(context, candidates, batch)
-        residual = _fixed_rows(
-            self.health_policy,
-            torch.cat((candidates, batch.health[batch.owners]), dim=1),
-        ).squeeze(-1)
-        return logits + residual, values + _fixed_rows(
-            self.health_value, batch.health
-        ).squeeze(-1)

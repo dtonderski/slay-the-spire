@@ -28,8 +28,6 @@ from run_training.diagnostics import decision_diagnostic, policy_scores, probabi
 from run_training.metrics import BehaviorStats, behavior_scores
 from run_training.model import (
     FEATURE_VERSION,
-    HEALTH_FEATURE_VERSION,
-    HealthMacroModel,
     MacroModel,
     encode,
 )
@@ -342,7 +340,7 @@ class HeartInfraTests(unittest.TestCase):
         self.assertEqual(result["navigation/shop_same_floor_reentries"], 3)
 
     def test_policy_only_transfer_preserves_actor_resets_critic(self):
-        for cls in (MacroModel, HealthMacroModel):
+        for cls in (MacroModel,):
             parent = cls(8)
             with torch.no_grad():
                 for parameter in parent.parameters():
@@ -357,11 +355,9 @@ class HeartInfraTests(unittest.TestCase):
                 "ascension": 0,
                 "gamma": 1.0,
                 "combat_sha256": "combat",
-                "feature_version": HEALTH_FEATURE_VERSION
-                if cls is HealthMacroModel
-                else FEATURE_VERSION,
+                "feature_version": FEATURE_VERSION,
                 "native_sha256": "native",
-                "encoder": "health" if cls is HealthMacroModel else "hashed",
+                "encoder": "hashed",
             }
             settings = parent_config | {
                 "objective": "heart_progress",
