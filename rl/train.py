@@ -176,6 +176,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--width", type=int, default=64)
     p.add_argument("--layers", type=int, default=2)
     p.add_argument("--ppo-epochs", type=int, default=4)
+    p.add_argument("--critic-epochs", type=int, default=None, help="Critic update epochs per batch (default: --ppo-epochs)")
     p.add_argument("--minibatch-size", type=int, default=512)
     p.add_argument("--issue", type=int, default=None, help="GitHub issue number (derives W&B group issue-<N>)")
     p.add_argument("--wandb-project", default=DEFAULT_WANDB_PROJECT)
@@ -218,6 +219,7 @@ def main(argv: list[str] | None = None) -> None:
     cli_config["effective_macro_entropy_coef"] = (
         args.entropy_coef if args.macro_entropy_coef is None else args.macro_entropy_coef
     )
+    cli_config["effective_critic_epochs"] = args.ppo_epochs if args.critic_epochs is None else args.critic_epochs
     config = collect_run_metadata(
         cli_config=cli_config,
         out_dir=out_dir,
@@ -266,6 +268,7 @@ def main(argv: list[str] | None = None) -> None:
 
     ppo_cfg = PPOConfig(
         epochs=args.ppo_epochs,
+        critic_epochs=args.critic_epochs,
         minibatch_size=args.minibatch_size,
         entropy_coef=args.entropy_coef,
         macro_entropy_coef=args.macro_entropy_coef,

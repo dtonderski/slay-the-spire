@@ -19,6 +19,7 @@ RATIO_CHECK_ATOL = 1e-3
 @dataclass
 class PPOConfig:
     epochs: int = 4
+    critic_epochs: int | None = None
     minibatch_size: int = 512
     clip_eps: float = 0.2
     entropy_coef: float = 0.01
@@ -29,6 +30,10 @@ class PPOConfig:
     @property
     def effective_macro_entropy_coef(self) -> float:
         return self.entropy_coef if self.macro_entropy_coef is None else self.macro_entropy_coef
+
+    @property
+    def effective_critic_epochs(self) -> int:
+        return self.epochs if self.critic_epochs is None else self.critic_epochs
 
 
 def _critic_r2(values: np.ndarray, returns: np.ndarray) -> tuple[float, float]:
@@ -93,7 +98,14 @@ def _update_domain(
     a_gnorms_t: list[Tensor] = []
     c_gnorms_t: list[Tensor] = []
 
-    for _ in range(cfg.epochs):
+    critic_epochs = cfg.effective_critic_epochs
+    if cfg.epochs < 0 or critic_epochs < 0:
+        raise ValueError("PPO epochs and critic_epochs must be non-negative")
+    total_epochs = max(cfg.epochs, critic_epochs)
+
+    for epoch in range(total_epochs):
+        do_actor = epoch < cfg.epochs
+        do_critic = epoch < critic_epochs
         perm = rng.permutation(n)
         for start in range(0, n, cfg.minibatch_size):
             idx = perm[start : start + cfg.minibatch_size]
@@ -109,48 +121,53 @@ def _update_domain(
             else:
                 sub_ranges = ((0, mb_n),)
             idx_all_gpu = torch.from_numpy(idx).to(device)
-            adv_all = advantages_gpu.index_select(0, idx_all_gpu)
-            adv_norm_all = (adv_all - adv_all.mean()) / (adv_all.std(unbiased=False) + 1e-8)
-
-            actor_opt.zero_grad(set_to_none=True)
-            critic_opt.zero_grad(set_to_none=True)
             inv_n = 1.0 / float(mb_n)
-            kl_acc = adv_all.new_zeros(())
-            clip_acc = adv_all.new_zeros(())
-            ent_acc = adv_all.new_zeros(())
+            if do_actor:
+                adv_all = advantages_gpu.index_select(0, idx_all_gpu)
+                adv_norm_all = (adv_all - adv_all.mean()) / (adv_all.std(unbiased=False) + 1e-8)
+                actor_opt.zero_grad(set_to_none=True)
+                kl_acc = adv_all.new_zeros(())
+                clip_acc = adv_all.new_zeros(())
+                ent_acc = adv_all.new_zeros(())
+            if do_critic:
+                critic_opt.zero_grad(set_to_none=True)
+
             for s0, s1 in sub_ranges:
                 sub_gpu = idx_all_gpu[s0:s1]
                 mbatch = full_batch.index_select(idx[s0:s1], sub_gpu)
-                act_t = actions_gpu.index_select(0, sub_gpu)
-                old_lp_t = old_lp_gpu.index_select(0, sub_gpu)
-                ret_t = returns_gpu.index_select(0, sub_gpu)
-                adv_norm = adv_norm_all[s0:s1]
+                if do_actor:
+                    act_t = actions_gpu.index_select(0, sub_gpu)
+                    old_lp_t = old_lp_gpu.index_select(0, sub_gpu)
+                    adv_norm = adv_norm_all[s0:s1]
 
-                new_lp, ent = actor_eval(mbatch, act_t, False)
-                log_ratio = new_lp - old_lp_t
-                ratio = log_ratio.exp()
-                surr1 = ratio * adv_norm
-                surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_norm
-                ((-torch.minimum(surr1, surr2).sum() - entropy_coef * ent.sum()) * inv_n).backward()
+                    new_lp, ent = actor_eval(mbatch, act_t, False)
+                    log_ratio = new_lp - old_lp_t
+                    ratio = log_ratio.exp()
+                    surr1 = ratio * adv_norm
+                    surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_norm
+                    ((-torch.minimum(surr1, surr2).sum() - entropy_coef * ent.sum()) * inv_n).backward()
 
-                pred_v = critic_eval(mbatch, False)
-                ((pred_v - ret_t).square().sum() * inv_n).backward()
+                    with torch.no_grad():
+                        kl_acc = kl_acc + ((ratio - 1.0) - log_ratio).sum() * inv_n
+                        clip_acc = clip_acc + ((ratio - 1.0).abs() > cfg.clip_eps).float().sum() * inv_n
+                        ent_acc = ent_acc + ent.sum() * inv_n
 
-                with torch.no_grad():
-                    kl_acc = kl_acc + ((ratio - 1.0) - log_ratio).sum() * inv_n
-                    clip_acc = clip_acc + ((ratio - 1.0).abs() > cfg.clip_eps).float().sum() * inv_n
-                    ent_acc = ent_acc + ent.sum() * inv_n
+                if do_critic:
+                    ret_t = returns_gpu.index_select(0, sub_gpu)
+                    pred_v = critic_eval(mbatch, False)
+                    ((pred_v - ret_t).square().sum() * inv_n).backward()
 
-            agn = torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
-            actor_opt.step()
-            cgn = torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
-            critic_opt.step()
-
-            kls_t.append(kl_acc)
-            clip_fracs_t.append(clip_acc)
-            entropies_t.append(ent_acc)
-            a_gnorms_t.append(agn)
-            c_gnorms_t.append(cgn)
+            if do_actor:
+                agn = torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
+                actor_opt.step()
+                kls_t.append(kl_acc)
+                clip_fracs_t.append(clip_acc)
+                entropies_t.append(ent_acc)
+                a_gnorms_t.append(agn)
+            if do_critic:
+                cgn = torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
+                critic_opt.step()
+                c_gnorms_t.append(cgn)
 
     # Post-update (in-batch) critic R².
     critic.eval()
@@ -163,18 +180,24 @@ def _update_domain(
     post_mse, post_r2 = _critic_r2(post_values, returns)
 
     if kls_t:
-        a_gn, c_gn = torch.stack(a_gnorms_t), torch.stack(c_gnorms_t)
-        stats = (
+        a_gn = torch.stack(a_gnorms_t)
+        a_stats = (
             float(torch.stack(kls_t).mean().item()),
             float(torch.stack(clip_fracs_t).mean().item()),
             float(torch.stack(entropies_t).mean().item()),
             float(a_gn.mean().item()),
-            float(c_gn.mean().item()),
             float((a_gn > cfg.max_grad_norm).float().mean().item()),
+        )
+    else:
+        a_stats = (0.0,) * 5
+    if c_gnorms_t:
+        c_gn = torch.stack(c_gnorms_t)
+        c_stats = (
+            float(c_gn.mean().item()),
             float((c_gn > cfg.max_grad_norm).float().mean().item()),
         )
     else:
-        stats = (0.0,) * 7
+        c_stats = (0.0, 0.0)
 
     return {
         f"{prefix}/decisions": float(n),
@@ -185,13 +208,13 @@ def _update_domain(
         f"{prefix}/value_mean": float(old_values.mean()),
         f"{prefix}/value_std": float(old_values.std()),
         f"{prefix}/return_mean": float(returns.mean()),
-        f"{prefix}/approx_kl": stats[0],
-        f"{prefix}/clip_fraction": stats[1],
-        f"{prefix}/entropy": stats[2],
-        f"{prefix}/actor_grad_norm": stats[3],
-        f"{prefix}/critic_grad_norm": stats[4],
-        f"{prefix}/actor_clip_rate": stats[5],
-        f"{prefix}/critic_clip_rate": stats[6],
+        f"{prefix}/approx_kl": a_stats[0],
+        f"{prefix}/clip_fraction": a_stats[1],
+        f"{prefix}/entropy": a_stats[2],
+        f"{prefix}/actor_grad_norm": a_stats[3],
+        f"{prefix}/critic_grad_norm": c_stats[0],
+        f"{prefix}/actor_clip_rate": a_stats[4],
+        f"{prefix}/critic_clip_rate": c_stats[1],
         f"{prefix}/epoch0_max_lp_err": max_lp_err,
     }
 

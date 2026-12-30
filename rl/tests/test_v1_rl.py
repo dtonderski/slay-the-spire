@@ -661,6 +661,30 @@ class TestV1Correctness(unittest.TestCase):
             self.assertAlmostEqual(ep.total_reward, expected, places=5)
 
         opts = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
+        # critic_epochs=0 leaves critic weights untouched while still updating actors
+        ca_init = {k: v.detach().clone() for k, v in ca.state_dict().items()}
+        ma_init = {k: v.detach().clone() for k, v in ma.state_dict().items()}
+        cc_before = [p.detach().clone() for p in cc.parameters()]
+        mc_before = [p.detach().clone() for p in mc.parameters()]
+        ppo_update(
+            batch,
+            ca,
+            cc,
+            ma,
+            mc,
+            *opts,
+            PPOConfig(epochs=1, critic_epochs=0, minibatch_size=64),
+            np.random.default_rng(23),
+            device,
+        )
+        for p, q in zip(cc.parameters(), cc_before, strict=True):
+            self.assertTrue(torch.equal(p, q))
+        for p, q in zip(mc.parameters(), mc_before, strict=True):
+            self.assertTrue(torch.equal(p, q))
+
+        # Restore actors to match batch old_log_probs and verify critic_epochs=1 updates all 4 networks
+        ca.load_state_dict(ca_init)
+        ma.load_state_dict(ma_init)
         metrics = ppo_update(
             batch,
             ca,
@@ -668,11 +692,13 @@ class TestV1Correctness(unittest.TestCase):
             ma,
             mc,
             *opts,
-            PPOConfig(epochs=2, minibatch_size=64, entropy_coef=0.01, macro_entropy_coef=0.03),
+            PPOConfig(epochs=2, critic_epochs=1, minibatch_size=64, entropy_coef=0.01, macro_entropy_coef=0.03),
             np.random.default_rng(19),
             device,
         )
         self.assertLess(metrics["combat/epoch0_max_lp_err"], 1e-4)
+        self.assertTrue(any(not torch.equal(p, q) for p, q in zip(cc.parameters(), cc_before, strict=True)))
+        self.assertTrue(any(not torch.equal(p, q) for p, q in zip(mc.parameters(), mc_before, strict=True)))
         self.assertLess(metrics["macro/epoch0_max_lp_err"], 1e-4)
         stats = summarize_episodes(eps, 1.0)
         for key in ("heart_win_rate", "act4_entry_rate", "act3_clear_rate", "all_keys_rate", "mean_floor"):
