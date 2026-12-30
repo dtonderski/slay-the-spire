@@ -800,6 +800,7 @@ pub(crate) fn project_relic_state(
             "chests_remaining",
             i64::from(MATRYOSHKA_MAX_CHESTS.saturating_sub(run.matryoshka_chests_opened)),
         ),
+        Relic::NlothsMask => push("chests_remaining", i64::from(!run.nloths_mask_used)),
         Relic::TinyChest => push("rooms", i64::from(run.tiny_chest_counter)),
         Relic::WingBoots => push("charges", i64::from(run.wing_boots_charges)),
         Relic::NeowsLament => push(

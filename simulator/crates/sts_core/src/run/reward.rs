@@ -1825,16 +1825,36 @@ fn enter_chest_relic_reward_screen_inner(run: &mut RunState) -> SimResult<()> {
     // reorder when the chest relic is bottled: CM still lists Matryoshka first
     // then the chest bottle (729674a: Bronze Scales then Bottled Tornado).
     // Claiming the bottle later still opens its grid via gain_relic.
-    let (relic_offer, pending_relic_offer) = if bonus_relic_offer.is_some() {
-        (bonus_relic_offer, chest_relic_offer)
-    } else {
-        (chest_relic_offer, None)
-    };
+    //
+    // AbstractChest.open invokes relic onChestOpenAfter(false) after all chest
+    // rewards (gold, Matryoshka bonus, chest relic, linked Sapphire Key) are
+    // added. N'loth's Hungry Face calls AbstractRoom.removeOneRelicFromRewards,
+    // which removes the first RELIC reward (and its linked Sapphire Key if
+    // immediately following) after relic RNG has already advanced.
+    let (relic_offer, pending_relic_offer, relic_before_gold) =
+        if run.relics.contains(&Relic::NlothsMask) && !run.nloths_mask_used {
+            run.nloths_mask_used = true;
+            if bonus_relic_offer.is_some() {
+                (chest_relic_offer, None, false)
+            } else {
+                if let Some(treasure_room) = run.treasure_room.as_mut() {
+                    treasure_room.sapphire_key_relic_offer = None;
+                }
+                (None, None, false)
+            }
+        } else {
+            let relic_before_gold = matryoshka_bonus_inserted && gold_offer > 0;
+            if bonus_relic_offer.is_some() {
+                (bonus_relic_offer, chest_relic_offer, relic_before_gold)
+            } else {
+                (chest_relic_offer, None, relic_before_gold)
+            }
+        };
     // CombatRewardScreen keeps RewardItems in insertion order. Matryoshka's
     // onChestOpen inserts its bonus relic before the gold item, so residual
     // screens after claiming the trailing chest relic remain [relic, gold].
     if let Some(treasure_room) = run.treasure_room.as_mut() {
-        treasure_room.relic_before_gold = matryoshka_bonus_inserted && gold_offer > 0;
+        treasure_room.relic_before_gold = relic_before_gold;
     }
 
     run.phase = RunPhase::Reward;
@@ -3256,6 +3276,103 @@ mod tests {
             [Relic::BronzeScales, Relic::BottledTornado],
             "CM reward list order is Matryoshka bonus then chest relic"
         );
+    }
+
+    #[test]
+    fn nloths_hungry_face_removes_chest_relic_and_sapphire_key_once_after_rng() {
+        let mut baseline = RunState::seeded_ironclad(1, 0);
+        baseline.event = None;
+        baseline.final_act_available = Some(true);
+        baseline.phase = RunPhase::Treasure;
+        setup_treasure_room(&mut baseline);
+        enter_chest_relic_reward_screen(&mut baseline).expect("baseline chest opens");
+        let baseline_relic_rng = baseline.relic_rng_counter;
+        let baseline_gold = baseline.reward.as_ref().expect("reward").gold_offer;
+        assert!(baseline
+            .reward
+            .as_ref()
+            .expect("reward")
+            .relic_offer
+            .is_some());
+        assert!(baseline
+            .treasure_room
+            .as_ref()
+            .expect("treasure")
+            .sapphire_key_relic_offer
+            .is_some());
+
+        let mut run = RunState::seeded_ironclad(1, 0);
+        run.event = None;
+        run.final_act_available = Some(true);
+        run.gain_relic(Relic::NlothsMask)
+            .expect("N'loth's Hungry Face equips");
+        run.phase = RunPhase::Treasure;
+        setup_treasure_room(&mut run);
+        enter_chest_relic_reward_screen(&mut run).expect("first chest opens");
+        assert!(run.nloths_mask_used);
+        assert_eq!(
+            run.relic_rng_counter, baseline_relic_rng,
+            "onChestOpenAfter runs after the chest relic roll"
+        );
+        let reward = run.reward.as_ref().expect("empty reward screen");
+        assert_eq!(reward.gold_offer, baseline_gold);
+        assert_eq!(reward.relic_offer, None);
+        assert_eq!(reward.pending_relic_offer, None);
+        assert_eq!(
+            run.treasure_room
+                .as_ref()
+                .expect("treasure")
+                .sapphire_key_relic_offer,
+            None
+        );
+        run.validate()
+            .expect("state remains valid after suppression");
+
+        // Second non-boss chest is unaffected once N'loth's Hungry Face is spent.
+        run.reward = None;
+        run.treasure_room = None;
+        run.phase = RunPhase::Treasure;
+        setup_treasure_room(&mut run);
+        enter_chest_relic_reward_screen(&mut run).expect("second chest opens");
+        let second_reward = run.reward.as_ref().expect("second reward screen");
+        assert!(second_reward.relic_offer.is_some());
+        assert!(run
+            .treasure_room
+            .as_ref()
+            .expect("treasure")
+            .sapphire_key_relic_offer
+            .is_some());
+    }
+
+    #[test]
+    fn nloths_hungry_face_with_matryoshka_removes_only_leading_bonus_relic() {
+        let mut run = RunState::seeded_ironclad(1, 0);
+        run.event = None;
+        run.final_act_available = Some(true);
+        run.gain_relic(Relic::Matryoshka)
+            .expect("Matryoshka equips");
+        run.gain_relic(Relic::NlothsMask)
+            .expect("N'loth's Hungry Face equips");
+        run.phase = RunPhase::Treasure;
+        setup_treasure_room(&mut run);
+        enter_chest_relic_reward_screen(&mut run).expect("chest opens");
+        assert!(run.nloths_mask_used);
+        let reward = run.reward.as_ref().expect("reward screen");
+        let expected_chest_relic = run
+            .treasure_room
+            .as_ref()
+            .expect("treasure")
+            .sapphire_key_relic_offer;
+        assert!(expected_chest_relic.is_some());
+        assert_eq!(reward.relic_offer, expected_chest_relic);
+        assert_eq!(reward.pending_relic_offer, None);
+        assert!(
+            !run.treasure_room
+                .as_ref()
+                .expect("treasure")
+                .relic_before_gold
+        );
+        run.validate().expect("state remains valid");
     }
 
     #[test]
