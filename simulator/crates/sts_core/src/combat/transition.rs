@@ -330,6 +330,15 @@ fn is_post_lethal_cancelled_action(action: &InternalAction) -> bool {
             | InternalAction::OpenElixirSelection
             | InternalAction::OpenGamblersBrewSelection
             | InternalAction::OpenLiquidMemoriesSelection { .. }
+            | InternalAction::UpgradeHandCardsFromPotion
+            | InternalAction::ApplyMonsterVulnerableFromPotion { .. }
+            | InternalAction::ApplyMonsterWeakFromPotion { .. }
+            | InternalAction::GainMetallicizeFromPotion { .. }
+            | InternalAction::GainRitualFromPotion { .. }
+            | InternalAction::GainThornsFromPotion { .. }
+            | InternalAction::GainRegenFromPotion { .. }
+            | InternalAction::GainDuplicationFromPotion { .. }
+            | InternalAction::AddGeneratedCardToPile { .. }
             | InternalAction::AddDistractionSkillToHand { .. }
             // Conclude queues PressEndTurnButtonAction, not a DAMAGE action.
             | InternalAction::ForceEndTurn
@@ -587,6 +596,8 @@ fn process_internal_queue_owned(
                     | InternalAction::FireBreathingDamage { .. }
                     | InternalAction::DealDamageAll { .. }
                     | InternalAction::DealDamageAllRepeated { .. }
+                    | InternalAction::DealFirePotionDamage { .. }
+                    | InternalAction::DealExplosivePotionDamage { .. }
             );
         if completed_post_combat_clear
             && next
@@ -2186,6 +2197,36 @@ fn apply_internal_action_with_defer(
         }
         InternalAction::ApplyStrengthLossFromFlexPotion { amount } => {
             player_actions::apply_strength_loss_from_flex_potion(state, amount)
+        }
+        InternalAction::DealFirePotionDamage { target, amount } => {
+            damage_actions::deal_fire_potion_damage(state, target, amount)
+        }
+        InternalAction::DealExplosivePotionDamage { amount } => {
+            damage_actions::deal_explosive_potion_damage(state, amount)
+        }
+        InternalAction::UpgradeHandCardsFromPotion => {
+            player_actions::upgrade_hand_cards_from_potion(state)
+        }
+        InternalAction::ApplyMonsterVulnerableFromPotion { target, amount } => {
+            defense_actions::apply_monster_vulnerable(state, target, amount)
+        }
+        InternalAction::ApplyMonsterWeakFromPotion { target, amount } => {
+            defense_actions::apply_weak(state, target, amount)
+        }
+        InternalAction::GainMetallicizeFromPotion { amount } => {
+            player_actions::gain_metallicize_from_potion(state, amount)
+        }
+        InternalAction::GainRitualFromPotion { amount } => {
+            player_actions::gain_ritual_from_potion(state, amount)
+        }
+        InternalAction::GainThornsFromPotion { amount } => {
+            player_actions::gain_thorns_from_potion(state, amount)
+        }
+        InternalAction::GainRegenFromPotion { amount } => {
+            player_actions::gain_regen_from_potion(state, amount)
+        }
+        InternalAction::GainDuplicationFromPotion { amount } => {
+            player_actions::gain_duplication_from_potion(state, amount)
         }
         InternalAction::UpgradeCombatCards { excluded_card_id } => {
             player_actions::upgrade_all_combat_cards(state, excluded_card_id)
@@ -4122,6 +4163,11 @@ fn is_play_top_deferred_power_gain(action: &InternalAction) -> bool {
             | InternalAction::GainArtifactFromPotion { .. }
             | InternalAction::GainStrengthFromPotion { .. }
             | InternalAction::ApplyStrengthLossFromFlexPotion { .. }
+            | InternalAction::GainMetallicizeFromPotion { .. }
+            | InternalAction::GainRitualFromPotion { .. }
+            | InternalAction::GainThornsFromPotion { .. }
+            | InternalAction::GainRegenFromPotion { .. }
+            | InternalAction::GainDuplicationFromPotion { .. }
             | InternalAction::GainRage { .. }
     )
 }
@@ -5080,6 +5126,37 @@ fn split_copied_card_pending(
     (pending_actions, copied)
 }
 
+fn is_post_source_potion_action(action: &InternalAction) -> bool {
+    matches!(
+        action,
+        InternalAction::DealFirePotionDamage { .. }
+            | InternalAction::DealExplosivePotionDamage { .. }
+            | InternalAction::UpgradeHandCardsFromPotion
+            | InternalAction::ApplyMonsterVulnerableFromPotion { .. }
+            | InternalAction::ApplyMonsterWeakFromPotion { .. }
+            | InternalAction::GainMetallicizeFromPotion { .. }
+            | InternalAction::GainRitualFromPotion { .. }
+            | InternalAction::GainThornsFromPotion { .. }
+            | InternalAction::GainRegenFromPotion { .. }
+            | InternalAction::GainDuplicationFromPotion { .. }
+            | InternalAction::GainBlockFromPotion { .. }
+            | InternalAction::GainEnergyFromPotion { .. }
+            | InternalAction::GainArtifactFromPotion { .. }
+            | InternalAction::GainDexterityFromPotion { .. }
+            | InternalAction::GainDexterityFromSpeedPotion { .. }
+            | InternalAction::ApplyDexLossFromSpeedPotion { .. }
+            | InternalAction::GainPlatedArmorFromPotion { .. }
+            | InternalAction::GainStrengthFromPotion { .. }
+            | InternalAction::ApplyStrengthLossFromFlexPotion { .. }
+            | InternalAction::RandomizeHandCostsForSneckoOil
+            | InternalAction::HealPlayer { .. }
+            | InternalAction::OpenElixirSelection
+            | InternalAction::OpenGamblersBrewSelection
+            | InternalAction::OpenLiquidMemoriesSelection { .. }
+            | InternalAction::OpenPotionCardReward { .. }
+    )
+}
+
 fn partition_put_on_deck_source_pending(
     pending_actions: VecDeque<InternalAction>,
 ) -> (VecDeque<InternalAction>, VecDeque<InternalAction>) {
@@ -5089,7 +5166,8 @@ fn partition_put_on_deck_source_pending(
         if matches!(
             action,
             InternalAction::DrawCards { .. } | InternalAction::FireBreathingDamage { .. }
-        ) {
+        ) || is_post_source_potion_action(&action)
+        {
             after_source.push_back(action);
         } else {
             before_source.push_back(action);
@@ -5510,18 +5588,39 @@ fn move_delayed_played_source_with_bot_exhaust_queue(
     mut pending_before_exhaust_callbacks: VecDeque<InternalAction>,
     force_exhaust: bool,
 ) -> SimResult<usize> {
-    let generated = state.player.authority.relics.contains(&Relic::DeadBranch)
-        && state.monsters.iter().any(|monster| monster.alive);
     let destination = move_delayed_played_source(state, source_card_id, force_exhaust)?;
+    let mut generated = false;
     if destination == Some(CardPile::ExhaustPile) {
-        pending_before_exhaust_callbacks.push_back(InternalAction::CardExhausted {
-            card_id: source_card_id,
-        });
+        // UseCardAction moves the card to exhaust synchronously and triggers
+        // onExhaust hooks immediately; their addToBot actions (Feel No Pain,
+        // Dead Branch MakeTempCardInHand, Dark Embrace, Necronomicurse) land
+        // at the back of the existing queue, ahead of any later potion used
+        // during a queued selection (FIDL01066).
+        apply_on_exhaust_effects_except_bot_queued_powers(state, source_card_id)?;
+        let _ = crate::combat::damage::resolve_darkling_life_link(&mut state.monsters);
+        let lethal_on_exhaust = state
+            .monsters
+            .iter()
+            .all(|monster| !monster.alive && !awakened_one_is_half_dead(monster));
+        if lethal_on_exhaust {
+            pending_before_exhaust_callbacks
+                .retain(|action| !is_post_lethal_cancelled_action(action));
+        }
+        pending_before_exhaust_callbacks.extend(feel_no_pain_block_follow_up(state));
+        if !lethal_on_exhaust {
+            if let Some(dead_branch) = dead_branch_follow_up(state) {
+                pending_before_exhaust_callbacks.push_back(dead_branch);
+                generated = true;
+            }
+            pending_before_exhaust_callbacks.extend(dark_embrace_then_necronomicurse_follow_ups(
+                state,
+                source_card_id,
+            )?);
+        }
     }
     resume_actions_after_hand_select(state, pending_before_exhaust_callbacks)?;
-    Ok(usize::from(
-        generated && destination == Some(CardPile::ExhaustPile),
-    ))
+    settle_combat_end_from_current_hp(state)?;
+    Ok(usize::from(generated))
 }
 
 fn move_delayed_played_source_with_exhaust_policy(
@@ -7140,8 +7239,19 @@ fn confirm_burning_pact_select(
     // discard the hand before Burning Pact itself is settled (FIDL02206).
     let previous_defer_time_warp = state.defer_time_warp_end_turn;
     state.defer_time_warp_end_turn = true;
-    if !exhaust_select.pending_actions.is_empty() {
-        let transition = process_internal_queue(state, exhaust_select.pending_actions)?;
+    let mut pre_source_pending = VecDeque::new();
+    let mut post_source_pending = VecDeque::new();
+    for action in exhaust_select.pending_actions {
+        if is_post_source_potion_action(&action)
+            || matches!(action, InternalAction::DrawCards { .. })
+        {
+            post_source_pending.push_back(action);
+        } else {
+            pre_source_pending.push_back(action);
+        }
+    }
+    if !pre_source_pending.is_empty() {
+        let transition = process_internal_queue(state, pre_source_pending)?;
         *state = transition.state;
     }
     state.defer_time_warp_end_turn = previous_defer_time_warp;
@@ -7186,10 +7296,22 @@ fn confirm_burning_pact_select(
     } else {
         move_delayed_played_source_with_strange_spoon(state, source_card_id)?;
     }
-    resolve_deferred_draw_follow_ups(state, evolve_follow_ups)?;
-    if !deferred_bot_on_exhaust.is_empty() {
-        let transition =
-            process_internal_queue(state, deferred_bot_on_exhaust.into_iter().collect())?;
+    if post_source_pending.is_empty() {
+        resolve_deferred_draw_follow_ups(state, evolve_follow_ups)?;
+        if !deferred_bot_on_exhaust.is_empty() {
+            let transition =
+                process_internal_queue(state, deferred_bot_on_exhaust.into_iter().collect())?;
+            *state = transition.state;
+        }
+    } else {
+        // Potion actions queued while Burning Pact's selection was open precede
+        // CONFIRM-time Evolve and on-exhaust addToBot callbacks. Running all
+        // three in one queue ensures a modal potion parks trailing callbacks
+        // behind its screen and a lethal potion cancels them post-combat.
+        let mut trailing = post_source_pending;
+        trailing.extend(evolve_follow_ups);
+        trailing.extend(deferred_bot_on_exhaust);
+        let transition = process_internal_queue(state, trailing)?;
         *state = transition.state;
     }
     Ok(dead_branch_count)

@@ -912,3 +912,85 @@ pub(super) fn deal_damage_all_and_heal_unblocked(
     follow_ups.push(InternalAction::HealPlayer { amount: hp_damage });
     Ok(follow_ups)
 }
+
+pub(super) fn deal_fire_potion_damage(
+    state: &mut CombatState,
+    target: MonsterId,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    let (killed, broke_block) = {
+        let Some(monster) = living_monster_mut_opt(state, target) else {
+            return Ok(Vec::new());
+        };
+        let block_before = monster.block;
+        let hp_damage = crate::combat::damage::deal_unmodified_damage_to_monster(monster, amount);
+        if wake_lagavulin_on_damage(monster, hp_damage) {
+            reduce_lagavulin_sleep_metallicize(monster);
+        }
+        (!monster.alive, block_before > 0 && monster.block == 0)
+    };
+    check_slime_boss_split(state, target);
+    let mut follow_ups = Vec::new();
+    if broke_block
+        && !killed
+        && state
+            .player
+            .authority
+            .relics
+            .contains(&crate::Relic::HandDrill)
+    {
+        follow_ups.push(InternalAction::ApplyVulnerable {
+            target,
+            amount: crate::relic::HAND_DRILL_VULNERABLE,
+        });
+    }
+    if killed {
+        follow_ups.extend(queue_monster_death_hooks(state, target)?);
+    }
+    Ok(follow_ups)
+}
+
+pub(super) fn deal_explosive_potion_damage(
+    state: &mut CombatState,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    let targets = state
+        .monsters
+        .iter()
+        .filter(|monster| monster.alive)
+        .map(|monster| monster.id)
+        .collect::<Vec<_>>();
+    let mut follow_ups = Vec::new();
+    for target in targets {
+        let (killed, broke_block) = {
+            let Some(monster) = living_monster_mut_opt(state, target) else {
+                continue;
+            };
+            let block_before = monster.block;
+            let hp_damage =
+                crate::combat::damage::deal_unmodified_damage_to_monster(monster, amount);
+            if wake_lagavulin_on_damage(monster, hp_damage) {
+                reduce_lagavulin_sleep_metallicize(monster);
+            }
+            (!monster.alive, block_before > 0 && monster.block == 0)
+        };
+        check_slime_boss_split(state, target);
+        if broke_block
+            && !killed
+            && state
+                .player
+                .authority
+                .relics
+                .contains(&crate::Relic::HandDrill)
+        {
+            follow_ups.push(InternalAction::ApplyVulnerable {
+                target,
+                amount: crate::relic::HAND_DRILL_VULNERABLE,
+            });
+        }
+        if killed {
+            follow_ups.extend(queue_monster_death_hooks(state, target)?);
+        }
+    }
+    Ok(follow_ups)
+}

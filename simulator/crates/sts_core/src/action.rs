@@ -624,6 +624,47 @@ pub enum InternalAction {
     ApplyStrengthLossFromFlexPotion {
         amount: i32,
     },
+    /// FirePotion.use addToBot DamageAction (DamageType.THORNS).
+    DealFirePotionDamage {
+        target: MonsterId,
+        amount: i32,
+    },
+    /// ExplosivePotion.use addToBot DamageAllEnemiesAction (source=null, pure damage matrix, DamageType.NORMAL).
+    DealExplosivePotionDamage {
+        amount: i32,
+    },
+    /// BlessingOfTheForge.use addToBot ArmamentsAction(true).
+    UpgradeHandCardsFromPotion,
+    /// FearPotion.use addToBot ApplyPowerAction(VulnerablePower).
+    ApplyMonsterVulnerableFromPotion {
+        target: MonsterId,
+        amount: i32,
+    },
+    /// WeakenPotion.use addToBot ApplyPowerAction(WeakPower).
+    ApplyMonsterWeakFromPotion {
+        target: MonsterId,
+        amount: i32,
+    },
+    /// HeartOfIron.use addToBot ApplyPowerAction(MetallicizePower).
+    GainMetallicizeFromPotion {
+        amount: i32,
+    },
+    /// CultistPotion.use addToBot ApplyPowerAction(RitualPower).
+    GainRitualFromPotion {
+        amount: i32,
+    },
+    /// LiquidBronze.use addToBot ApplyPowerAction(ThornsPower).
+    GainThornsFromPotion {
+        amount: i32,
+    },
+    /// RegenPotion.use addToBot ApplyPowerAction(RegenPower).
+    GainRegenFromPotion {
+        amount: i32,
+    },
+    /// DuplicationPotion.use addToBot ApplyPowerAction(DuplicationPower).
+    GainDuplicationFromPotion {
+        amount: i32,
+    },
     UpgradeCombatCards {
         excluded_card_id: Option<CardId>,
     },
