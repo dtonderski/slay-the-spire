@@ -43,6 +43,9 @@ def summarize_episodes(episodes: list[EpisodeResult], elapsed_s: float) -> dict[
     rest_opt_p_smith = sum(ep.behavior.rest_opt_p_smith_sum for ep in episodes)
     rest_fullhp_heal = sum(ep.behavior.rest_fullhp_opt_heal for ep in episodes)
     rest_fullhp_total = sum(ep.behavior.rest_fullhp_opt_total for ep in episodes)
+    rest_fullhp_p_smith = sum(ep.behavior.rest_fullhp_p_smith_sum for ep in episodes)
+    p_smith_by_band = [sum(ep.behavior.rest_opt_p_smith_by_band[b] for ep in episodes) for b in range(4)]
+    opt_cnt_by_band = [sum(ep.behavior.rest_opt_count_by_band[b] for ep in episodes) for b in range(4)]
     card_taken = sum(ep.behavior.card_taken for ep in episodes)
     card_closed = sum(ep.behavior.card_closed for ep in episodes)
     map_nodes = sum(ep.behavior.map_nodes for ep in episodes)
@@ -67,6 +70,7 @@ def summarize_episodes(episodes: list[EpisodeResult], elapsed_s: float) -> dict[
         "rest_opt_total": float(rest_opt_total),
         "rest_opt_p_smith_mean": rest_opt_p_smith / rest_opt_total if rest_opt_total else float("nan"),
         "rest_fullhp_heal_rate": rest_fullhp_heal / rest_fullhp_total if rest_fullhp_total else float("nan"),
+        "rest_fullhp_p_smith_mean": rest_fullhp_p_smith / rest_fullhp_total if rest_fullhp_total else float("nan"),
         "rest_fullhp_opt_total": float(rest_fullhp_total),
         "card_take_rate": card_taken / max(1, card_taken + card_closed),
         "elite_rate": elite_nodes / max(1, map_nodes),
@@ -79,6 +83,7 @@ def summarize_episodes(episodes: list[EpisodeResult], elapsed_s: float) -> dict[
     for b, label in enumerate(("00_25", "25_50", "50_75", "75_100")):
         out[f"heal_rate_{label}"] = heal_by_band[b] / opp_by_band[b] if opp_by_band[b] else float("nan")
         out[f"heal_opp_{label}"] = float(opp_by_band[b])
+        out[f"p_smith_{label}"] = p_smith_by_band[b] / opt_cnt_by_band[b] if opt_cnt_by_band[b] else float("nan")
     return out
 
 
@@ -128,6 +133,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--lr-actor", type=float, default=3e-4)
     p.add_argument("--lr-critic", type=float, default=1e-3)
     p.add_argument("--entropy-coef", type=float, default=0.01)
+    p.add_argument("--macro-entropy-coef", type=float, default=None)
     p.add_argument("--width", type=int, default=64)
     p.add_argument("--layers", type=int, default=2)
     p.add_argument("--ppo-epochs", type=int, default=4)
@@ -164,6 +170,7 @@ def main(argv: list[str] | None = None) -> None:
         epochs=args.ppo_epochs,
         minibatch_size=args.minibatch_size,
         entropy_coef=args.entropy_coef,
+        macro_entropy_coef=args.macro_entropy_coef,
     )
 
     started = time.monotonic()
@@ -207,7 +214,7 @@ def main(argv: list[str] | None = None) -> None:
                 f"floor={stats['mean_floor']:.2f} rew={stats['mean_reward']:.2f} "
                 f"deck={stats['mean_deck_size']:.1f}(+{stats['mean_upgrades']:.1f}) "
                 f"take={stats['card_take_rate']:.0%} optSmith={_fmt(stats['rest_opt_smith_rate'], '.1%')} "
-                f"pSmith={_fmt(stats['rest_opt_p_smith_mean'], '.2f')} "
+                f"pSm(0-25/100)={_fmt(stats['p_smith_00_25'], '.2f')}/{_fmt(stats['rest_fullhp_p_smith_mean'], '.2f')} "
                 f"fullHpHeal={_fmt(stats['rest_fullhp_heal_rate'], '.0%')} "
                 f"err={int(stats['errors'])} cut={int(stats['cutoffs'])} "
                 f"({stats['episodes_per_sec']:.1f} ep/s)",

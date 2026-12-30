@@ -47,8 +47,13 @@ class PPOConfig:
     minibatch_size: int = 512
     clip_eps: float = 0.2
     entropy_coef: float = 0.01
+    macro_entropy_coef: float | None = None
     max_grad_norm: float = 0.5
     eval_batch_size: int = 512
+
+    @property
+    def effective_macro_entropy_coef(self) -> float:
+        return self.entropy_coef if self.macro_entropy_coef is None else self.macro_entropy_coef
 
 
 def _critic_r2(values: np.ndarray, returns: np.ndarray) -> tuple[float, float]:
@@ -252,7 +257,10 @@ def _update_macro(
             ratio = log_ratio.exp()
             surr1 = ratio * adv_norm
             surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_norm
-            actor_loss = -torch.minimum(surr1, surr2).mean() - cfg.entropy_coef * ent.mean()
+            actor_loss = (
+                -torch.minimum(surr1, surr2).mean()
+                - cfg.effective_macro_entropy_coef * ent.mean()
+            )
             if not torch.isfinite(actor_loss):
                 raise RuntimeError("Non-finite macro actor loss")
             actor_loss.backward()

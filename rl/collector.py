@@ -57,8 +57,11 @@ class BehaviorCounts:
     rest_opt_smith: int = 0
     rest_opt_total: int = 0
     rest_opt_p_smith_sum: float = 0.0
+    rest_opt_p_smith_by_band: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
+    rest_opt_count_by_band: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
     rest_fullhp_opt_heal: int = 0
     rest_fullhp_opt_total: int = 0
+    rest_fullhp_p_smith_sum: float = 0.0
     card_taken: int = 0
     card_closed: int = 0
     map_nodes: int = 0
@@ -281,16 +284,22 @@ class _EpisodeRunner:
                     if desc.kind == "rest_heal":
                         self.behavior.rest_heal_by_band[band] += 1
                 if has_heal and has_smith:
+                    hpf = obs.context.player_hp / max(1, obs.context.player_max_hp)
+                    band = 0 if hpf < 0.25 else 1 if hpf < 0.50 else 2 if hpf < 0.75 else 3
                     self.behavior.rest_opt_total += 1
+                    self.behavior.rest_opt_count_by_band[band] += 1
                     if desc.kind == "rest_smith":
                         self.behavior.rest_opt_smith += 1
                     if p_smith is not None:
                         self.behavior.rest_opt_p_smith_sum += p_smith
+                        self.behavior.rest_opt_p_smith_by_band[band] += p_smith
                     no_dream = not any(r.content_key == RelicKey.DREAM_CATCHER for r in obs.context.relics)
                     if obs.context.player_hp == obs.context.player_max_hp and no_dream:
                         self.behavior.rest_fullhp_opt_total += 1
                         if desc.kind == "rest_heal":
                             self.behavior.rest_fullhp_opt_heal += 1
+                        if p_smith is not None:
+                            self.behavior.rest_fullhp_p_smith_sum += p_smith
                 if desc.kind == "rest_smith":
                     self.behavior.rest_smith += 1
         elif desc.kind == "take_card_reward":
