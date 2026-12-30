@@ -28,7 +28,10 @@ Training samples actions and skips the whole batch on errors or cutoffs.
 Greedy validation counts cutoffs as failures. Rank error-free checkpoints by
 clear rate, then fewer cutoffs, then mean reward. Keep final test seeds separate
 from both training and checkpoint selection. Local outputs under `rl/wandb/<run-id>/`
-include `config.json`, `metrics.jsonl`, `best.pt` and `latest.pt`.
+include `config.json`, `metrics.jsonl`, `best.pt` and `latest.pt`. Rollout
+collection uses a persistent CPU worker pool (`--collect-workers`, `0` for
+in-process), and CUDA training compiles transformer encoders by default
+(`--no-compile` to disable).
 
 W&B tracking is enabled automatically (`--wandb-mode online|offline|disabled`,
 project `--wandb-project sts-rl`) and **fail-open**: W&B errors warn once and

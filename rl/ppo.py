@@ -1,44 +1,19 @@
-"""Monte Carlo causal return-to-go + PPO updates for four independent networks."""
+"""Monte Carlo causal return-to-go + strict FP32 PPO updates for four independent networks."""
 
-import math
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
-from collector import EpisodeResult
-from combat_encoder import CombatSample, pack_combat_samples
-from macro_encoder import MacroInput, pack_macro_inputs
+from collector import CollectedBatch
+from combat_encoder import merge_combat_batches
+from macro_encoder import merge_macro_batches
 from models import CombatActor, CombatCritic, MacroActor, MacroCritic
 
 RATIO_CHECK_ATOL = 1e-3
-
-
-def compute_mc_returns(episodes: list[EpisodeResult]) -> tuple[list[float], list[float]]:
-    """Exact undiscounted causal reward-to-go G_t = sum_{k>=t} r_k across each unified episode.
-
-    Returns (combat_returns, macro_returns) aligned with flattened combat/macro steps.
-    """
-    combat_returns: list[float] = []
-    macro_returns: list[float] = []
-    for ep in episodes:
-        if ep.total_reward is None:
-            raise ValueError("Cannot compute returns for incomplete/errored episode")
-        running = 0.0
-        step_returns = [0.0] * len(ep.steps)
-        for t in range(len(ep.steps) - 1, -1, -1):
-            running += ep.steps[t].reward
-            step_returns[t] = running
-        # Invariant: G_0 must equal total_reward when episode has >= 1 policy step.
-        if ep.steps and not math.isclose(step_returns[0], ep.total_reward, abs_tol=1e-6, rel_tol=1e-5):
-            raise ValueError(f"Return-to-go mismatch: G_0={step_returns[0]} vs total={ep.total_reward}")
-        for step, ret in zip(ep.steps, step_returns, strict=True):
-            if step.owner == "combat":
-                combat_returns.append(ret)
-            else:
-                macro_returns.append(ret)
-    return combat_returns, macro_returns
 
 
 @dataclass
@@ -59,265 +34,170 @@ class PPOConfig:
 def _critic_r2(values: np.ndarray, returns: np.ndarray) -> tuple[float, float]:
     mse = float(np.mean((values - returns) ** 2))
     var = float(np.var(returns))
-    r2 = 1.0 - mse / var if var > 1e-12 else float("nan")
-    return mse, r2
+    return mse, (1.0 - mse / var if var > 1e-12 else float("nan"))
 
 
-def _update_combat(
-    samples: list[CombatSample],
+def _update_domain(
+    prefix: str,
+    full_batch: Any,
     actions: np.ndarray,
     old_log_probs: np.ndarray,
     returns: np.ndarray,
-    actor: CombatActor,
-    critic: CombatCritic,
+    actor: nn.Module,
+    critic: nn.Module,
     actor_opt: torch.optim.Optimizer,
     critic_opt: torch.optim.Optimizer,
+    actor_eval: Callable[[Any, Tensor, bool], tuple[Tensor, Tensor]],
+    critic_eval: Callable[[Any, bool], Tensor],
+    entropy_coef: float,
     cfg: PPOConfig,
     rng: np.random.Generator,
     device: torch.device,
 ) -> dict[str, float]:
-    n = len(samples)
+    n = full_batch.bsize
     if n == 0:
-        return {"combat/decisions": 0.0}
+        return {f"{prefix}/decisions": 0.0}
 
-    # 1. Freeze critic values V(s) and check epoch-0 PPO log-prob invariant before any update.
+    actions_gpu = torch.from_numpy(actions).to(device)
+    old_lp_gpu = torch.from_numpy(old_log_probs).to(device)
+    returns_gpu = torch.from_numpy(returns).to(device)
+    tok_lens: np.ndarray = full_batch.total_lens
+    eval_order = np.argsort(tok_lens, kind="mergesort")
+
+    # 1. Freeze critic baseline V(s) and verify epoch-0 PPO log-prob invariant (length-sorted eval).
     actor.eval()
     critic.eval()
     old_values = np.empty(n, dtype=np.float32)
     max_lp_err = 0.0
     with torch.no_grad():
         for start in range(0, n, cfg.eval_batch_size):
-            end = min(n, start + cfg.eval_batch_size)
-            batch, cands, ctxs, elig = pack_combat_samples(samples[start:end])
-            vals = critic(batch, ctxs)
-            old_values[start:end] = vals.cpu().numpy()
-            act_t = torch.from_numpy(actions[start:end]).to(device)
-            lp_now, _ = actor.evaluate(batch, cands, ctxs, act_t, elig)
-            err = float((lp_now.cpu().numpy() - old_log_probs[start:end]).__abs__().max())
+            idx = eval_order[start : start + cfg.eval_batch_size]
+            idx_gpu = torch.from_numpy(idx).to(device)
+            mbatch = full_batch.index_select(idx, idx_gpu)
+            old_values[idx] = critic_eval(mbatch, True).cpu().numpy()
+            lp_now, _ = actor_eval(mbatch, actions_gpu.index_select(0, idx_gpu), True)
+            err = float((lp_now.cpu().numpy() - old_log_probs[idx]).__abs__().max())
             if err > max_lp_err:
                 max_lp_err = err
     if max_lp_err > RATIO_CHECK_ATOL:
-        raise RuntimeError(f"Combat epoch-0 log-prob mismatch: max |Δlp| = {max_lp_err:.6f} > {RATIO_CHECK_ATOL}")
+        raise RuntimeError(f"{prefix.title()} epoch-0 log-prob mismatch: max |Δlp| = {max_lp_err:.6f} > {RATIO_CHECK_ATOL}")
 
     mse, r2 = _critic_r2(old_values, returns)
-    advantages = (returns - old_values).astype(np.float32)
+    advantages_gpu = torch.from_numpy((returns - old_values).astype(np.float32)).to(device)
 
     actor.train()
     critic.train()
-    kls: list[float] = []
-    clip_fracs: list[float] = []
-    entropies: list[float] = []
-    a_gnorms: list[float] = []
-    c_gnorms: list[float] = []
-    a_clips: list[float] = []
-    c_clips: list[float] = []
+    kls_t: list[Tensor] = []
+    clip_fracs_t: list[Tensor] = []
+    entropies_t: list[Tensor] = []
+    a_gnorms_t: list[Tensor] = []
+    c_gnorms_t: list[Tensor] = []
 
     for _ in range(cfg.epochs):
         perm = rng.permutation(n)
         for start in range(0, n, cfg.minibatch_size):
             idx = perm[start : start + cfg.minibatch_size]
-            if len(idx) < 2:
+            mb_n = len(idx)
+            if mb_n < 2:
                 continue
-            mb_samples = [samples[int(i)] for i in idx]
-            batch, cands, ctxs, elig = pack_combat_samples(mb_samples)
-            act_t = torch.from_numpy(actions[idx]).to(device)
-            old_lp_t = torch.from_numpy(old_log_probs[idx]).to(device)
-            ret_t = torch.from_numpy(returns[idx]).to(device)
-            adv_t = torch.from_numpy(advantages[idx]).to(device)
-            adv_norm = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
+            # Normalize advantages over the full shuffled minibatch, then accumulate exact FP32
+            # gradients across 2 length-sorted microbatches (75% short / 25% long) to cut padding.
+            if mb_n >= 128:
+                idx = idx[np.argsort(tok_lens[idx], kind="mergesort")]
+                cut = (mb_n * 3) // 4
+                sub_ranges: tuple[tuple[int, int], ...] = ((0, cut), (cut, mb_n))
+            else:
+                sub_ranges = ((0, mb_n),)
+            idx_all_gpu = torch.from_numpy(idx).to(device)
+            adv_all = advantages_gpu.index_select(0, idx_all_gpu)
+            adv_norm_all = (adv_all - adv_all.mean()) / (adv_all.std(unbiased=False) + 1e-8)
 
-            # Actor PPO step
             actor_opt.zero_grad(set_to_none=True)
-            new_lp, ent = actor.evaluate(batch, cands, ctxs, act_t, elig)
-            log_ratio = new_lp - old_lp_t
-            ratio = log_ratio.exp()
-            surr1 = ratio * adv_norm
-            surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_norm
-            actor_loss = -torch.minimum(surr1, surr2).mean() - cfg.entropy_coef * ent.mean()
-            if not torch.isfinite(actor_loss):
-                raise RuntimeError("Non-finite combat actor loss")
-            actor_loss.backward()
-            agn = float(torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.max_grad_norm, error_if_nonfinite=True))
-            actor_opt.step()
-
-            # Critic MSE step (independent network + optimizer)
             critic_opt.zero_grad(set_to_none=True)
-            pred_v = critic(batch, ctxs)
-            critic_loss = (pred_v - ret_t).square().mean()
-            if not torch.isfinite(critic_loss):
-                raise RuntimeError("Non-finite combat critic loss")
-            critic_loss.backward()
-            cgn = float(torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True))
+            inv_n = 1.0 / float(mb_n)
+            kl_acc = adv_all.new_zeros(())
+            clip_acc = adv_all.new_zeros(())
+            ent_acc = adv_all.new_zeros(())
+            for s0, s1 in sub_ranges:
+                sub_gpu = idx_all_gpu[s0:s1]
+                mbatch = full_batch.index_select(idx[s0:s1], sub_gpu)
+                act_t = actions_gpu.index_select(0, sub_gpu)
+                old_lp_t = old_lp_gpu.index_select(0, sub_gpu)
+                ret_t = returns_gpu.index_select(0, sub_gpu)
+                adv_norm = adv_norm_all[s0:s1]
+
+                new_lp, ent = actor_eval(mbatch, act_t, False)
+                log_ratio = new_lp - old_lp_t
+                ratio = log_ratio.exp()
+                surr1 = ratio * adv_norm
+                surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_norm
+                ((-torch.minimum(surr1, surr2).sum() - entropy_coef * ent.sum()) * inv_n).backward()
+
+                pred_v = critic_eval(mbatch, False)
+                ((pred_v - ret_t).square().sum() * inv_n).backward()
+
+                with torch.no_grad():
+                    kl_acc = kl_acc + ((ratio - 1.0) - log_ratio).sum() * inv_n
+                    clip_acc = clip_acc + ((ratio - 1.0).abs() > cfg.clip_eps).float().sum() * inv_n
+                    ent_acc = ent_acc + ent.sum() * inv_n
+
+            agn = torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
+            actor_opt.step()
+            cgn = torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
             critic_opt.step()
 
-            with torch.no_grad():
-                approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
-                clip_frac = float(((ratio - 1.0).abs() > cfg.clip_eps).float().mean().item())
-            kls.append(approx_kl)
-            clip_fracs.append(clip_frac)
-            entropies.append(float(ent.mean().item()))
-            a_gnorms.append(agn)
-            c_gnorms.append(cgn)
-            a_clips.append(float(agn > cfg.max_grad_norm))
-            c_clips.append(float(cgn > cfg.max_grad_norm))
+            kls_t.append(kl_acc)
+            clip_fracs_t.append(clip_acc)
+            entropies_t.append(ent_acc)
+            a_gnorms_t.append(agn)
+            c_gnorms_t.append(cgn)
 
-    # Post-update (in-batch) critic R² to distinguish underfitting from out-of-batch generalization gaps.
+    # Post-update (in-batch) critic R².
     critic.eval()
     post_values = np.empty(n, dtype=np.float32)
     with torch.no_grad():
         for start in range(0, n, cfg.eval_batch_size):
-            end = min(n, start + cfg.eval_batch_size)
-            batch, _, ctxs, _ = pack_combat_samples(samples[start:end])
-            post_values[start:end] = critic(batch, ctxs).cpu().numpy()
+            idx = eval_order[start : start + cfg.eval_batch_size]
+            idx_gpu = torch.from_numpy(idx).to(device)
+            post_values[idx] = critic_eval(full_batch.index_select(idx, idx_gpu), True).cpu().numpy()
     post_mse, post_r2 = _critic_r2(post_values, returns)
 
-    return {
-        "combat/decisions": float(n),
-        "combat/critic_mse": mse,
-        "combat/critic_r2": r2,
-        "combat/critic_mse_post": post_mse,
-        "combat/critic_r2_post": post_r2,
-        "combat/value_mean": float(old_values.mean()),
-        "combat/value_std": float(old_values.std()),
-        "combat/return_mean": float(returns.mean()),
-        "combat/approx_kl": float(np.mean(kls)) if kls else 0.0,
-        "combat/clip_fraction": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
-        "combat/entropy": float(np.mean(entropies)) if entropies else 0.0,
-        "combat/actor_grad_norm": float(np.mean(a_gnorms)) if a_gnorms else 0.0,
-        "combat/critic_grad_norm": float(np.mean(c_gnorms)) if c_gnorms else 0.0,
-        "combat/actor_clip_rate": float(np.mean(a_clips)) if a_clips else 0.0,
-        "combat/critic_clip_rate": float(np.mean(c_clips)) if c_clips else 0.0,
-        "combat/epoch0_max_lp_err": max_lp_err,
-    }
-
-
-def _update_macro(
-    samples: list[MacroInput],
-    actions: np.ndarray,
-    old_log_probs: np.ndarray,
-    returns: np.ndarray,
-    actor: MacroActor,
-    critic: MacroCritic,
-    actor_opt: torch.optim.Optimizer,
-    critic_opt: torch.optim.Optimizer,
-    cfg: PPOConfig,
-    rng: np.random.Generator,
-    device: torch.device,
-) -> dict[str, float]:
-    n = len(samples)
-    if n == 0:
-        return {"macro/decisions": 0.0}
-
-    actor.eval()
-    critic.eval()
-    old_values = np.empty(n, dtype=np.float32)
-    max_lp_err = 0.0
-    with torch.no_grad():
-        for start in range(0, n, cfg.eval_batch_size):
-            end = min(n, start + cfg.eval_batch_size)
-            mbatch = pack_macro_inputs(samples[start:end], device)
-            vals = critic(mbatch)
-            old_values[start:end] = vals.cpu().numpy()
-            lp_now, _ = actor.evaluate(mbatch, actions[start:end].tolist())
-            err = float((lp_now.cpu().numpy() - old_log_probs[start:end]).__abs__().max())
-            if err > max_lp_err:
-                max_lp_err = err
-    if max_lp_err > RATIO_CHECK_ATOL:
-        raise RuntimeError(f"Macro epoch-0 log-prob mismatch: max |Δlp| = {max_lp_err:.6f} > {RATIO_CHECK_ATOL}")
-
-    mse, r2 = _critic_r2(old_values, returns)
-    advantages = (returns - old_values).astype(np.float32)
-
-    actor.train()
-    critic.train()
-    kls: list[float] = []
-    clip_fracs: list[float] = []
-    entropies: list[float] = []
-    a_gnorms: list[float] = []
-    c_gnorms: list[float] = []
-    a_clips: list[float] = []
-    c_clips: list[float] = []
-
-    for _ in range(cfg.epochs):
-        perm = rng.permutation(n)
-        for start in range(0, n, cfg.minibatch_size):
-            idx = perm[start : start + cfg.minibatch_size]
-            if len(idx) < 2:
-                continue
-            mbatch = pack_macro_inputs([samples[int(i)] for i in idx], device)
-            mb_actions = actions[idx].tolist()
-            old_lp_t = torch.from_numpy(old_log_probs[idx]).to(device)
-            ret_t = torch.from_numpy(returns[idx]).to(device)
-            adv_t = torch.from_numpy(advantages[idx]).to(device)
-            adv_norm = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
-
-            actor_opt.zero_grad(set_to_none=True)
-            new_lp, ent = actor.evaluate(mbatch, mb_actions)
-            log_ratio = new_lp - old_lp_t
-            ratio = log_ratio.exp()
-            surr1 = ratio * adv_norm
-            surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_norm
-            actor_loss = (
-                -torch.minimum(surr1, surr2).mean()
-                - cfg.effective_macro_entropy_coef * ent.mean()
-            )
-            if not torch.isfinite(actor_loss):
-                raise RuntimeError("Non-finite macro actor loss")
-            actor_loss.backward()
-            agn = float(torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.max_grad_norm, error_if_nonfinite=True))
-            actor_opt.step()
-
-            critic_opt.zero_grad(set_to_none=True)
-            pred_v = critic(mbatch)
-            critic_loss = (pred_v - ret_t).square().mean()
-            if not torch.isfinite(critic_loss):
-                raise RuntimeError("Non-finite macro critic loss")
-            critic_loss.backward()
-            cgn = float(torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True))
-            critic_opt.step()
-
-            with torch.no_grad():
-                approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
-                clip_frac = float(((ratio - 1.0).abs() > cfg.clip_eps).float().mean().item())
-            kls.append(approx_kl)
-            clip_fracs.append(clip_frac)
-            entropies.append(float(ent.mean().item()))
-            a_gnorms.append(agn)
-            c_gnorms.append(cgn)
-            a_clips.append(float(agn > cfg.max_grad_norm))
-            c_clips.append(float(cgn > cfg.max_grad_norm))
-
-    critic.eval()
-    post_values = np.empty(n, dtype=np.float32)
-    with torch.no_grad():
-        for start in range(0, n, cfg.eval_batch_size):
-            end = min(n, start + cfg.eval_batch_size)
-            mbatch = pack_macro_inputs(samples[start:end], device)
-            post_values[start:end] = critic(mbatch).cpu().numpy()
-    post_mse, post_r2 = _critic_r2(post_values, returns)
+    if kls_t:
+        a_gn, c_gn = torch.stack(a_gnorms_t), torch.stack(c_gnorms_t)
+        stats = (
+            float(torch.stack(kls_t).mean().item()),
+            float(torch.stack(clip_fracs_t).mean().item()),
+            float(torch.stack(entropies_t).mean().item()),
+            float(a_gn.mean().item()),
+            float(c_gn.mean().item()),
+            float((a_gn > cfg.max_grad_norm).float().mean().item()),
+            float((c_gn > cfg.max_grad_norm).float().mean().item()),
+        )
+    else:
+        stats = (0.0,) * 7
 
     return {
-        "macro/decisions": float(n),
-        "macro/critic_mse": mse,
-        "macro/critic_r2": r2,
-        "macro/critic_mse_post": post_mse,
-        "macro/critic_r2_post": post_r2,
-        "macro/value_mean": float(old_values.mean()),
-        "macro/value_std": float(old_values.std()),
-        "macro/return_mean": float(returns.mean()),
-        "macro/approx_kl": float(np.mean(kls)) if kls else 0.0,
-        "macro/clip_fraction": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
-        "macro/entropy": float(np.mean(entropies)) if entropies else 0.0,
-        "macro/actor_grad_norm": float(np.mean(a_gnorms)) if a_gnorms else 0.0,
-        "macro/critic_grad_norm": float(np.mean(c_gnorms)) if c_gnorms else 0.0,
-        "macro/actor_clip_rate": float(np.mean(a_clips)) if a_clips else 0.0,
-        "macro/critic_clip_rate": float(np.mean(c_clips)) if c_clips else 0.0,
-        "macro/epoch0_max_lp_err": max_lp_err,
+        f"{prefix}/decisions": float(n),
+        f"{prefix}/critic_mse": mse,
+        f"{prefix}/critic_r2": r2,
+        f"{prefix}/critic_mse_post": post_mse,
+        f"{prefix}/critic_r2_post": post_r2,
+        f"{prefix}/value_mean": float(old_values.mean()),
+        f"{prefix}/value_std": float(old_values.std()),
+        f"{prefix}/return_mean": float(returns.mean()),
+        f"{prefix}/approx_kl": stats[0],
+        f"{prefix}/clip_fraction": stats[1],
+        f"{prefix}/entropy": stats[2],
+        f"{prefix}/actor_grad_norm": stats[3],
+        f"{prefix}/critic_grad_norm": stats[4],
+        f"{prefix}/actor_clip_rate": stats[5],
+        f"{prefix}/critic_clip_rate": stats[6],
+        f"{prefix}/epoch0_max_lp_err": max_lp_err,
     }
 
 
 def ppo_update(
-    episodes: list[EpisodeResult],
+    batch: CollectedBatch,
     combat_actor: CombatActor,
     combat_critic: CombatCritic,
     macro_actor: MacroActor,
@@ -331,53 +211,51 @@ def ppo_update(
     device: torch.device,
 ) -> dict[str, float]:
     """Run causal MC return-to-go + PPO updates on all combat and macro steps of a complete batch."""
-    if not episodes or any(ep.total_reward is None for ep in episodes):
+    if not batch.episodes or any(ep.total_reward is None for ep in batch.episodes):
         raise ValueError("Whole-batch quarantine violated: incomplete/errored episode passed to ppo_update")
+    c_full = merge_combat_batches(batch.combat_chunks, device) if batch.combat_chunks else None
+    m_full = merge_macro_batches(batch.macro_chunks, device) if batch.macro_chunks else None
 
-    combat_rets, macro_rets = compute_mc_returns(episodes)
-    c_samples: list[CombatSample] = []
-    c_actions: list[int] = []
-    c_lps: list[float] = []
-    m_samples: list[MacroInput] = []
-    m_actions: list[int] = []
-    m_lps: list[float] = []
-    for ep in episodes:
-        for step in ep.steps:
-            if step.owner == "combat":
-                assert isinstance(step.sample, CombatSample)
-                c_samples.append(step.sample)
-                c_actions.append(step.action)
-                c_lps.append(step.log_prob)
-            else:
-                assert isinstance(step.sample, MacroInput)
-                m_samples.append(step.sample)
-                m_actions.append(step.action)
-                m_lps.append(step.log_prob)
-
-    c_metrics = _update_combat(
-        c_samples,
-        np.asarray(c_actions, dtype=np.int64),
-        np.asarray(c_lps, dtype=np.float32),
-        np.asarray(combat_rets, dtype=np.float32),
-        combat_actor,
-        combat_critic,
-        combat_actor_opt,
-        combat_critic_opt,
-        cfg,
-        rng,
-        device,
+    c_metrics = (
+        _update_domain(
+            "combat",
+            c_full,
+            batch.combat_actions,
+            batch.combat_log_probs,
+            batch.combat_returns,
+            combat_actor,
+            combat_critic,
+            combat_actor_opt,
+            combat_critic_opt,
+            lambda b, a, chk: combat_actor.evaluate(b, a, check_finite=chk),
+            lambda b, chk: combat_critic(b, check_finite=chk),
+            cfg.entropy_coef,
+            cfg,
+            rng,
+            device,
+        )
+        if c_full is not None
+        else {"combat/decisions": 0.0}
     )
-    m_metrics = _update_macro(
-        m_samples,
-        np.asarray(m_actions, dtype=np.int64),
-        np.asarray(m_lps, dtype=np.float32),
-        np.asarray(macro_rets, dtype=np.float32),
-        macro_actor,
-        macro_critic,
-        macro_actor_opt,
-        macro_critic_opt,
-        cfg,
-        rng,
-        device,
+    m_metrics = (
+        _update_domain(
+            "macro",
+            m_full,
+            batch.macro_actions,
+            batch.macro_log_probs,
+            batch.macro_returns,
+            macro_actor,
+            macro_critic,
+            macro_actor_opt,
+            macro_critic_opt,
+            lambda b, a, chk: macro_actor.evaluate(b, a, check_valid=chk, check_finite=chk),
+            lambda b, chk: macro_critic(b, check_finite=chk),
+            cfg.effective_macro_entropy_coef,
+            cfg,
+            rng,
+            device,
+        )
+        if m_full is not None
+        else {"macro/decisions": 0.0}
     )
     return {**c_metrics, **m_metrics}

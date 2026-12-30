@@ -5,8 +5,16 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from combat_encoder import CombatActionEncoder, CombatTransformer, NumericBatch
+from combat_encoder import CombatActionEncoder, CombatBatch, CombatTransformer
 from macro_encoder import MACRO_NUMBERS, MACRO_VOCABULARY, MacroBatch
+
+
+def _sample_categorical_inverse_cdf(probs: Tensor, uniforms: Tensor) -> Tensor:
+    """Exact vectorized per-row categorical sampling from uniform draws in [0, 1)."""
+    cdf = probs.cumsum(dim=-1)
+    cdf = cdf / cdf[:, -1:].clamp_min(1e-12)
+    u = uniforms.clamp(min=0.0, max=1.0 - 1e-7).unsqueeze(-1)
+    return (cdf <= u).sum(dim=-1).clamp(max=probs.shape[-1] - 1)
 
 
 class CombatActor(nn.Module):
@@ -20,65 +28,44 @@ class CombatActor(nn.Module):
         nn.init.zeros_(self.policy_query.weight)
         nn.init.zeros_(self.policy_query.bias)
 
-    def logits(
-        self,
-        batch: NumericBatch,
-        candidates: np.ndarray,
-        run_contexts: np.ndarray,
-        eligibility: np.ndarray | None = None,
-    ) -> tuple[Tensor, Tensor]:
-        state, features = self.backbone(batch, run_contexts)
-        query = self.policy_query(state)
-        action_vecs, valid = self.action_encoder(candidates, features)
-        raw = torch.bmm(action_vecs, query.unsqueeze(-1)).squeeze(-1)
-        if not torch.isfinite(raw).all():
+    def logits(self, batch: CombatBatch[Tensor], *, check_finite: bool = True) -> tuple[Tensor, Tensor]:
+        state, features = self.backbone(batch)
+        action_vecs, valid = self.action_encoder(batch, features)
+        raw = torch.bmm(action_vecs, self.policy_query(state).unsqueeze(-1)).squeeze(-1)
+        if check_finite and not bool(torch.isfinite(raw).all().item()):
             raise ValueError("Non-finite raw combat logits")
-        if eligibility is not None:
-            valid = valid & torch.from_numpy(eligibility).to(valid.device)
         return raw.masked_fill(~valid, -torch.inf), valid
 
     def act(
         self,
-        batch: NumericBatch,
-        candidates: np.ndarray,
-        run_contexts: np.ndarray,
-        eligibility: np.ndarray | None = None,
+        batch: CombatBatch[Tensor],
         *,
         greedy: bool = False,
-        generators: list[torch.Generator] | None = None,
+        uniforms: np.ndarray | None = None,
     ) -> tuple[list[int], list[float]]:
-        masked_logits, valid = self.logits(batch, candidates, run_contexts, eligibility)
+        masked_logits, valid = self.logits(batch, check_finite=True)
         log_probs = F.log_softmax(masked_logits, dim=-1)
-        probs = log_probs.exp()
-        choices: list[int] = []
-        chosen_lps: list[float] = []
-        for i in range(masked_logits.shape[0]):
-            if greedy:
-                idx = int(masked_logits[i].argmax().item())
-            else:
-                gen = generators[i] if generators is not None else None
-                idx = int(torch.multinomial(probs[i], 1, generator=gen).item())
-            if not bool(valid[i, idx].item()):
-                raise ValueError("Sampled ineligible combat action")
-            choices.append(idx)
-            chosen_lps.append(float(log_probs[i, idx].item()))
-        return choices, chosen_lps
+        probs = torch.where(valid, log_probs.exp(), torch.zeros_like(log_probs))
+        if greedy:
+            idx_t = masked_logits.argmax(dim=-1)
+        elif uniforms is not None:
+            idx_t = _sample_categorical_inverse_cdf(
+                probs, torch.from_numpy(uniforms).to(device=masked_logits.device, dtype=probs.dtype)
+            )
+        else:
+            idx_t = torch.multinomial(probs, 1).squeeze(-1)
+        if not bool(valid.gather(1, idx_t.unsqueeze(1)).all().item()):
+            raise ValueError("Sampled ineligible combat action")
+        chosen_lp = log_probs.gather(1, idx_t.unsqueeze(1)).squeeze(1)
+        return idx_t.cpu().tolist(), chosen_lp.cpu().tolist()
 
-    def evaluate(
-        self,
-        batch: NumericBatch,
-        candidates: np.ndarray,
-        run_contexts: np.ndarray,
-        actions: Tensor,
-        eligibility: np.ndarray | None = None,
-    ) -> tuple[Tensor, Tensor]:
-        masked_logits, valid = self.logits(batch, candidates, run_contexts, eligibility)
+    def evaluate(self, batch: CombatBatch[Tensor], actions: Tensor, *, check_finite: bool = True) -> tuple[Tensor, Tensor]:
+        masked_logits, valid = self.logits(batch, check_finite=check_finite)
         log_probs = F.log_softmax(masked_logits, dim=-1)
-        probs = log_probs.exp()
+        probs = torch.where(valid, log_probs.exp(), torch.zeros_like(log_probs))
         chosen_lp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
         safe_lp = torch.where(valid, log_probs, torch.zeros_like(log_probs))
-        entropy = -(probs * safe_lp).sum(dim=-1)
-        return chosen_lp, entropy
+        return chosen_lp, -(probs * safe_lp).sum(dim=-1)
 
 
 class CombatCritic(nn.Module):
@@ -91,10 +78,10 @@ class CombatCritic(nn.Module):
         nn.init.zeros_(self.value_head.weight)
         nn.init.zeros_(self.value_head.bias)
 
-    def forward(self, batch: NumericBatch, run_contexts: np.ndarray) -> Tensor:
-        state, _ = self.backbone(batch, run_contexts)
+    def forward(self, batch: CombatBatch[Tensor], *, check_finite: bool = True) -> Tensor:
+        state, _ = self.backbone(batch)
         values = self.value_head(state).squeeze(-1)
-        if not torch.isfinite(values).all():
+        if check_finite and not bool(torch.isfinite(values).all().item()):
             raise ValueError("Non-finite combat critic values")
         return values
 
@@ -105,19 +92,20 @@ class _MacroBackbone(nn.Module):
         self.embedding = nn.Embedding(MACRO_VOCABULARY, width, padding_idx=0)
         self.numbers = nn.Linear(MACRO_NUMBERS, width)
         layer = nn.TransformerEncoderLayer(
-            d_model=width,
-            nhead=heads,
-            dim_feedforward=4 * width,
-            dropout=0.0,
-            norm_first=True,
-            batch_first=True,
+            d_model=width, nhead=heads, dim_feedforward=4 * width, dropout=0.0, norm_first=True, batch_first=True
         )
         self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(width)
+        object.__setattr__(self, "_encoder_fn", self.encoder)
 
-    def forward(self, batch: MacroBatch) -> Tensor:
+    def compile_encoder(self) -> None:
+        """Compile transformer encoder without altering module state_dict keys."""
+        object.__setattr__(self, "_encoder_fn", torch.compile(self.encoder, dynamic=True))
+
+    def forward(self, batch: MacroBatch[Tensor]) -> Tensor:
         tokens = self.embedding(batch.ids).sum(dim=2) + self.numbers(batch.numbers)
-        return self.norm(self.encoder(tokens, src_key_padding_mask=batch.padding))
+        encoder_fn = object.__getattribute__(self, "_encoder_fn")
+        return self.norm(encoder_fn(tokens, src_key_padding_mask=batch.padding))
 
 
 class MacroActor(nn.Module):
@@ -132,145 +120,88 @@ class MacroActor(nn.Module):
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
 
-    def _row_distribution(
-        self,
-        h_c: Tensor,
-        z_c: Tensor,
-        eligibility: tuple[bool, ...],
-        smith_indices: tuple[int, ...],
-    ) -> tuple[Tensor, Tensor, tuple[int, ...], tuple[int, ...], Tensor | None]:
-        """Return (log_p_family, entropy_family, other_indices, smith_indices, log_p_card_or_None).
-
-        For non-campfire screens (no eligible rest_smith), family == eligible candidates directly.
-        For campfire screens with eligible rest_smith, family == [other eligible..., SMITH_FAMILY].
-        Entropy is strictly family-level H(family) so multi-card smithing gets zero cardinality bias.
-        """
-        if not torch.isfinite(z_c).all():
-            raise ValueError("Non-finite raw macro logits")
-        device = z_c.device
-        if not smith_indices:
-            allowed = [j for j, ok in enumerate(eligibility) if ok]
-            if not allowed:
-                raise ValueError("No eligible macro candidates")
-            fam_logits = z_c[torch.tensor(allowed, dtype=torch.long, device=device)]
-            log_p_fam = F.log_softmax(fam_logits, dim=0)
-            p_fam = log_p_fam.exp()
-            entropy = -(p_fam * log_p_fam).sum()
-            return log_p_fam, entropy, tuple(allowed), (), None
-
-        smith_set = set(smith_indices)
-        other_idx = tuple(j for j, ok in enumerate(eligibility) if ok and j not in smith_set)
-        smith_t = torch.tensor(smith_indices, dtype=torch.long, device=device)
-        h_smith_cards = h_c.index_select(0, smith_t)
-        card_logits = self.smith_card_head(h_smith_cards).squeeze(-1)
-        if not torch.isfinite(card_logits).all():
-            raise ValueError("Non-finite smith card logits")
-        log_p_card = F.log_softmax(card_logits, dim=0)
-        p_card = log_p_card.exp()
-        h_smith_pool = (p_card.unsqueeze(-1) * h_smith_cards).sum(dim=0, keepdim=True)
-        z_smith = self.policy_head(h_smith_pool).squeeze(-1)  # [1]
-
-        if other_idx:
-            other_t = torch.tensor(other_idx, dtype=torch.long, device=device)
-            fam_logits = torch.cat((z_c.index_select(0, other_t), z_smith), dim=0)
-            log_p_fam = F.log_softmax(fam_logits, dim=0)
-            p_fam = log_p_fam.exp()
-            entropy = -(p_fam * log_p_fam).sum()
-        else:
-            log_p_fam = z_c.new_zeros((1,))
-            entropy = z_c.new_zeros(())
-        return log_p_fam, entropy, other_idx, smith_indices, log_p_card
-
-    def full_action_probs(self, batch: MacroBatch) -> list[Tensor]:
-        """Exact native-action probability vector per row (for unit tests and diagnostics)."""
+    def _batched_distribution(
+        self, batch: MacroBatch[Tensor], *, check_finite: bool = True
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         hidden = self.backbone(batch)
-        all_z = self.policy_head(hidden).squeeze(-1)
-        out: list[Tensor] = []
-        for i in range(len(batch.lengths)):
-            start, count = batch.cand_starts[i], batch.lengths[i]
-            h_c = hidden[i, start : start + count]
-            z_c = all_z[i, start : start + count]
-            log_p_fam, _, other_idx, smith_idx, log_p_card = self._row_distribution(
-                h_c, z_c, batch.eligibilities[i], batch.smith_indices[i]
-            )
-            probs = z_c.new_zeros((count,))
-            p_fam = log_p_fam.exp()
-            for pos, cand_i in enumerate(other_idx):
-                probs[cand_i] = p_fam[pos]
-            if smith_idx:
-                assert log_p_card is not None
-                p_smith = p_fam[-1]
-                p_card = log_p_card.exp()
-                for pos, cand_i in enumerate(smith_idx):
-                    probs[cand_i] = p_smith * p_card[pos]
-            out.append(probs)
-        return out
+        h_c = hidden.gather(1, batch.cand_pos.unsqueeze(-1).expand(-1, -1, hidden.shape[-1]))
+        z_c = self.policy_head(h_c).squeeze(-1)
+        card_logits = self.smith_card_head(h_c).squeeze(-1)
+        if check_finite and not bool((torch.isfinite(z_c).all() & torch.isfinite(card_logits).all()).item()):
+            raise ValueError("Non-finite raw macro logits")
+
+        zeros_c = torch.zeros_like(card_logits)
+        log_p_card = F.log_softmax(card_logits.masked_fill(~batch.safe_smith_mask, -torch.inf), dim=-1)
+        safe_log_p_card = torch.where(batch.smith_mask, log_p_card, zeros_c)
+        p_card = torch.where(batch.smith_mask, log_p_card.exp(), zeros_c)
+
+        z_smith = self.policy_head(torch.bmm(p_card.unsqueeze(1), h_c)).squeeze(-1)
+        fam_logits = torch.cat((z_c, z_smith), dim=1)
+        fam_valid = torch.cat((batch.other_mask, batch.has_smith.unsqueeze(1)), dim=1)
+        log_p_fam = F.log_softmax(fam_logits.masked_fill(~fam_valid, -torch.inf), dim=-1)
+        zeros_f = torch.zeros_like(log_p_fam)
+        safe_log_p_fam = torch.where(fam_valid, log_p_fam, zeros_f)
+        p_fam = torch.where(fam_valid, log_p_fam.exp(), zeros_f)
+        entropy = -(p_fam * safe_log_p_fam).sum(dim=-1)
+        return log_p_fam, safe_log_p_fam, p_fam, entropy, log_p_card, safe_log_p_card
+
+    def full_action_probs(self, batch: MacroBatch[Tensor]) -> list[Tensor]:
+        _, _, p_fam, _, log_p_card, _ = self._batched_distribution(batch, check_finite=True)
+        p_card = torch.where(batch.smith_mask, log_p_card.exp(), torch.zeros_like(log_p_card))
+        native_probs = torch.where(batch.smith_mask, p_fam[:, -1:] * p_card, p_fam[:, :-1])
+        return [native_probs[i, : int(c)] for i, c in enumerate(batch.cand_lengths)]
 
     def act(
         self,
-        batch: MacroBatch,
+        batch: MacroBatch[Tensor],
         *,
         greedy: bool = False,
-        generators: list[torch.Generator] | None = None,
+        uniforms: np.ndarray | None = None,
     ) -> tuple[list[int], list[float], list[float | None]]:
-        hidden = self.backbone(batch)
-        all_z = self.policy_head(hidden).squeeze(-1)
-        choices: list[int] = []
-        chosen_lps: list[float] = []
-        p_smiths: list[float | None] = []
-        for i in range(len(batch.lengths)):
-            start, count = batch.cand_starts[i], batch.lengths[i]
-            h_c = hidden[i, start : start + count]
-            z_c = all_z[i, start : start + count]
-            log_p_fam, _, other_idx, smith_idx, log_p_card = self._row_distribution(
-                h_c, z_c, batch.eligibilities[i], batch.smith_indices[i]
-            )
-            p_smiths.append(float(log_p_fam[-1].exp().item()) if smith_idx else None)
-            gen = generators[i] if generators is not None else None
-            if greedy:
-                fam_choice = int(log_p_fam.argmax().item())
-            else:
-                fam_choice = int(torch.multinomial(log_p_fam.exp(), 1, generator=gen).item())
+        log_p_fam, safe_log_p_fam, p_fam, _, log_p_card, safe_log_p_card = self._batched_distribution(
+            batch, check_finite=True
+        )
+        max_c = batch.cand_pos.shape[1]
+        p_card_safe = torch.where(batch.safe_smith_mask, log_p_card.exp(), torch.zeros_like(log_p_card))
+        if greedy:
+            fam_choice, card_choice = log_p_fam.argmax(dim=-1), log_p_card.argmax(dim=-1)
+        elif uniforms is not None:
+            u_t = torch.from_numpy(uniforms).to(device=log_p_fam.device, dtype=p_fam.dtype)
+            fam_choice = _sample_categorical_inverse_cdf(p_fam, u_t[:, 0])
+            card_choice = _sample_categorical_inverse_cdf(p_card_safe, u_t[:, 1])
+        else:
+            fam_choice = torch.multinomial(p_fam, 1).squeeze(-1)
+            card_choice = torch.multinomial(p_card_safe, 1).squeeze(-1)
 
-            if smith_idx and fam_choice == len(other_idx):
-                assert log_p_card is not None
-                if greedy:
-                    card_pos = int(log_p_card.argmax().item())
-                else:
-                    card_pos = int(torch.multinomial(log_p_card.exp(), 1, generator=gen).item())
-                native_choice = smith_idx[card_pos]
-                lp = float((log_p_fam[-1] + log_p_card[card_pos]).item())
-            else:
-                native_choice = other_idx[fam_choice]
-                lp = float(log_p_fam[fam_choice].item())
-            choices.append(native_choice)
-            chosen_lps.append(lp)
-        return choices, chosen_lps, p_smiths
+        is_smith = batch.has_smith & (fam_choice == max_c)
+        native_choice = torch.where(is_smith, card_choice, fam_choice)
+        other_lp = safe_log_p_fam.gather(1, fam_choice.clamp(max=max_c - 1).unsqueeze(1)).squeeze(1)
+        smith_lp = safe_log_p_fam[:, -1] + safe_log_p_card.gather(1, card_choice.unsqueeze(1)).squeeze(1)
+        chosen_lp = torch.where(is_smith, smith_lp, other_lp)
 
-    def evaluate(self, batch: MacroBatch, actions: list[int]) -> tuple[Tensor, Tensor]:
-        hidden = self.backbone(batch)
-        all_z = self.policy_head(hidden).squeeze(-1)
-        lps: list[Tensor] = []
-        ents: list[Tensor] = []
-        for i, chosen in enumerate(actions):
-            start, count = batch.cand_starts[i], batch.lengths[i]
-            h_c = hidden[i, start : start + count]
-            z_c = all_z[i, start : start + count]
-            log_p_fam, entropy, other_idx, smith_idx, log_p_card = self._row_distribution(
-                h_c, z_c, batch.eligibilities[i], batch.smith_indices[i]
-            )
-            if smith_idx and chosen in smith_idx:
-                assert log_p_card is not None
-                card_pos = smith_idx.index(chosen)
-                lp = log_p_fam[-1] + log_p_card[card_pos]
-            elif chosen in other_idx:
-                fam_pos = other_idx.index(chosen)
-                lp = log_p_fam[fam_pos]
-            else:
-                raise ValueError(f"Chosen macro action {chosen} is ineligible")
-            lps.append(lp)
-            ents.append(entropy)
-        return torch.stack(lps), torch.stack(ents)
+        p_smiths = [
+            float(ps) if hs else None
+            for ps, hs in zip(p_fam[:, -1].cpu().tolist(), batch.has_smith.cpu().tolist(), strict=True)
+        ]
+        return native_choice.cpu().tolist(), chosen_lp.cpu().tolist(), p_smiths
+
+    def evaluate(
+        self,
+        batch: MacroBatch[Tensor],
+        actions: list[int] | Tensor,
+        *,
+        check_valid: bool = True,
+        check_finite: bool = True,
+    ) -> tuple[Tensor, Tensor]:
+        _, safe_log_p_fam, _, entropy, _, safe_log_p_card = self._batched_distribution(batch, check_finite=check_finite)
+        act_t = actions if isinstance(actions, Tensor) else torch.tensor(actions, dtype=torch.long, device=safe_log_p_fam.device)
+        idx = act_t.unsqueeze(1)
+        is_smith = batch.smith_mask.gather(1, idx).squeeze(1)
+        if check_valid and not bool((is_smith | batch.other_mask.gather(1, idx).squeeze(1)).all().item()):
+            raise ValueError("Chosen macro action is ineligible")
+        other_lp = safe_log_p_fam.gather(1, idx).squeeze(1)
+        smith_lp = safe_log_p_fam[:, -1] + safe_log_p_card.gather(1, idx).squeeze(1)
+        return torch.where(is_smith, smith_lp, other_lp), entropy
 
 
 class MacroCritic(nn.Module):
@@ -283,9 +214,8 @@ class MacroCritic(nn.Module):
         nn.init.zeros_(self.value_head.weight)
         nn.init.zeros_(self.value_head.bias)
 
-    def forward(self, batch: MacroBatch) -> Tensor:
-        hidden = self.backbone(batch)
-        values = self.value_head(hidden[:, 0]).squeeze(-1)
-        if not torch.isfinite(values).all():
+    def forward(self, batch: MacroBatch[Tensor], *, check_finite: bool = True) -> Tensor:
+        values = self.value_head(self.backbone(batch)[:, 0]).squeeze(-1)
+        if check_finite and not bool(torch.isfinite(values).all().item()):
             raise ValueError("Non-finite macro critic values")
         return values

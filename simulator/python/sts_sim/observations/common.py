@@ -123,17 +123,21 @@ class RunContext:
     map: MapScreen | None = None
 
 
+_OUTCOME_VALUES = get_args(RunOutcome)
+_BOSS_VALUES = get_args(BossEncounter)
+
+
 def decode_run_context(value: object, path: str, previous: _Previous = None) -> RunContext:
     """``previous`` (payload, context) lets unchanged map/deck/relics/potions be shared."""
     data = _exact(value, path, RunContext)
     return RunContext(
         ascension=_int(data["ascension"], f"{path}.ascension"),
-        outcome=_literal(data["outcome"], f"{path}.outcome", get_args(RunOutcome)),
+        outcome=_literal(data["outcome"], f"{path}.outcome", _OUTCOME_VALUES),
         act=_int(data["act"], f"{path}.act"),
         act_boss=(
             None
             if data["act_boss"] is None
-            else _literal(data["act_boss"], f"{path}.act_boss", get_args(BossEncounter))
+            else _literal(data["act_boss"], f"{path}.act_boss", _BOSS_VALUES)
         ),
         final_act_available=_bool(data["final_act_available"], f"{path}.final_act_available"),
         keys=decode_run_keys(data["keys"], f"{path}.keys"),
@@ -171,13 +175,16 @@ def decode_card(value: object, path: str) -> Card:
     key = _record_key(value)
     if key is None:
         return _decode_card(value, path)
-    return _cached_card(key, path)
+    try:
+        return _cached_card(key)
+    except (TypeError, ValueError):
+        return _decode_card(value, path)
 
 
 @lru_cache(maxsize=4096)
-def _cached_card(key: _RecordKey, path: str) -> Card:
+def _cached_card(key: _RecordKey) -> Card:
     # Only immutable public records are interned; no native handles or revisions.
-    return _decode_card(_record_mapping(key), path)
+    return _decode_card(_record_mapping(key), "card")
 
 
 def _decode_card(value: object, path: str) -> Card:

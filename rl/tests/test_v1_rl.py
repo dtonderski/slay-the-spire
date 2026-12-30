@@ -11,12 +11,21 @@ from sts_sim import State
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from collector import BehaviorCounts, EpisodeResult, StepRecord, collect_act1_episodes
+from collector import (
+    BehaviorCounts,
+    EpisodeResult,
+    RolloutWorkerPool,
+    StepRecord,
+    collect_episodes,
+    compute_mc_returns,
+)
 from combat_encoder import (
+    CombatRowRef,
     RUN_CONTEXT_DIM,
     NumericBatch,
-    pack_combat_samples,
-    slice_combat_batch,
+    build_combat_batch,
+    collate_combat_refs_host,
+    merge_combat_batches,
 )
 from macro_encoder import (
     IDS,
@@ -25,8 +34,8 @@ from macro_encoder import (
     PolicyAction,
     pack_macro_inputs,
 )
-from models import CombatActor, CombatCritic, MacroActor, MacroCritic
-from ppo import PPOConfig, compute_mc_returns, ppo_update
+from models import CombatActor, CombatCritic, MacroActor, MacroCritic, _sample_categorical_inverse_cdf
+from ppo import PPOConfig, ppo_update
 
 
 def _make_campfire_input(n_smith: int = 15, n_other: int = 2) -> MacroInput:
@@ -202,8 +211,8 @@ class TestV1Correctness(unittest.TestCase):
         with self.assertRaises(ValueError):
             compute_mc_returns([ep, bad_ep])
 
-    def test_combat_slice_pack_shuffle_equivalence(self) -> None:
-        """Slicing real simulator NumericBatch and re-packing in reversed order matches direct forward."""
+    def test_combat_batch_collate_shuffle_equivalence(self) -> None:
+        """Collating real simulator CombatBatch rows in reversed order matches direct forward."""
         states = []
         for s in ("101", "102", "103"):
             st = State.new(s, ascension=0, final_act=False)
@@ -215,13 +224,14 @@ class TestV1Correctness(unittest.TestCase):
 
         raw_batch = NumericBatch(State.numeric_decisions(states))
         decs = [st.decision() for st in states]
-        ctxs = [np.full(RUN_CONTEXT_DIM, 0.1 * (i + 1), dtype=np.float32) for i in range(len(states))]
-        samples, _ = slice_combat_batch(
+        ctxs = np.stack([np.full(RUN_CONTEXT_DIM, 0.1 * (i + 1), dtype=np.float32) for i in range(len(states))])
+        host_batch, _ = build_combat_batch(
             raw_batch,
+            ctxs,
             [d.revision for d in decs],
             [len(d.actions) for d in decs],
-            ctxs,
         )
+        refs = [CombatRowRef(host_batch, i) for i in range(len(states))]
 
         torch.manual_seed(123)
         actor = CombatActor(width=32, layers=1, heads=4)
@@ -232,20 +242,242 @@ class TestV1Correctness(unittest.TestCase):
         actor.eval()
         critic.eval()
 
-        b_fwd, c_fwd, x_fwd, e_fwd = pack_combat_samples(samples)
-        b_rev, c_rev, x_rev, e_rev = pack_combat_samples(list(reversed(samples)))
+        dev = torch.device("cpu")
+        t_fwd = collate_combat_refs_host(refs).to_device(dev)
+        t_rev = collate_combat_refs_host(list(reversed(refs))).to_device(dev)
         with torch.no_grad():
-            l_fwd, v_fwd = actor.logits(b_fwd, c_fwd, x_fwd, e_fwd)
-            l_rev, v_rev = actor.logits(b_rev, c_rev, x_rev, e_rev)
-            val_fwd = critic(b_fwd, x_fwd)
-            val_rev = critic(b_rev, x_rev)
+            l_fwd, v_fwd = actor.logits(t_fwd)
+            l_rev, v_rev = actor.logits(t_rev)
+            val_fwd = critic(t_fwd)
+            val_rev = critic(t_rev)
 
-        for i in range(len(samples)):
-            j = len(samples) - 1 - i
+        for i in range(len(refs)):
+            j = len(refs) - 1 - i
             n = int(v_fwd[i].sum().item())
             self.assertEqual(n, int(v_rev[j].sum().item()))
             self.assertTrue(torch.allclose(l_fwd[i, :n], l_rev[j, :n], atol=1e-5))
             self.assertAlmostEqual(float(val_fwd[i]), float(val_rev[j]), places=5)
+
+    def test_stasis_merge_pads_to_max_enemy_width(self) -> None:
+        """Merging a Stasis chunk (width 3) with a wider non-Stasis chunk (width 7) aligns Stasis to enemy width."""
+        from dataclasses import replace
+
+        st = State.new("101", ascension=0, final_act=False)
+        dec = st.decision()
+        while dec.observation.kind != "combat":
+            dec = st.step(dec.actions[0])
+        base, _ = build_combat_batch(
+            NumericBatch(State.numeric_decisions([st])),
+            np.zeros((1, RUN_CONTEXT_DIM), dtype=np.float32),
+            [dec.revision],
+            [len(dec.actions)],
+        )
+
+        def _with_enemy_width(b, width: int, *, with_stasis: bool):
+            e_ids = np.zeros((1, width), dtype=np.int64)
+            e_state = np.zeros((1, width, b.e_state.shape[2]), dtype=np.float32)
+            e_valid = np.ones((1, width), dtype=np.bool_)
+            w0 = min(width, b.e_ids.shape[1])
+            e_ids[:, :w0] = b.e_ids[:, :w0]
+            e_state[:, :w0] = b.e_state[:, :w0]
+            st_w = width if with_stasis else 0
+            st_ids = np.zeros((1, st_w), dtype=np.int64)
+            st_state = np.zeros((1, st_w, b.stasis_state.shape[2]), dtype=np.float32)
+            st_valid = np.zeros((1, st_w), dtype=np.bool_)
+            if with_stasis:
+                st_ids[0, 1] = 1
+                st_state[0, 1, 0] = 1.0
+                st_valid[0, 1] = True
+            lens = dict(b.lens)
+            lens["e"] = np.array([width], dtype=np.int64)
+            lens["total"] = lens["total"] - b.lens["e"] + lens["e"]
+            return replace(
+                b,
+                e_ids=e_ids,
+                e_state=e_state,
+                e_valid=e_valid,
+                stasis_ids=st_ids,
+                stasis_state=st_state,
+                stasis_valid=st_valid,
+                lens=lens,
+                has_stasis=with_stasis,
+            )
+
+        chunk_stasis = _with_enemy_width(base, 3, with_stasis=True)
+        chunk_wide = _with_enemy_width(base, 7, with_stasis=False)
+
+        torch.manual_seed(55)
+        actor = CombatActor(width=32, layers=1, heads=4).eval()
+        critic = CombatCritic(width=32, layers=1, heads=4).eval()
+        with torch.no_grad():
+            actor.policy_query.weight.normal_(0, 0.2)
+            critic.value_head.weight.normal_(0, 0.2)
+            dev = torch.device("cpu")
+            solo_s_l, solo_s_v = actor.logits(chunk_stasis.to_device(dev))
+            solo_w_l, solo_w_v = actor.logits(chunk_wide.to_device(dev))
+            solo_s_val = critic(chunk_stasis.to_device(dev))
+            solo_w_val = critic(chunk_wide.to_device(dev))
+
+            for merged in (
+                collate_combat_refs_host([CombatRowRef(chunk_stasis, 0), CombatRowRef(chunk_wide, 0)]).to_device(dev),
+                merge_combat_batches([chunk_stasis, chunk_wide], dev),
+            ):
+                self.assertTrue(merged.has_stasis)
+                self.assertEqual(merged.e_ids.shape[1], 7)
+                self.assertEqual(merged.stasis_ids.shape[1], 7)
+                self.assertEqual(merged.stasis_state.shape[1], 7)
+                self.assertEqual(merged.stasis_valid.shape[1], 7)
+                m_l, m_v = actor.logits(merged)
+                m_val = critic(merged)
+                ns = int(solo_s_v[0].sum().item())
+                nw = int(solo_w_v[0].sum().item())
+                self.assertTrue(torch.allclose(m_l[0, :ns], solo_s_l[0, :ns], atol=1e-5))
+                self.assertTrue(torch.allclose(m_l[1, :nw], solo_w_l[0, :nw], atol=1e-5))
+                self.assertAlmostEqual(float(m_val[0]), float(solo_s_val[0]), places=5)
+                self.assertAlmostEqual(float(m_val[1]), float(solo_w_val[0]), places=5)
+
+                # Sub-selecting the 3-enemy row trims both e_* and stasis_* cleanly to width 3
+                sub = merged.index_select(np.array([0], dtype=np.int64), torch.tensor([0], dtype=torch.long))
+                self.assertEqual(sub.e_ids.shape[1], 3)
+                self.assertEqual(sub.stasis_ids.shape[1], 3)
+                sub_l, _ = actor.logits(sub)
+                self.assertTrue(torch.allclose(sub_l[0, :ns], solo_s_l[0, :ns], atol=1e-5))
+
+    def test_vectorized_macro_matches_reference_forward_and_grads(self) -> None:
+        """Vectorized MacroActor matches a per-row scalar reference in forward and gradients."""
+        torch.manual_seed(11)
+        actor = MacroActor(width=32, layers=1, heads=4)
+        with torch.no_grad():
+            actor.policy_head.weight.normal_(0, 0.5)
+            actor.policy_head.bias.normal_(0, 0.2)
+            actor.smith_card_head.weight.normal_(0, 0.5)
+            actor.smith_card_head.bias.normal_(0, 0.2)
+
+        def _non_smith_input(n_cand: int) -> MacroInput:
+            ids = np.zeros((2 + n_cand, IDS), dtype=np.int64)
+            ids[0, 0] = 1
+            ids[1, 0] = 2
+            for j in range(n_cand):
+                ids[2 + j, 0] = 50 + j
+            nums = np.zeros((2 + n_cand, MACRO_NUMBERS), dtype=np.float32)
+            nums[:, 0] = np.linspace(0.1, 0.9, 2 + n_cand, dtype=np.float32)
+            elig = tuple(j != 1 for j in range(n_cand))
+            return MacroInput(ids=ids, numbers=nums, count=n_cand, eligibility=elig, smith_indices=())
+
+        inputs = [
+            _non_smith_input(4),
+            _make_campfire_input(n_smith=6, n_other=2),
+            _make_campfire_input(n_smith=4, n_other=0),
+        ]
+        actions = [2, 5, 1]
+        batch = pack_macro_inputs(inputs, torch.device("cpu"))
+
+        actor.zero_grad()
+        lp_vec, ent_vec = actor.evaluate(batch, actions)
+        (-lp_vec.sum() - 0.03 * ent_vec.sum()).backward()
+        vec_grads = {n: p.grad.detach().clone() for n, p in actor.named_parameters() if p.grad is not None}
+
+        # Scalar per-row reference
+        actor.zero_grad()
+        hidden = actor.backbone(batch)
+        ref_lps, ref_ents = [], []
+        for i, inp in enumerate(inputs):
+            start = inp.ids.shape[0] - inp.count
+            h_c = hidden[i, start : start + inp.count]
+            smith_set = set(inp.smith_indices)
+            other_idx = [j for j, ok in enumerate(inp.eligibility) if ok and j not in smith_set]
+            smith_idx = [j for j in inp.smith_indices if inp.eligibility[j]]
+            z_other = [actor.policy_head(h_c[j]).squeeze(-1) for j in other_idx]
+            if smith_idx:
+                h_s = h_c[smith_idx]
+                log_p_card = torch.log_softmax(actor.smith_card_head(h_s).squeeze(-1), dim=-1)
+                p_card = log_p_card.exp()
+                z_smith = actor.policy_head((p_card.unsqueeze(-1) * h_s).sum(dim=0)).squeeze(-1)
+                fam_logits = torch.stack(z_other + [z_smith])
+            else:
+                log_p_card = None
+                fam_logits = torch.stack(z_other)
+            log_p_fam = torch.log_softmax(fam_logits, dim=-1)
+            p_fam = log_p_fam.exp()
+            ref_ents.append(-(p_fam * log_p_fam).sum())
+            act = actions[i]
+            if act in smith_set:
+                assert log_p_card is not None
+                ref_lps.append(log_p_fam[-1] + log_p_card[smith_idx.index(act)])
+            else:
+                ref_lps.append(log_p_fam[other_idx.index(act)])
+        ref_lp_t, ref_ent_t = torch.stack(ref_lps), torch.stack(ref_ents)
+        (-ref_lp_t.sum() - 0.03 * ref_ent_t.sum()).backward()
+
+        self.assertTrue(torch.allclose(lp_vec.detach(), ref_lp_t.detach(), atol=1e-5))
+        self.assertTrue(torch.allclose(ent_vec.detach(), ref_ent_t.detach(), atol=1e-5))
+        for n, p in actor.named_parameters():
+            g_ref = p.grad if p.grad is not None else torch.zeros_like(p)
+            g_vec = vec_grads.get(n, torch.zeros_like(p))
+            self.assertTrue(torch.allclose(g_vec, g_ref, atol=1e-5), f"Grad mismatch in {n}")
+
+    def test_inverse_cdf_sampler_edge_cases(self) -> None:
+        probs = torch.tensor(
+            [
+                [0.0, 0.25, 0.0, 0.75, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0, 0.0],
+            ],
+            dtype=torch.float32,
+        )
+        for u_val, expected in (
+            (0.0, [1, 2, 0]),
+            (0.249999, [1, 2, 0]),
+            (0.250001, [3, 2, 0]),
+            (0.500001, [3, 2, 1]),
+            (1.0 - 1e-7, [3, 2, 1]),
+            (1.0, [3, 2, 1]),
+        ):
+            idx = _sample_categorical_inverse_cdf(probs, torch.full((3,), u_val))
+            self.assertEqual(idx.tolist(), expected, f"Failed for u={u_val}")
+
+    def test_compile_encoder_preserves_state_dict_keys(self) -> None:
+        ca = CombatActor(width=16, layers=1, heads=2)
+        ma = MacroActor(width=16, layers=1, heads=2)
+        ca_keys = list(ca.state_dict().keys())
+        ma_keys = list(ma.state_dict().keys())
+        ca.backbone.compile_encoder()
+        ma.backbone.compile_encoder()
+        self.assertEqual(list(ca.state_dict().keys()), ca_keys)
+        self.assertEqual(list(ma.state_dict().keys()), ma_keys)
+
+    def test_worker_pool_determinism_and_ppo_step(self) -> None:
+        torch.manual_seed(23)
+        device = torch.device("cpu")
+        ca = CombatActor(width=32, layers=1, heads=4).to(device)
+        cc = CombatCritic(width=32, layers=1, heads=4).to(device)
+        ma = MacroActor(width=32, layers=1, heads=4).to(device)
+        mc = MacroCritic(width=32, layers=1, heads=4).to(device)
+        seeds = ["3001", "3002", "3003", "3004"]
+        rng_seeds = [31, 32, 33, 34]
+
+        seq_batch = collect_episodes(seeds, rng_seeds, ca, ma, device=device, objective="act1", greedy=False)
+        with RolloutWorkerPool(2, width=32, layers=1) as pool:
+            batch = pool.collect(seeds, rng_seeds, ca, ma, objective="act1", greedy=False, record_steps=True)
+        self.assertEqual([e.status for e in batch.episodes], [e.status for e in seq_batch.episodes])
+        self.assertEqual([e.furthest_act1_floor for e in batch.episodes], [e.furthest_act1_floor for e in seq_batch.episodes])
+        self.assertEqual([e.accepted_actions for e in batch.episodes], [e.accepted_actions for e in seq_batch.episodes])
+        self.assertEqual([e.total_reward for e in batch.episodes], [e.total_reward for e in seq_batch.episodes])
+
+        opts = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
+        metrics = ppo_update(
+            batch,
+            ca,
+            cc,
+            ma,
+            mc,
+            *opts,
+            PPOConfig(epochs=2, minibatch_size=64),
+            np.random.default_rng(5),
+            device,
+        )
+        self.assertLess(metrics["combat/epoch0_max_lp_err"], 1e-4)
+        self.assertLess(metrics["macro/epoch0_max_lp_err"], 1e-4)
 
     def test_four_independent_networks_and_end_to_end_ppo_step(self) -> None:
         torch.manual_seed(99)
@@ -262,22 +494,25 @@ class TestV1Correctness(unittest.TestCase):
                 self.assertTrue(ptrs[i].isdisjoint(ptrs[j]))
 
         # Collect 4 real natural A0 Act-1 runs and verify deterministic replay + epoch-0 ratio invariant
-        eps1 = collect_act1_episodes(
+        b1 = collect_episodes(
             ["1001", "1002", "1003", "1004"],
             [11, 12, 13, 14],
             ca,
             ma,
             device=device,
+            objective="act1",
             greedy=False,
         )
-        eps2 = collect_act1_episodes(
+        b2 = collect_episodes(
             ["1001", "1002", "1003", "1004"],
             [11, 12, 13, 14],
             ca,
             ma,
             device=device,
+            objective="act1",
             greedy=False,
         )
+        eps1, eps2 = b1.episodes, b2.episodes
         self.assertEqual([e.status for e in eps1], [e.status for e in eps2])
         self.assertEqual([e.furthest_act1_floor for e in eps1], [e.furthest_act1_floor for e in eps2])
         self.assertEqual([e.accepted_actions for e in eps1], [e.accepted_actions for e in eps2])
@@ -289,7 +524,7 @@ class TestV1Correctness(unittest.TestCase):
         before = [tuple(p.detach().clone() for p in net.parameters()) for net in (ca, cc, ma, mc)]
         opts = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
         metrics = ppo_update(
-            eps1,
+            b1,
             ca,
             cc,
             ma,
@@ -402,7 +637,7 @@ class TestV1Correctness(unittest.TestCase):
         ma = MacroActor(width=32, layers=1, heads=4).to(device)
         mc = MacroCritic(width=32, layers=1, heads=4).to(device)
 
-        eps = collect_episodes(
+        batch = collect_episodes(
             ["2001", "2002", "2003", "2004"],
             [21, 22, 23, 24],
             ca,
@@ -411,6 +646,7 @@ class TestV1Correctness(unittest.TestCase):
             objective="heart",
             greedy=False,
         )
+        eps = batch.episodes
         self.assertEqual(len(eps), 4)
         for ep in eps:
             self.assertIn(ep.status, ("death", "act3_clear", "heart_clear"))
@@ -426,7 +662,7 @@ class TestV1Correctness(unittest.TestCase):
 
         opts = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
         metrics = ppo_update(
-            eps,
+            batch,
             ca,
             cc,
             ma,

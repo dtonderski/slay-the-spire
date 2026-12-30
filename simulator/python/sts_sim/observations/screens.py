@@ -318,6 +318,14 @@ def decode_match_and_keep_card(value: object, path: str) -> MatchAndKeepCard:
     )
 
 
+_CARD_REWARD_FLOW_VALUES = get_args(CardRewardFlow)
+_CHEST_SIZE_VALUES = get_args(ChestSize)
+_GRID_PURPOSE_VALUES = get_args(GridPurpose)
+_REST_KIND_ONLY = frozenset({"kind"})
+_REST_KIND_CARD = frozenset({"kind", "card_slot"})
+_REST_OPT_CARD = frozenset({"card_slot"})
+
+
 def decode_reward_screen(value: object, path: str) -> RewardScreen:
     data = _exact(value, path, RewardScreen)
     return RewardScreen(
@@ -347,7 +355,7 @@ def decode_reward_screen(value: object, path: str) -> RewardScreen:
             lambda v, p: _enum(v, p, RelicKey),
         ),
         card_reward_flow=_literal(
-            data["card_reward_flow"], f"{path}.card_reward_flow", get_args(CardRewardFlow)
+            data["card_reward_flow"], f"{path}.card_reward_flow", _CARD_REWARD_FLOW_VALUES
         ),
     )
 
@@ -371,7 +379,7 @@ def decode_queued_card_reward(value: object, path: str) -> QueuedCardReward:
 def decode_treasure_screen(value: object, path: str) -> TreasureScreen:
     data = _exact(value, path, TreasureScreen)
     return TreasureScreen(
-        chest_size=_literal(data["chest_size"], f"{path}.chest_size", get_args(ChestSize)),
+        chest_size=_literal(data["chest_size"], f"{path}.chest_size", _CHEST_SIZE_VALUES),
         opened=_bool(data["opened"], f"{path}.opened"),
     )
 
@@ -385,41 +393,34 @@ def decode_rest_screen(value: object, path: str) -> RestScreen:
 
 
 def decode_rest_option(value: object, path: str) -> RestOption:
-    data = _mapping(
-        value,
-        path,
-        required=frozenset({"kind"}),
-        optional=frozenset({"card_slot"}),
-    )
+    data = _mapping(value, path, required=_REST_KIND_ONLY, optional=_REST_OPT_CARD)
     kind = _str(data["kind"], f"{path}.kind")
     if kind == "heal":
-        _mapping(data, path, required=frozenset({"kind"}))
+        _mapping(data, path, required=_REST_KIND_ONLY)
         return RestHeal(kind="heal")
     if kind == "open_smith":
-        _mapping(data, path, required=frozenset({"kind"}))
+        _mapping(data, path, required=_REST_KIND_ONLY)
         return RestOpenSmith(kind="open_smith")
     if kind == "open_remove":
-        _mapping(data, path, required=frozenset({"kind"}))
+        _mapping(data, path, required=_REST_KIND_ONLY)
         return RestOpenRemove(kind="open_remove")
     if kind == "smith":
-        _mapping(data, path, required=frozenset({"kind", "card_slot"}))
+        _mapping(data, path, required=_REST_KIND_CARD)
         return RestSmith(kind="smith", card_slot=_int(data["card_slot"], f"{path}.card_slot"))
     if kind == "remove_card":
-        _mapping(data, path, required=frozenset({"kind", "card_slot"}))
-        return RestRemoveCard(
-            kind="remove_card", card_slot=_int(data["card_slot"], f"{path}.card_slot")
-        )
+        _mapping(data, path, required=_REST_KIND_CARD)
+        return RestRemoveCard(kind="remove_card", card_slot=_int(data["card_slot"], f"{path}.card_slot"))
     if kind == "lift":
-        _mapping(data, path, required=frozenset({"kind"}))
+        _mapping(data, path, required=_REST_KIND_ONLY)
         return RestLift(kind="lift")
     if kind == "dig":
-        _mapping(data, path, required=frozenset({"kind"}))
+        _mapping(data, path, required=_REST_KIND_ONLY)
         return RestDig(kind="dig")
     if kind == "recall":
-        _mapping(data, path, required=frozenset({"kind"}))
+        _mapping(data, path, required=_REST_KIND_ONLY)
         return RestRecall(kind="recall")
     if kind == "proceed":
-        _mapping(data, path, required=frozenset({"kind"}))
+        _mapping(data, path, required=_REST_KIND_ONLY)
         return RestProceed(kind="proceed")
     raise ValueError(f"{path}.kind: unknown rest option {kind!r}")
 
@@ -473,7 +474,7 @@ def decode_shop_offer[IdentityT](
 def decode_grid_screen(value: object, path: str) -> GridScreen:
     data = _exact(value, path, GridScreen)
     return GridScreen(
-        purpose=_literal(data["purpose"], f"{path}.purpose", get_args(GridPurpose)),
+        purpose=_literal(data["purpose"], f"{path}.purpose", _GRID_PURPOSE_VALUES),
         cards=_seq(data["cards"], f"{path}.cards", decode_card_slot),
         selected=_optional(data["selected"], f"{path}.selected", _int),
         selected_indices=_seq(data["selected_indices"], f"{path}.selected_indices", _int),

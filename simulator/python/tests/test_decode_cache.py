@@ -41,8 +41,8 @@ class DecodeCacheTests(unittest.TestCase):
         return card
 
     def test_card_cache_snapshots_all_fields_and_retains_no_mutable_input(self) -> None:
-        _cached_card.cache_clear()
         raw = self.card_mapping()
+        _cached_card.cache_clear()
         card = decode_card(raw, "public.deck[0]")
         self.assertIs(card, decode_card(copy.deepcopy(raw), "public.deck[0]"))
         self.assertEqual(_cached_card.cache_info().hits, 1)

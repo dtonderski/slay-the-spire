@@ -98,13 +98,15 @@ def _mapping(
     optional: frozenset[str] = frozenset(),
 ) -> dict[str, object]:
     if type(value) is dict:
-        # Native projections are plain dicts. Copy in C, but still check every
-        # key: equality with a string schema alone is not a type check.
         copied = value.copy()
         for key in copied:
-            if not isinstance(key, str):
+            if type(key) is not str and not isinstance(key, str):
                 raise TypeError(f"{path}: expected string keys, got {type(key).__name__}")
         typed = cast(dict[str, object], copied)
+        if (not optional and typed.keys() == required) or (
+            required <= typed.keys() and typed.keys() <= (required | optional)
+        ):
+            return typed
     else:
         if not isinstance(value, Mapping):
             raise TypeError(f"{path}: expected mapping, got {type(value).__name__}")
