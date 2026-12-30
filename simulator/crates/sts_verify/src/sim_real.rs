@@ -843,6 +843,36 @@ fn seed_start_combat_observed_subset(message: &Value) -> Value {
     subset
 }
 
+fn seed_start_calling_bell_ftue_observed_subset(message: &Value) -> Value {
+    let Some(game) = message.get("game_state") else {
+        return json!({});
+    };
+    let available = message.get("available_commands").and_then(Value::as_array);
+    let has_available = |cmd: &str| {
+        available.map(|commands| {
+            commands
+                .iter()
+                .any(|entry| entry.as_str().is_some_and(|s| s.eq_ignore_ascii_case(cmd)))
+        })
+    };
+    json!({
+        "screen_type": game.get("screen_type").and_then(Value::as_str).unwrap_or(""),
+        "screen_name": game.get("screen_name").and_then(Value::as_str).unwrap_or(""),
+        "is_screen_up": game.get("is_screen_up").and_then(Value::as_bool),
+        "act": game.get("act").and_then(Value::as_u64).unwrap_or(0),
+        "floor": game.get("floor").and_then(Value::as_u64).unwrap_or(0),
+        "gold": int(game, "gold"),
+        "current_hp": int(game, "current_hp"),
+        "max_hp": int(game, "max_hp"),
+        "deck_ids": deck_keys_from_value(game.get("deck")),
+        "relic_ids": relic_keys_from_value(game.get("relics")),
+        "choices": choice_list_from_value(game.get("choice_list")),
+        "can_click": has_available("click"),
+        "can_proceed": has_available("proceed"),
+        "can_choose": has_available("choose"),
+    })
+}
+
 fn seed_start_reward_observed_subset(message: &Value) -> Value {
     let Some(game) = message.get("game_state") else {
         return json!({});
@@ -2715,6 +2745,25 @@ fn seed_start_bind_reward_choose_action(run: &RunState, index: usize) -> Result<
             "unsupported combat-reward choice label {other:?} at CHOOSE {index}"
         )),
     }
+}
+
+fn seed_start_calling_bell_ftue_simulated_subset(run: &RunState) -> Value {
+    json!({
+        "screen_type": "NONE",
+        "screen_name": "FTUE",
+        "is_screen_up": true,
+        "act": run.current_act,
+        "floor": run.current_floor,
+        "gold": run.gold,
+        "current_hp": run.hp,
+        "max_hp": run.max_hp,
+        "deck_ids": deck_content_keys(&run.deck),
+        "relic_ids": relic_ids_for_simulated_subset(run),
+        "choices": Vec::<String>::new(),
+        "can_click": true,
+        "can_proceed": false,
+        "can_choose": false,
+    })
 }
 
 fn seed_start_reward_simulated_subset(run: &RunState) -> Value {
