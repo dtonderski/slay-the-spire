@@ -442,6 +442,150 @@ class TestV1Correctness(unittest.TestCase):
         for key in ("heart_win_rate", "act4_entry_rate", "act3_clear_rate", "all_keys_rate", "mean_floor"):
             self.assertIn(key, stats)
 
+    def test_tracking_issue_group_metadata_and_fail_open(self) -> None:
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        from tracking import WandbTracker, collect_run_metadata, derive_wandb_group
+        import train as train_mod
+
+        self.assertEqual(derive_wandb_group(207, None), "issue-207")
+        self.assertEqual(derive_wandb_group(207, "custom-group"), "custom-group")
+        self.assertIsNone(derive_wandb_group(None, None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seeds_path = tmp_path / "seeds.json"
+            seeds_path.write_text(json.dumps(["1001", "1002"]))
+            out_dir = tmp_path / "run-meta"
+            out_dir.mkdir()
+
+            meta = collect_run_metadata(
+                cli_config={"seed": 42, "objective": "act1"},
+                out_dir=out_dir,
+                validation_seeds_path=seeds_path,
+                validation_seeds=["1001", "1002"],
+                device=torch.device("cpu"),
+                issue=207,
+                wandb_project="sts-rl",
+                wandb_group="issue-207",
+            )
+            self.assertIsNotNone(meta["git_sha"])
+            self.assertIsInstance(meta["git_dirty"], bool)
+            self.assertEqual(meta["issue"], 207)
+            self.assertTrue(meta["issue_url"].endswith("/issues/207"))
+            self.assertEqual(meta["wandb_group"], "issue-207")
+            self.assertEqual(meta["seeds"]["validation_seeds_count"], 2)
+            self.assertEqual(len(meta["seeds"]["validation_seeds_sha256"]), 64)
+            self.assertEqual(meta["hardware"]["device"], "cpu")
+            self.assertEqual(meta["checkpoints"]["dir"], str(out_dir.resolve()))
+
+            # 1. Fail-open when wandb.init raises
+            class BrokenInitWandb:
+                def init(self, **_kwargs: object) -> object:
+                    raise RuntimeError("server unreachable")
+
+            t_broken_init = WandbTracker(
+                mode="online",
+                project="sts-rl",
+                name="broken-init",
+                group="issue-207",
+                tags=[],
+                config=meta,
+                out_dir=out_dir,
+                wandb_module=BrokenInitWandb(),
+            )
+            self.assertFalse(t_broken_init.active)
+            t_broken_init.log({"iteration": 0, "elapsed_s": 1.0, "val/act1_clear_rate": 0.5}, step=0)
+            t_broken_init.update_summary({"wall_seconds": 1.0})
+            t_broken_init.finish()
+
+            # 2. Fail-open when run.log, summary, and finish raise
+            class BrokenRun:
+                url = "http://localhost:8080/sorry/sts-rl/runs/abc123"
+
+                @property
+                def summary(self) -> dict:
+                    raise RuntimeError("summary down")
+
+                def log(self, *_args: object, **_kwargs: object) -> None:
+                    raise RuntimeError("log down")
+
+                def finish(self) -> None:
+                    raise RuntimeError("finish down")
+
+            class BrokenOpsWandb:
+                def init(self, **_kwargs: object) -> object:
+                    return BrokenRun()
+
+            t_broken_ops = WandbTracker(
+                mode="online",
+                project="sts-rl",
+                name="broken-ops",
+                group="issue-207",
+                tags=[],
+                config=meta,
+                out_dir=out_dir,
+                wandb_module=BrokenOpsWandb(),
+            )
+            self.assertTrue(t_broken_ops.active)
+            self.assertEqual(t_broken_ops.group_url, "http://localhost:8080/sorry/sts-rl/groups/issue-207")
+            t_broken_ops.log({"iteration": 1, "elapsed_s": 2.0, "val/act1_clear_rate": float("nan")}, step=1)
+            t_broken_ops.update_summary({"wall_seconds": 2.0})
+            t_broken_ops.finish()
+            self.assertFalse(t_broken_ops.active)
+
+            # 3. End-to-end train.main() with failing W&B preserves local outputs & checkpoints
+            with patch.object(train_mod, "WandbTracker", side_effect=lambda **kw: WandbTracker(**kw, wandb_module=BrokenInitWandb())):
+                train_mod.main(
+                    [
+                        "--run-id",
+                        "e2e-failopen",
+                        "--validation-seeds",
+                        str(seeds_path),
+                        "--output-root",
+                        str(tmp_path),
+                        "--device",
+                        "cpu",
+                        "--issue",
+                        "207",
+                        "--updates",
+                        "0",
+                        "--width",
+                        "16",
+                        "--layers",
+                        "1",
+                        "--wandb-mode",
+                        "online",
+                    ]
+                )
+            run_dir = tmp_path / "e2e-failopen"
+            cfg = json.loads((run_dir / "config.json").read_text())
+            self.assertEqual(cfg["wandb_group"], "issue-207")
+            self.assertEqual(cfg["issue"], 207)
+            self.assertTrue((run_dir / "metrics.jsonl").exists())
+            self.assertTrue((run_dir / "best.pt").exists())
+            self.assertTrue((run_dir / "latest.pt").exists())
+
+            # 4. Real wandb SDK offline smoke test
+            offline_dir = tmp_path / "offline-smoke"
+            offline_dir.mkdir()
+            t_off = WandbTracker(
+                mode="offline",
+                project="sts-rl",
+                name="offline-smoke",
+                group="issue-207",
+                tags=["test"],
+                config=meta,
+                out_dir=offline_dir,
+            )
+            self.assertTrue(t_off.active)
+            t_off.log({"iteration": 0, "elapsed_s": 0.5, "val/act1_clear_rate": 0.25, "val/nan_v": float("nan")}, step=0)
+            t_off.update_summary({"wall_seconds": 0.5, "checkpoint_dir": str(offline_dir)})
+            t_off.finish()
+            self.assertFalse(t_off.active)
+
 
 if __name__ == "__main__":
     unittest.main()

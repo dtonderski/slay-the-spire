@@ -19,6 +19,12 @@ from collector import (
 )
 from models import CombatActor, CombatCritic, MacroActor, MacroCritic
 from ppo import PPOConfig, ppo_update
+from tracking import (
+    DEFAULT_WANDB_PROJECT,
+    WandbTracker,
+    collect_run_metadata,
+    derive_wandb_group,
+)
 
 
 def load_validation_seeds(path: Path) -> list[str]:
@@ -168,6 +174,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--layers", type=int, default=2)
     p.add_argument("--ppo-epochs", type=int, default=4)
     p.add_argument("--minibatch-size", type=int, default=512)
+    p.add_argument("--issue", type=int, default=None, help="GitHub issue number (derives W&B group issue-<N>)")
+    p.add_argument("--wandb-project", default=DEFAULT_WANDB_PROJECT)
+    p.add_argument("--wandb-group", default=None)
+    p.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default="online")
     args = p.parse_args(argv)
 
     objective: Objective = args.objective
@@ -189,9 +199,41 @@ def main(argv: list[str] | None = None) -> None:
 
     out_dir = args.output_root / args.run_id
     out_dir.mkdir(parents=True, exist_ok=False)
-    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    config["max_actions"] = max_actions
+    wandb_group = derive_wandb_group(args.issue, args.wandb_group)
+    cli_config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    cli_config["max_actions"] = max_actions
+    cli_config["effective_macro_entropy_coef"] = (
+        args.entropy_coef if args.macro_entropy_coef is None else args.macro_entropy_coef
+    )
+    config = collect_run_metadata(
+        cli_config=cli_config,
+        out_dir=out_dir,
+        validation_seeds_path=args.validation_seeds,
+        validation_seeds=val_seeds,
+        device=device,
+        issue=args.issue,
+        wandb_project=args.wandb_project,
+        wandb_group=wandb_group,
+    )
     (out_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+    tags = [f"objective:{objective}"]
+    if args.issue is not None:
+        tags.append(f"issue:{args.issue}")
+    tracker = WandbTracker(
+        mode=args.wandb_mode,
+        project=args.wandb_project,
+        name=args.run_id,
+        group=wandb_group,
+        tags=tags,
+        config=config,
+        out_dir=out_dir,
+    )
+    if tracker.run_url:
+        print(
+            f"[WANDB] run={tracker.run_url}" + (f" group={tracker.group_url}" if tracker.group_url else ""),
+            flush=True,
+        )
 
     combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
     combat_critic = CombatCritic(width=args.width, layers=args.layers).to(device)
@@ -216,189 +258,220 @@ def main(argv: list[str] | None = None) -> None:
     best_key: tuple[float, ...] | None = None
     optimizer_updates = 0
     skipped_batches = 0
+    total_train_episodes = 0
+    last_iteration = 0
 
-    with metrics_path.open("x") as mfile:
+    try:
+        with metrics_path.open("x") as mfile:
 
-        def log_row(row: dict) -> None:
-            clean = {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in row.items()}
-            mfile.write(json.dumps(clean) + "\n")
-            mfile.flush()
+            def log_row(row: dict) -> None:
+                clean = {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in row.items()}
+                mfile.write(json.dumps(clean) + "\n")
+                mfile.flush()
+                tracker.log(row, step=int(row["iteration"]))
 
-        def run_eval(iteration: int) -> float:
-            nonlocal best_key
-            t0 = time.monotonic()
-            eps = collect_episodes(
-                val_seeds,
-                [100000 + i for i in range(len(val_seeds))],
-                combat_actor,
-                macro_actor,
-                device=device,
-                objective=objective,
-                greedy=True,
-                max_actions=max_actions,
-            )
-            stats = summarize_episodes(eps, time.monotonic() - t0)
-            row = {
-                "kind": "eval",
-                "iteration": iteration,
-                "updates": optimizer_updates,
-                "elapsed_s": time.monotonic() - started,
-                **{f"val/{k}": v for k, v in stats.items()},
-            }
-            log_row(row)
-            if objective == "heart":
-                print(
-                    f"[EVAL it={iteration:4d} upd={optimizer_updates:4d} t={row['elapsed_s']/60:5.1f}m] "
-                    f"heart={stats['heart_win_rate']:.1%} ({int(stats['heart_wins'])}/{len(val_seeds)}) "
-                    f"a1/a2/a3/a4={stats['act1_clear_rate']:.0%}/{stats['act2_clear_rate']:.0%}/{stats['act3_clear_rate']:.0%}/{stats['act4_entry_rate']:.0%} "
-                    f"keys={stats['all_keys_rate']:.0%} floor={stats['mean_floor']:.2f} rew={stats['mean_reward']:.2f} "
-                    f"optSm={_fmt(stats['rest_opt_smith_rate'], '.1%')} "
-                    f"pSm(0-25/100)={_fmt(stats['p_smith_00_25'], '.2f')}/{_fmt(stats['rest_fullhp_p_smith_mean'], '.2f')} "
-                    f"err={int(stats['errors'])} cut={int(stats['cutoffs'])} ({stats['episodes_per_sec']:.1f} ep/s)",
-                    flush=True,
-                )
-                key: tuple[float, ...] = (
-                    stats["heart_win_rate"],
-                    stats["act4_entry_rate"],
-                    stats["act3_clear_rate"],
-                    -stats["cutoffs"],
-                    stats["mean_reward"],
-                )
-            else:
-                print(
-                    f"[EVAL it={iteration:4d} upd={optimizer_updates:4d} t={row['elapsed_s']/60:5.1f}m] "
-                    f"clear={stats['act1_clear_rate']:.1%} ({int(stats['act1_clears'])}/{len(val_seeds)}) "
-                    f"floor={stats['mean_floor']:.2f} rew={stats['mean_reward']:.2f} "
-                    f"deck={stats['mean_deck_size']:.1f}(+{stats['mean_upgrades']:.1f}) "
-                    f"take={stats['card_take_rate']:.0%} optSmith={_fmt(stats['rest_opt_smith_rate'], '.1%')} "
-                    f"pSm(0-25/100)={_fmt(stats['p_smith_00_25'], '.2f')}/{_fmt(stats['rest_fullhp_p_smith_mean'], '.2f')} "
-                    f"fullHpHeal={_fmt(stats['rest_fullhp_heal_rate'], '.0%')} "
-                    f"err={int(stats['errors'])} cut={int(stats['cutoffs'])} "
-                    f"({stats['episodes_per_sec']:.1f} ep/s)",
-                    flush=True,
-                )
-                key = (stats["act1_clear_rate"], -stats["cutoffs"], stats["mean_reward"])
-            if stats["errors"] == 0 and (best_key is None or key > best_key):
-                best_key = key
-                save_checkpoint(
-                    out_dir / "best.pt",
-                    iteration=iteration,
-                    updates=optimizer_updates,
-                    combat_actor=combat_actor,
-                    combat_critic=combat_critic,
-                    macro_actor=macro_actor,
-                    macro_critic=macro_critic,
-                    config=config,
-                )
-            return stats["heart_win_rate"] if objective == "heart" else stats["act1_clear_rate"]
-
-        run_eval(0)
-        for iteration in range(1, args.updates + 1):
-            if time.monotonic() >= deadline:
-                break
-            train_seeds: list[str] = []
-            policy_seeds: list[int] = []
-            for _ in range(args.batch_size):
-                s = str(py_rng.getrandbits(63))
-                while s in val_seed_set:
-                    s = str(py_rng.getrandbits(63))
-                train_seeds.append(s)
-                policy_seeds.append(py_rng.getrandbits(63))
-
-            t0 = time.monotonic()
-            eps = collect_episodes(
-                train_seeds,
-                policy_seeds,
-                combat_actor,
-                macro_actor,
-                device=device,
-                objective=objective,
-                greedy=False,
-                max_actions=max_actions,
-            )
-            coll_s = time.monotonic() - t0
-            ep_stats = summarize_episodes(eps, coll_s)
-
-            t1 = time.monotonic()
-            incomplete = any(ep.total_reward is None for ep in eps)
-            if incomplete:
-                skipped_batches += 1
-                upd_stats: dict[str, float] = {"batch_discarded": 1.0}
-                errs = [ep.error for ep in eps if ep.error is not None]
-                print(
-                    f"[WARN it={iteration:4d}] Quarantined batch (err={int(ep_stats['errors'])}, "
-                    f"cut={int(ep_stats['cutoffs'])}) sample_err={errs[0] if errs else None}",
-                    flush=True,
-                )
-            else:
-                upd_stats = ppo_update(
-                    eps,
+            def run_eval(iteration: int) -> float:
+                nonlocal best_key
+                t0 = time.monotonic()
+                eps = collect_episodes(
+                    val_seeds,
+                    [100000 + i for i in range(len(val_seeds))],
                     combat_actor,
-                    combat_critic,
                     macro_actor,
-                    macro_critic,
-                    combat_actor_opt,
-                    combat_critic_opt,
-                    macro_actor_opt,
-                    macro_critic_opt,
-                    ppo_cfg,
-                    np_rng,
-                    device,
+                    device=device,
+                    objective=objective,
+                    greedy=True,
+                    max_actions=max_actions,
                 )
-                upd_stats["batch_discarded"] = 0.0
-                optimizer_updates += 1
-            upd_s = time.monotonic() - t1
+                stats = summarize_episodes(eps, time.monotonic() - t0)
+                row = {
+                    "kind": "eval",
+                    "iteration": iteration,
+                    "updates": optimizer_updates,
+                    "elapsed_s": time.monotonic() - started,
+                    **{f"val/{k}": v for k, v in stats.items()},
+                }
+                log_row(row)
+                if objective == "heart":
+                    print(
+                        f"[EVAL it={iteration:4d} upd={optimizer_updates:4d} t={row['elapsed_s']/60:5.1f}m] "
+                        f"heart={stats['heart_win_rate']:.1%} ({int(stats['heart_wins'])}/{len(val_seeds)}) "
+                        f"a1/a2/a3/a4={stats['act1_clear_rate']:.0%}/{stats['act2_clear_rate']:.0%}/{stats['act3_clear_rate']:.0%}/{stats['act4_entry_rate']:.0%} "
+                        f"keys={stats['all_keys_rate']:.0%} floor={stats['mean_floor']:.2f} rew={stats['mean_reward']:.2f} "
+                        f"optSm={_fmt(stats['rest_opt_smith_rate'], '.1%')} "
+                        f"pSm(0-25/100)={_fmt(stats['p_smith_00_25'], '.2f')}/{_fmt(stats['rest_fullhp_p_smith_mean'], '.2f')} "
+                        f"err={int(stats['errors'])} cut={int(stats['cutoffs'])} ({stats['episodes_per_sec']:.1f} ep/s)",
+                        flush=True,
+                    )
+                    key: tuple[float, ...] = (
+                        stats["heart_win_rate"],
+                        stats["act4_entry_rate"],
+                        stats["act3_clear_rate"],
+                        -stats["cutoffs"],
+                        stats["mean_reward"],
+                    )
+                else:
+                    print(
+                        f"[EVAL it={iteration:4d} upd={optimizer_updates:4d} t={row['elapsed_s']/60:5.1f}m] "
+                        f"clear={stats['act1_clear_rate']:.1%} ({int(stats['act1_clears'])}/{len(val_seeds)}) "
+                        f"floor={stats['mean_floor']:.2f} rew={stats['mean_reward']:.2f} "
+                        f"deck={stats['mean_deck_size']:.1f}(+{stats['mean_upgrades']:.1f}) "
+                        f"take={stats['card_take_rate']:.0%} optSmith={_fmt(stats['rest_opt_smith_rate'], '.1%')} "
+                        f"pSm(0-25/100)={_fmt(stats['p_smith_00_25'], '.2f')}/{_fmt(stats['rest_fullhp_p_smith_mean'], '.2f')} "
+                        f"fullHpHeal={_fmt(stats['rest_fullhp_heal_rate'], '.0%')} "
+                        f"err={int(stats['errors'])} cut={int(stats['cutoffs'])} "
+                        f"({stats['episodes_per_sec']:.1f} ep/s)",
+                        flush=True,
+                    )
+                    key = (stats["act1_clear_rate"], -stats["cutoffs"], stats["mean_reward"])
+                if stats["errors"] == 0 and (best_key is None or key > best_key):
+                    best_key = key
+                    best_path = out_dir / "best.pt"
+                    save_checkpoint(
+                        best_path,
+                        iteration=iteration,
+                        updates=optimizer_updates,
+                        combat_actor=combat_actor,
+                        combat_critic=combat_critic,
+                        macro_actor=macro_actor,
+                        macro_critic=macro_critic,
+                        config=config,
+                    )
+                    tracker.update_summary(
+                        {
+                            "best_iteration": iteration,
+                            "best_updates": optimizer_updates,
+                            "best_checkpoint": str(best_path.resolve()),
+                            **{f"best/{k}": v for k, v in stats.items()},
+                        }
+                    )
+                return stats["heart_win_rate"] if objective == "heart" else stats["act1_clear_rate"]
 
-            row = {
-                "kind": "train",
-                "iteration": iteration,
-                "updates": optimizer_updates,
+            run_eval(0)
+            for iteration in range(1, args.updates + 1):
+                if time.monotonic() >= deadline:
+                    break
+                train_seeds: list[str] = []
+                policy_seeds: list[int] = []
+                for _ in range(args.batch_size):
+                    s = str(py_rng.getrandbits(63))
+                    while s in val_seed_set:
+                        s = str(py_rng.getrandbits(63))
+                    train_seeds.append(s)
+                    policy_seeds.append(py_rng.getrandbits(63))
+
+                t0 = time.monotonic()
+                eps = collect_episodes(
+                    train_seeds,
+                    policy_seeds,
+                    combat_actor,
+                    macro_actor,
+                    device=device,
+                    objective=objective,
+                    greedy=False,
+                    max_actions=max_actions,
+                )
+                coll_s = time.monotonic() - t0
+                ep_stats = summarize_episodes(eps, coll_s)
+                total_train_episodes += len(eps)
+
+                t1 = time.monotonic()
+                incomplete = any(ep.total_reward is None for ep in eps)
+                if incomplete:
+                    skipped_batches += 1
+                    upd_stats: dict[str, float] = {"batch_discarded": 1.0}
+                    errs = [ep.error for ep in eps if ep.error is not None]
+                    print(
+                        f"[WARN it={iteration:4d}] Quarantined batch (err={int(ep_stats['errors'])}, "
+                        f"cut={int(ep_stats['cutoffs'])}) sample_err={errs[0] if errs else None}",
+                        flush=True,
+                    )
+                else:
+                    upd_stats = ppo_update(
+                        eps,
+                        combat_actor,
+                        combat_critic,
+                        macro_actor,
+                        macro_critic,
+                        combat_actor_opt,
+                        combat_critic_opt,
+                        macro_actor_opt,
+                        macro_critic_opt,
+                        ppo_cfg,
+                        np_rng,
+                        device,
+                    )
+                    upd_stats["batch_discarded"] = 0.0
+                    optimizer_updates += 1
+                upd_s = time.monotonic() - t1
+                last_iteration = iteration
+
+                row = {
+                    "kind": "train",
+                    "iteration": iteration,
+                    "updates": optimizer_updates,
+                    "skipped_batches": skipped_batches,
+                    "elapsed_s": time.monotonic() - started,
+                    "update_seconds": upd_s,
+                    **{f"train/{k}": v for k, v in ep_stats.items()},
+                    **{f"train/{k}": v for k, v in upd_stats.items()},
+                }
+                log_row(row)
+
+                if iteration == 1 or iteration % 10 == 0:
+                    print(
+                        f"[TRN  it={iteration:4d} upd={optimizer_updates:4d} skip={skipped_batches}] "
+                        f"clr={ep_stats['act1_clear_rate']:.1%} fl={ep_stats['mean_floor']:.2f} "
+                        f"cR2={_fmt(upd_stats.get('combat/critic_r2', float('nan')), '+.2f')}->{_fmt(upd_stats.get('combat/critic_r2_post', float('nan')), '+.2f')} "
+                        f"mR2={_fmt(upd_stats.get('macro/critic_r2', float('nan')), '+.2f')}->{_fmt(upd_stats.get('macro/critic_r2_post', float('nan')), '+.2f')} "
+                        f"cKL={_fmt(upd_stats.get('combat/approx_kl', float('nan')), '.4f')} "
+                        f"mKL={_fmt(upd_stats.get('macro/approx_kl', float('nan')), '.4f')} "
+                        f"pSm={_fmt(ep_stats['rest_opt_p_smith_mean'], '.2f')} "
+                        f"coll={coll_s:.1f}s upd={upd_s:.1f}s ({ep_stats['actions_per_sec']:.0f} act/s)",
+                        flush=True,
+                    )
+
+                if iteration % args.eval_every == 0:
+                    save_checkpoint(
+                        out_dir / "latest.pt",
+                        iteration=iteration,
+                        updates=optimizer_updates,
+                        combat_actor=combat_actor,
+                        combat_critic=combat_critic,
+                        macro_actor=macro_actor,
+                        macro_critic=macro_critic,
+                        config=config,
+                    )
+                    run_eval(iteration)
+
+            latest_path = out_dir / "latest.pt"
+            save_checkpoint(
+                latest_path,
+                iteration=last_iteration,
+                updates=optimizer_updates,
+                combat_actor=combat_actor,
+                combat_critic=combat_critic,
+                macro_actor=macro_actor,
+                macro_critic=macro_critic,
+                config=config,
+            )
+            if last_iteration > 0 and last_iteration % args.eval_every != 0 and time.monotonic() < deadline:
+                run_eval(last_iteration)
+    finally:
+        wall_s = time.monotonic() - started
+        tracker.update_summary(
+            {
+                "wall_seconds": wall_s,
+                "wall_minutes": wall_s / 60.0,
+                "final_iteration": last_iteration,
+                "optimizer_updates": optimizer_updates,
                 "skipped_batches": skipped_batches,
-                "elapsed_s": time.monotonic() - started,
-                "update_seconds": upd_s,
-                **{f"train/{k}": v for k, v in ep_stats.items()},
-                **{f"train/{k}": v for k, v in upd_stats.items()},
+                "total_train_episodes": total_train_episodes,
+                "checkpoint_dir": str(out_dir.resolve()),
+                "latest_checkpoint": str((out_dir / "latest.pt").resolve()),
             }
-            log_row(row)
-
-            if iteration == 1 or iteration % 10 == 0:
-                print(
-                    f"[TRN  it={iteration:4d} upd={optimizer_updates:4d} skip={skipped_batches}] "
-                    f"clr={ep_stats['act1_clear_rate']:.1%} fl={ep_stats['mean_floor']:.2f} "
-                    f"cR2={_fmt(upd_stats.get('combat/critic_r2', float('nan')), '+.2f')}->{_fmt(upd_stats.get('combat/critic_r2_post', float('nan')), '+.2f')} "
-                    f"mR2={_fmt(upd_stats.get('macro/critic_r2', float('nan')), '+.2f')}->{_fmt(upd_stats.get('macro/critic_r2_post', float('nan')), '+.2f')} "
-                    f"cKL={_fmt(upd_stats.get('combat/approx_kl', float('nan')), '.4f')} "
-                    f"mKL={_fmt(upd_stats.get('macro/approx_kl', float('nan')), '.4f')} "
-                    f"pSm={_fmt(ep_stats['rest_opt_p_smith_mean'], '.2f')} "
-                    f"coll={coll_s:.1f}s upd={upd_s:.1f}s ({ep_stats['actions_per_sec']:.0f} act/s)",
-                    flush=True,
-                )
-
-            if iteration % args.eval_every == 0:
-                save_checkpoint(
-                    out_dir / "latest.pt",
-                    iteration=iteration,
-                    updates=optimizer_updates,
-                    combat_actor=combat_actor,
-                    combat_critic=combat_critic,
-                    macro_actor=macro_actor,
-                    macro_critic=macro_critic,
-                    config=config,
-                )
-                run_eval(iteration)
-
-        save_checkpoint(
-            out_dir / "latest.pt",
-            iteration=iteration if args.updates > 0 else 0,
-            updates=optimizer_updates,
-            combat_actor=combat_actor,
-            combat_critic=combat_critic,
-            macro_actor=macro_actor,
-            macro_critic=macro_critic,
-            config=config,
         )
-        if args.updates > 0 and args.updates % args.eval_every != 0 and time.monotonic() < deadline:
-            run_eval(args.updates)
+        tracker.finish()
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ Use a new run ID and a JSON list of unique decimal seed strings for validation.
 ```bash
 uv sync --project rl
 uv run --project rl --no-sync python rl/train.py \
-  --run-id my-heart-run --objective heart \
+  --run-id my-heart-run --objective heart --issue 207 \
   --validation-seeds /path/to/validation-seeds.json \
   --device cuda --seed 101 --batch-size 128 --minibatch-size 1024 \
   --updates 500 --eval-every 25 --entropy-coef 0.01 --macro-entropy-coef 0.03
@@ -30,6 +30,13 @@ clear rate, then fewer cutoffs, then mean reward. Keep final test seeds separate
 from both training and checkpoint selection. Local outputs under `rl/wandb/<run-id>/`
 include `config.json`, `metrics.jsonl`, `best.pt` and `latest.pt`.
 
+W&B tracking is enabled automatically (`--wandb-mode online|offline|disabled`,
+project `--wandb-project sts-rl`) and **fail-open**: W&B errors warn once and
+never interrupt training or local logging. Pass `--issue <N>` to group runs
+under `issue-<N>`. Checkpoints stay local by default, with git SHA, dirty
+state, seeds, hardware, wall time, and checkpoint paths logged to both
+`config.json` and W&B.
+
 [Combat](combat_encoder.py) and [macro](macro_encoder.py) filter actions using
 [public information](../simulator/docs/python_api.md) without changing simulator
 legality. At campfires the [actor](models.py) chooses smithing before choosing
@@ -40,5 +47,5 @@ a card. Entropy applies to the first choice only.
 ```bash
 uv run --project rl --no-sync python -m unittest discover -s rl/tests -v
 uv run --project rl --no-sync ty check rl/combat_encoder.py rl/macro_encoder.py \
-  rl/models.py rl/collector.py rl/ppo.py rl/train.py
+  rl/models.py rl/collector.py rl/ppo.py rl/tracking.py rl/train.py
 ```
