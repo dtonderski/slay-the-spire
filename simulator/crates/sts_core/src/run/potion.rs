@@ -934,6 +934,9 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
         if !won {
             combat.activate_next_queued_decision_if_idle();
         }
+        if combat.decision.is_none() && combat.phase != CombatPhase::Lost {
+            combat.card_in_use = None;
+        }
         won
     };
     if next.phase == RunPhase::Combat {
@@ -992,6 +995,9 @@ pub(crate) fn apply_validated_combat_card_reward_skip_owned(
                 next.card_rng_counter = rng.counter();
             }
             combat.activate_next_queued_decision_if_idle();
+            if combat.decision.is_none() && combat.phase != CombatPhase::Lost {
+                combat.card_in_use = None;
+            }
             if combat.phase == CombatPhase::Won {
                 enter_combat_reward_for_current_room(&mut next)?;
             }
@@ -1006,6 +1012,9 @@ pub(crate) fn apply_validated_combat_card_reward_skip_owned(
             settle_card_reward_potion_actions(combat, pending_actions)?;
             next.card_random_rng_counter = combat.rng.card_random_rng.counter();
             combat.activate_next_queued_decision_if_idle();
+            if combat.decision.is_none() && combat.phase != CombatPhase::Lost {
+                combat.card_in_use = None;
+            }
             // Queued draws can win via on-draw effects just as choosing can.
             if combat.phase == CombatPhase::Won {
                 enter_combat_reward_for_current_room(&mut next)?;

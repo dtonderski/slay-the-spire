@@ -157,6 +157,9 @@ pub(super) fn await_hand_select(
                 let source = state.piles.limbo.remove(limbo_index);
                 if dual_wield_force_exhaust {
                     state.piles.exhaust_pile.push(source);
+                    if state.card_in_use == Some(source_card_id) {
+                        state.card_in_use = None;
+                    }
                     super::apply_on_exhaust_effects(state, source_card_id)?;
                 } else {
                     state.piles.hand.push(source);
