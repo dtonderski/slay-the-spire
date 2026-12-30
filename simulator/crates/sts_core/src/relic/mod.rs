@@ -156,6 +156,8 @@ pub const STONE_CALENDAR_TURN: u32 = 7;
 pub const STONE_CALENDAR_DAMAGE: i32 = 52;
 /// HP healed by [Relic::BlackBlood] after combat victory.
 pub const BLACK_BLOOD_HEAL: i32 = 12;
+/// Max HP gained by [Relic::FaceOfCleric] after combat victory.
+pub const FACE_OF_CLERIC_MAX_HP_GAIN: i32 = 1;
 /// HP healed by [Relic::MeatOnTheBone] after combat victory at or below half HP.
 pub const MEAT_ON_THE_BONE_HEAL: i32 = 12;
 /// HP healed by [Relic::MealTicket] when entering a shop.
@@ -1395,7 +1397,6 @@ impl Relic {
             | Relic::HolyWater
             | Relic::RingOfTheSnake
             | Relic::RingOfTheSerpent
-            | Relic::FaceOfCleric
             | Relic::NlothsMask
             | Relic::OddMushroom
             | Relic::NlothsGift => RelicEffectStatus::Unsupported,
