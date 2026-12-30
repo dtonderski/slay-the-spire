@@ -200,9 +200,13 @@ fn apply_courier_discount_to_shop(shop: &mut ShopScreen) {
     shop.remove_cost = round_discount(shop.remove_cost, 4, 5);
 }
 
-fn apply_membership_discount_to_shop(shop: &mut ShopScreen) {
+fn apply_membership_discount_to_shop(shop: &mut ShopScreen, has_smiling_mask: bool) {
     apply_discount_to_shop(shop, 1, 2);
-    shop.remove_cost = round_discount(shop.remove_cost, 1, 2);
+    if has_smiling_mask {
+        shop.remove_cost = 50;
+    } else {
+        shop.remove_cost = round_discount(shop.remove_cost, 1, 2);
+    }
 }
 
 fn apply_relic_discounts_to_price(mut price: i32, run: &RunState) -> i32 {
@@ -507,7 +511,7 @@ pub fn generate_shop_screen(run: &mut RunState) -> SimResult<ShopScreen> {
         apply_courier_discount_to_shop(&mut shop);
     }
     if has_membership_card(run) {
-        apply_membership_discount_to_shop(&mut shop);
+        apply_membership_discount_to_shop(&mut shop, owns_relic_key(run, Relic::SmilingMask));
     }
     if owns_relic_key(run, Relic::SmilingMask) {
         shop.remove_cost = 50;
@@ -759,8 +763,14 @@ pub(crate) fn apply_validated_shop_action_owned(
                 queue_orrery_card_reward_choices(&mut next)?;
             }
             if key == Relic::MembershipCard {
+                let has_smiling_mask = owns_relic_key(&next, Relic::SmilingMask);
                 if let Some(shop) = next.shop.as_mut() {
-                    apply_membership_discount_to_shop(shop);
+                    apply_membership_discount_to_shop(shop, has_smiling_mask);
+                }
+            }
+            if key == Relic::SmilingMask {
+                if let Some(shop) = next.shop.as_mut() {
+                    shop.remove_cost = 50;
                 }
             }
             if key == Relic::TheCourier || has_the_courier(&next) {
@@ -1317,5 +1327,53 @@ mod tests {
 
         next = apply_shop_action(&next, RunAction::EnterShop).expect("re-open merchant");
         assert!(next.shop_merchant_open);
+    }
+
+    #[test]
+    fn buying_membership_card_with_smiling_mask_keeps_remove_cost_at_50() {
+        let mut run = RunState::seeded_ironclad(42, 0);
+        run.phase = RunPhase::Shop;
+        run.event = None;
+        run.gold = 999;
+        run.relics.push(Relic::SmilingMask);
+        let shop = generate_shop_screen(&mut run).expect("shop fixture allocation is valid");
+        let card_price_before = shop.cards[0].price;
+        let relic_price_before = shop.relics[1].price;
+        let potion_price_before = shop.potions[0].price;
+        assert_eq!(shop.remove_cost, 50);
+        run.shop = Some(shop);
+        run.shop_merchant_open = true;
+        run.shop.as_mut().unwrap().relics[0].relic_key = Relic::MembershipCard;
+
+        let after_buy = apply_shop_action(&run, RunAction::BuyShopRelic { slot: 0 })
+            .expect("Membership Card purchase succeeds");
+        let discounted_shop = after_buy.shop.as_ref().expect("shop stays open");
+        assert_eq!(
+            discounted_shop.cards[0].price,
+            round_discount(card_price_before, 1, 2)
+        );
+        assert_eq!(
+            discounted_shop.relics[1].price,
+            round_discount(relic_price_before, 1, 2)
+        );
+        assert_eq!(
+            discounted_shop.potions[0].price,
+            round_discount(potion_price_before, 1, 2)
+        );
+        assert_eq!(discounted_shop.remove_cost, 50);
+
+        let gold_before_remove = after_buy.gold;
+        let opened = apply_shop_action(&after_buy, RunAction::OpenShopRemove)
+            .expect("open card removal grid");
+        let picked = crate::apply_run_decision_action(
+            &opened,
+            crate::RunDecisionAction::GridSelect { index: 0 },
+        )
+        .expect("select card to remove");
+        let removed =
+            crate::apply_run_decision_action(&picked, crate::RunDecisionAction::GridConfirm)
+                .expect("confirm card removal");
+        assert_eq!(removed.gold, gold_before_remove - 50);
+        assert_eq!(removed.shop.as_ref().expect("shop").remove_cost, 50);
     }
 }
