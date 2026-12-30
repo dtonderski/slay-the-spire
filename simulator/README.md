@@ -12,7 +12,8 @@ save loading or generation. Run commands from the repository root.
 cargo run -p sts_verify --bin sts_verify -- simulator/verification/corpus/permanent_traces
 ```
 
-The reviewed schema-6 corpus lives outside Git. With `HF_TOKEN` available,
+The permanent corpus (schemas 6 and 7) lives outside Git in
+`dtonderski/sts-permanent-traces`. With `HF_TOKEN` available,
 `bash .cursor/start.sh` downloads it. Pass one file or directory. The verifier
 uses up to 24 workers and fails on invalid, incomplete or divergent traces.
 [Capture](tools/communication/README.md), replay and promotion are separate.
