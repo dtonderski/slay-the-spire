@@ -1541,8 +1541,24 @@ pub(crate) fn apply_validated_potion_action_owned(
                     next.pending_event_combat_gold_bonus = 0;
                     next.pending_event_combat_elite_gold = false;
                     next.pending_event_combat_relic_offer = None;
-                    next.reward = None;
-                    next.phase = RunPhase::Idle;
+                    // AbstractRoom.update calls combatRewardScreen.openCombat(TEXT[1], true)
+                    // when `this.smoked` is true, publishing an empty COMBAT_REWARD screen
+                    // whose PROCEED opens the completed-room map.
+                    next.reward = Some(crate::RewardScreen {
+                        continuation: crate::RewardContinuation::None,
+                        choices: Vec::new(),
+                        queued_card_rewards: Vec::new(),
+                        gold_offer: 0,
+                        stolen_gold_offer: 0,
+                        potion_offer: None,
+                        potion_offers: Vec::new(),
+                        relic_offer: None,
+                        pending_relic_offer: None,
+                        queued_relic_offers: Vec::new(),
+                        boss_relic_choices: Vec::new(),
+                        card_reward_flow: crate::run::CardRewardFlow::None,
+                    });
+                    next.phase = RunPhase::Reward;
                 }
                 Potion::Elixir => {
                     defer_potion_use_relics = true;
@@ -2887,8 +2903,15 @@ mod tests {
 
         assert_eq!(next.hp, 16);
         assert!(next.combat.is_none());
-        assert_eq!(next.phase, RunPhase::Idle);
+        assert_eq!(next.phase, RunPhase::Reward);
+        assert!(next
+            .reward
+            .as_ref()
+            .is_some_and(crate::run::reward::reward_is_empty));
         assert_eq!(next.potion_at_slot(0), None);
+        let after_proceed =
+            apply_run_action(&next, RunAction::Proceed).expect("proceed opens map after escape");
+        assert_eq!(after_proceed.phase, RunPhase::Idle);
     }
 
     #[test]
@@ -2932,8 +2955,14 @@ mod tests {
         );
         assert_eq!(next.potion_rng_counter, expected_potion_rng.counter());
         assert_eq!(next.potion_chance, expected_potion_chance);
-        assert_eq!(next.phase, RunPhase::Idle);
-        assert!(next.reward.is_none());
+        assert_eq!(next.phase, RunPhase::Reward);
+        assert!(next
+            .reward
+            .as_ref()
+            .is_some_and(crate::run::reward::reward_is_empty));
+        let after_proceed =
+            apply_run_action(&next, RunAction::Proceed).expect("proceed opens map after escape");
+        assert_eq!(after_proceed.phase, RunPhase::Idle);
     }
 
     #[test]
