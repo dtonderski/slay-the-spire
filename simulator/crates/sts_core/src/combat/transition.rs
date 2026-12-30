@@ -2176,7 +2176,9 @@ fn apply_internal_action_with_defer(
         InternalAction::ApplyStrengthLossFromFlexPotion { amount } => {
             player_actions::apply_strength_loss_from_flex_potion(state, amount)
         }
-        InternalAction::UpgradeCombatCards => player_actions::upgrade_all_combat_cards(state),
+        InternalAction::UpgradeCombatCards { excluded_card_id } => {
+            player_actions::upgrade_all_combat_cards(state, excluded_card_id)
+        }
         InternalAction::UnceasingTopDraw => {
             if state.piles.hand.is_empty() {
                 player_draw_cards(state, crate::relic::UNCEASING_TOP_DRAW)?;
@@ -7872,8 +7874,12 @@ fn move_card(
     }
 }
 
-fn upgrade_combat_cards(state: &mut CombatState) -> SimResult<()> {
-    // ApotheosisAction.update upgrades hand, draw, discard, and exhaust.
+fn upgrade_combat_cards(
+    state: &mut CombatState,
+    excluded_card_id: Option<CardId>,
+) -> SimResult<()> {
+    // ApotheosisAction.update upgrades hand, draw, discard, and exhaust,
+    // excluding cardInUse (which sts_core keeps in its source pile until MoveCard).
     let upgrades = state
         .piles
         .hand
@@ -7881,6 +7887,7 @@ fn upgrade_combat_cards(state: &mut CombatState) -> SimResult<()> {
         .chain(state.piles.draw_pile.iter())
         .chain(state.piles.discard_pile.iter())
         .chain(state.piles.exhaust_pile.iter())
+        .filter(|card| Some(card.id) != excluded_card_id)
         .map(|card| Ok((card.id, upgrade_card_instance(*card)?)))
         .collect::<SimResult<Vec<_>>>()?;
     for (card_id, upgraded) in upgrades {
@@ -15700,6 +15707,51 @@ mod tests {
         .expect("Apotheosis resolves");
         assert_eq!(next.piles.hand[0].content_id, STRIKE_R_PLUS_ID);
         assert_eq!(next.piles.exhaust_pile[0].content_id, DEFEND_R_PLUS_ID);
+        assert_eq!(next.piles.exhaust_pile[1].content_id, APOTHEOSIS_ID);
+    }
+
+    #[test]
+    fn apotheosis_skips_self_but_upgrades_other_apotheosis_and_duplication_copy_upgrades_original()
+    {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), APOTHEOSIS_ID),
+            CardInstance::new(CardId::new(2), APOTHEOSIS_ID),
+        ];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let single = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("single Apotheosis resolves");
+        assert_eq!(single.piles.hand[0].content_id, APOTHEOSIS_PLUS_ID);
+        assert_eq!(single.piles.exhaust_pile[0].content_id, APOTHEOSIS_ID);
+
+        let mut duplicated = state.clone();
+        duplicated.duplication_potion_pending = true;
+        duplicated.duplication_potion_stacks = 1;
+        let after_dup = apply_combat_action(
+            &duplicated,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("duplicated Apotheosis resolves");
+        assert_eq!(after_dup.piles.hand[0].content_id, APOTHEOSIS_PLUS_ID);
+        // The second (copied) Apotheosis runs after the original reaches exhaust_pile,
+        // so it upgrades the original Apotheosis in exhaust_pile.
+        assert_eq!(
+            after_dup.piles.exhaust_pile[0].content_id,
+            APOTHEOSIS_PLUS_ID
+        );
     }
 
     #[test]

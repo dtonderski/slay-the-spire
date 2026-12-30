@@ -621,7 +621,9 @@ pub enum InternalAction {
     ApplyStrengthLossFromFlexPotion {
         amount: i32,
     },
-    UpgradeCombatCards,
+    UpgradeCombatCards {
+        excluded_card_id: Option<CardId>,
+    },
     ApplyWeak {
         target: MonsterId,
         amount: i32,
