@@ -317,8 +317,8 @@ pub fn validate_discard_select_choice(run: &RunState, index: usize) -> SimResult
     let discard_select = combat
         .discard_select()
         .ok_or(SimError::IllegalAction("no discard select is open"))?;
-    // Liquid Memories is a bounded toggle grid. At capacity, deselection and
-    // confirmation stay legal; an additional unselected card is not.
+    // Liquid Memories auto-confirms on reaching max_choices; keep this defensive
+    // guard so manually constructed at-capacity states reject over-capacity picks.
     if discard_select.purpose == DiscardSelectPurpose::LiquidMemoriesReturnToHand
         && !discard_select.selected_discard_indices.contains(&index)
         && discard_select.selected_discard_indices.len() >= discard_select.max_choices
@@ -336,7 +336,16 @@ pub fn validate_discard_select_confirm(run: &RunState) -> SimResult<()> {
     let discard_select = combat
         .discard_select()
         .ok_or(SimError::IllegalAction("no discard select is open"))?;
-    if discard_select.selected_discard_index.is_none() {
+    if discard_select.purpose == DiscardSelectPurpose::LiquidMemoriesReturnToHand {
+        let selected_count = if discard_select.selected_discard_indices.is_empty() {
+            usize::from(discard_select.selected_discard_index.is_some())
+        } else {
+            discard_select.selected_discard_indices.len()
+        };
+        if selected_count < discard_select.max_choices {
+            return Err(SimError::IllegalAction("discard select choice is required"));
+        }
+    } else if discard_select.selected_discard_index.is_none() {
         return Err(SimError::IllegalAction("discard select choice is required"));
     }
     Ok(())
@@ -532,7 +541,7 @@ pub(crate) fn apply_validated_discard_select_choice_owned(
     ) || (purpose == DiscardSelectPurpose::LiquidMemoriesReturnToHand
         && combat
             .discard_select()
-            .is_some_and(|select| select.max_choices == 1))
+            .is_some_and(|select| select.selected_discard_indices.len() >= select.max_choices))
     {
         let exhaust_before = combat.piles.exhaust_pile.len();
         let handled_dead_branch_count = confirm_discard_select(&mut combat)?;
@@ -4430,13 +4439,14 @@ mod tests {
     }
 
     #[test]
-    fn liquid_memories_sacred_bark_does_not_advertise_over_capacity_choices() {
+    fn liquid_memories_sacred_bark_auto_confirms_on_second_choice_in_selection_order() {
         let mut run = RunState::combat_fixture();
         run.relics.push(crate::Relic::SacredBark);
         run.potions = vec![Potion::LiquidMemories];
         run.empty_potion_slots = vec![1, 2];
         {
             let combat = run.combat.as_mut().expect("combat fixture");
+            combat.piles.hand.truncate(2);
             combat.piles.discard_pile = vec![
                 CardInstance::new(CardId::new(10_000), STRIKE_R_ID),
                 CardInstance::new(CardId::new(10_001), STRIKE_R_ID),
@@ -4453,60 +4463,87 @@ mod tests {
             },
         )
         .expect("Liquid Memories opens a two-card grid with Sacred Bark");
-        let first = apply_discard_select_choice(&opened, 0).expect("select first card");
-        let full = apply_discard_select_choice(&first, 1).expect("select second card");
-        let combat = full.combat.as_ref().expect("combat remains open");
-        let select = combat
-            .discard_select()
-            .expect("grid stays open at capacity");
-        assert_eq!(select.max_choices, 2);
-        assert_eq!(select.selected_discard_indices, vec![0, 1]);
 
-        let legal = legal_run_decision_actions(&full).expect("legal actions");
+        // First pick keeps the grid open, allows toggling/deselecting, and does not advertise
+        // CONFIRM because BetterDiscardPileToHandAction opens with anyNumber=false.
+        let first = apply_discard_select_choice(&opened, 3).expect("select first card (Bash)");
+        let select = first
+            .combat
+            .as_ref()
+            .and_then(CombatState::discard_select)
+            .expect("grid stays open after 1 of 2 choices");
+        assert_eq!(select.max_choices, 2);
+        assert_eq!(select.selected_discard_indices, vec![3]);
+
+        let legal = legal_run_decision_actions(&first).expect("legal actions");
         let choose =
             |index| crate::RunDecisionAction::Run(RunAction::ChooseDiscardSelect { index });
-        assert!(legal.contains(&choose(0)), "deselecting slot 0 stays legal");
-        assert!(legal.contains(&choose(1)), "deselecting slot 1 stays legal");
+        assert!(legal.contains(&choose(0)));
+        assert!(legal.contains(&choose(3)), "deselecting slot 3 stays legal");
         assert!(
-            !legal.contains(&choose(2)),
-            "an unselected third card must not be advertised"
+            !legal.contains(&crate::RunDecisionAction::Run(
+                RunAction::ConfirmDiscardSelect
+            )),
+            "early CONFIRM is illegal when only 1 of 2 mandatory picks is selected"
         );
-        assert!(
-            !legal.contains(&choose(3)),
-            "an unselected fourth card must not be advertised"
+        assert_eq!(
+            apply_discard_select_confirm(&first),
+            Err(SimError::IllegalAction("discard select choice is required"))
         );
-        assert!(legal.contains(&crate::RunDecisionAction::Run(
-            RunAction::ConfirmDiscardSelect
-        )));
 
-        for action in &legal {
-            if matches!(
-                action,
-                crate::RunDecisionAction::Run(RunAction::ChooseDiscardSelect { .. })
-                    | crate::RunDecisionAction::Run(RunAction::ConfirmDiscardSelect)
-            ) {
-                crate::apply_run_decision_action(&full, *action)
-                    .unwrap_or_else(|_| panic!("advertised action must apply: {action:?}"));
-            }
-        }
+        // Deselecting slot 3 returns to 0 selected cards.
+        let deselected = apply_discard_select_choice(&first, 3).expect("deselect slot 3");
+        assert!(deselected
+            .combat
+            .as_ref()
+            .and_then(CombatState::discard_select)
+            .expect("grid stays open after deselect")
+            .selected_discard_indices
+            .is_empty());
 
-        let deselected = apply_discard_select_choice(&full, 1).expect("deselect second card");
-        let reselected = apply_discard_select_choice(&deselected, 2)
-            .expect("after deselect, a different card is legal");
-        let confirmed = apply_discard_select_confirm(&reselected).expect("confirm two cards");
+        // Selecting slot 2 (Defend) then slot 0 (Strike) auto-confirms immediately in selection
+        // order (Defend before Strike), matching GridCardSelectScreen (!anyNumber) and
+        // BetterDiscardPileToHandAction.
+        let pick1 = apply_discard_select_choice(&deselected, 2).expect("select Defend");
+        let confirmed = apply_discard_select_choice(&pick1, 0)
+            .expect("selecting second card auto-confirms Liquid Memories");
         let combat = confirmed.combat.expect("combat remains open");
         assert!(combat.decision.is_none());
         assert_eq!(combat.piles.discard_pile.len(), 2);
-        assert!(combat
-            .piles
-            .hand
-            .iter()
-            .any(|card| card.id == CardId::new(10_000) && card.temp_cost == Some(0)));
-        assert!(combat
-            .piles
-            .hand
-            .iter()
-            .any(|card| card.id == CardId::new(10_002) && card.temp_cost == Some(0)));
+        assert_eq!(combat.piles.hand.len(), 4);
+        assert_eq!(combat.piles.hand[2].id, CardId::new(10_002));
+        assert_eq!(combat.piles.hand[2].temp_cost, Some(0));
+        assert_eq!(combat.piles.hand[3].id, CardId::new(10_000));
+        assert_eq!(combat.piles.hand[3].temp_cost, Some(0));
+
+        // With 9 cards in hand and Sacred Bark, only the first selected card enters hand at
+        // cost 0 while the second selected card remains untouched in discard_pile.
+        let mut nine_hand = run;
+        {
+            let combat = nine_hand.combat.as_mut().expect("combat fixture");
+            combat.piles.hand = (1..=9)
+                .map(|id| CardInstance::new(CardId::new(100 + id), STRIKE_R_ID))
+                .collect();
+        }
+        let opened_nine = apply_potion_action(
+            &nine_hand,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Liquid Memories opens with 9-card hand");
+        let pick1 = apply_discard_select_choice(&opened_nine, 3).expect("select Bash first");
+        let resolved_nine =
+            apply_discard_select_choice(&pick1, 0).expect("select Strike second to auto-confirm");
+        let combat_nine = resolved_nine.combat.expect("combat remains open");
+        assert!(combat_nine.decision.is_none());
+        assert_eq!(combat_nine.piles.hand.len(), 10);
+        assert_eq!(combat_nine.piles.hand[9].id, CardId::new(10_003));
+        assert_eq!(combat_nine.piles.hand[9].temp_cost, Some(0));
+        assert_eq!(combat_nine.piles.discard_pile.len(), 3);
+        assert_eq!(combat_nine.piles.discard_pile[0].id, CardId::new(10_000));
+        assert_eq!(combat_nine.piles.discard_pile[0].temp_cost, None);
     }
 
     #[test]
