@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 import random
 import time
 from pathlib import Path
@@ -13,8 +14,10 @@ import torch
 from collector import (
     MAX_ACTIONS_ACT1,
     MAX_ACTIONS_HEART,
+    CollectedBatch,
     EpisodeResult,
     Objective,
+    RolloutWorkerPool,
     collect_episodes,
 )
 from models import CombatActor, CombatCritic, MacroActor, MacroCritic
@@ -178,7 +181,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--wandb-project", default=DEFAULT_WANDB_PROJECT)
     p.add_argument("--wandb-group", default=None)
     p.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default="online")
+    p.add_argument(
+        "--collect-workers",
+        type=int,
+        default=None,
+        help="Persistent CPU collection workers (0 = single-process on --device; default: auto)",
+    )
+    p.add_argument("--no-compile", action="store_true", help="Disable torch.compile on CUDA encoders")
     args = p.parse_args(argv)
+
+    if args.collect_workers is None:
+        args.collect_workers = min(12, max(0, (os.cpu_count() or 1) // 2)) if args.batch_size >= 16 else 0
 
     objective: Objective = args.objective
     max_actions = (
@@ -239,11 +252,17 @@ def main(argv: list[str] | None = None) -> None:
     combat_critic = CombatCritic(width=args.width, layers=args.layers).to(device)
     macro_actor = MacroActor(width=args.width, layers=args.layers).to(device)
     macro_critic = MacroCritic(width=args.width, layers=args.layers).to(device)
+    if device.type == "cuda" and not args.no_compile:
+        combat_actor.backbone.compile_encoder()
+        combat_critic.backbone.compile_encoder()
+        macro_actor.backbone.compile_encoder()
+        macro_critic.backbone.compile_encoder()
 
-    combat_actor_opt = torch.optim.Adam(combat_actor.parameters(), lr=args.lr_actor)
-    combat_critic_opt = torch.optim.Adam(combat_critic.parameters(), lr=args.lr_critic)
-    macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=args.lr_actor)
-    macro_critic_opt = torch.optim.Adam(macro_critic.parameters(), lr=args.lr_critic)
+    use_fused = device.type == "cuda"
+    combat_actor_opt = torch.optim.Adam(combat_actor.parameters(), lr=args.lr_actor, fused=use_fused)
+    combat_critic_opt = torch.optim.Adam(combat_critic.parameters(), lr=args.lr_critic, fused=use_fused)
+    macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=args.lr_actor, fused=use_fused)
+    macro_critic_opt = torch.optim.Adam(macro_critic.parameters(), lr=args.lr_critic, fused=use_fused)
 
     ppo_cfg = PPOConfig(
         epochs=args.ppo_epochs,
@@ -261,6 +280,38 @@ def main(argv: list[str] | None = None) -> None:
     total_train_episodes = 0
     last_iteration = 0
 
+    pool = (
+        RolloutWorkerPool(args.collect_workers, width=args.width, layers=args.layers)
+        if args.collect_workers > 0
+        else None
+    )
+
+    def collect_batch(
+        seeds: list[str], pseeds: list[int], *, greedy: bool, record_steps: bool
+    ) -> list[EpisodeResult] | CollectedBatch:
+        if pool is not None:
+            return pool.collect(
+                seeds,
+                pseeds,
+                combat_actor,
+                macro_actor,
+                objective=objective,
+                greedy=greedy,
+                max_actions=max_actions,
+                record_steps=record_steps,
+            )
+        return collect_episodes(
+            seeds,
+            pseeds,
+            combat_actor,
+            macro_actor,
+            device=device,
+            objective=objective,
+            greedy=greedy,
+            max_actions=max_actions,
+            record_steps=record_steps,
+        )
+
     try:
         with metrics_path.open("x") as mfile:
 
@@ -273,16 +324,10 @@ def main(argv: list[str] | None = None) -> None:
             def run_eval(iteration: int) -> float:
                 nonlocal best_key
                 t0 = time.monotonic()
-                eps = collect_episodes(
-                    val_seeds,
-                    [100000 + i for i in range(len(val_seeds))],
-                    combat_actor,
-                    macro_actor,
-                    device=device,
-                    objective=objective,
-                    greedy=True,
-                    max_actions=max_actions,
+                res = collect_batch(
+                    val_seeds, [100000 + i for i in range(len(val_seeds))], greedy=True, record_steps=False
                 )
+                eps = res.episodes if isinstance(res, CollectedBatch) else res
                 stats = summarize_episodes(eps, time.monotonic() - t0)
                 row = {
                     "kind": "eval",
@@ -361,16 +406,8 @@ def main(argv: list[str] | None = None) -> None:
                     policy_seeds.append(py_rng.getrandbits(63))
 
                 t0 = time.monotonic()
-                eps = collect_episodes(
-                    train_seeds,
-                    policy_seeds,
-                    combat_actor,
-                    macro_actor,
-                    device=device,
-                    objective=objective,
-                    greedy=False,
-                    max_actions=max_actions,
-                )
+                collected = collect_batch(train_seeds, policy_seeds, greedy=False, record_steps=True)
+                eps = collected.episodes if isinstance(collected, CollectedBatch) else collected
                 coll_s = time.monotonic() - t0
                 ep_stats = summarize_episodes(eps, coll_s)
                 total_train_episodes += len(eps)
@@ -388,7 +425,7 @@ def main(argv: list[str] | None = None) -> None:
                     )
                 else:
                     upd_stats = ppo_update(
-                        eps,
+                        collected,
                         combat_actor,
                         combat_critic,
                         macro_actor,
@@ -458,6 +495,8 @@ def main(argv: list[str] | None = None) -> None:
             if last_iteration > 0 and last_iteration % args.eval_every != 0 and time.monotonic() < deadline:
                 run_eval(last_iteration)
     finally:
+        if pool is not None:
+            pool.close()
         wall_s = time.monotonic() - started
         tracker.update_summary(
             {

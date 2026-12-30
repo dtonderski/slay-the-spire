@@ -1,9 +1,10 @@
 """Public position-free token macro observation encoder + anti-loop public restrictions."""
 
 import hashlib
-from collections import Counter
+import math
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 import torch
@@ -18,16 +19,12 @@ from sts_sim import (
 )
 from sts_sim.observations.common import Card, CardSlot, PotionSlot, Relic
 from sts_sim.observations.screens import (
-    EventChoice,
     EventScreen,
     GridScreen,
     MapNode,
     MapScreen,
-    QueuedCardReward,
-    RelicOffer,
     RewardScreen,
     ShopCardOffer,
-    ShopOffer,
     ShopScreen,
     TreasureScreen,
 )
@@ -51,6 +48,7 @@ _POTION = {name: _POTION0 + i for i, name in enumerate(_POTIONS)}
 
 IDS = 6
 ROOMS = ("combat", "elite", "event", "rest", "shop", "treasure", "boss")
+_ROOM_INDEX = {room: idx for idx, room in enumerate(ROOMS)}
 HP_FRACTION, HP, MAX_HP, GOLD, FLOOR, DECK_SIZE, RUBY, EMERALD, SAPPHIRE, FINAL_ACT = range(10)
 PRICE, AFFORDABLE, AMOUNT, DISTANCE, BURNING, UPGRADES = range(10, 16)
 AHEAD = 16
@@ -58,8 +56,6 @@ COST, COST_MODIFIED, TEMPORARY, DYNAMIC, SELECTED = range(AHEAD + len(ROOMS), AH
 COUNTERS = SELECTED + 1
 COUNTER_SLOTS = 3
 MACRO_NUMBERS = COUNTERS + COUNTER_SLOTS
-
-Token = tuple[list[int], dict[int, float]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,13 +148,7 @@ def macro_eligibility(
     closed_card_rewards: ClosedCardRewards | None = None,
     avoid_prismatic: bool = True,
 ) -> tuple[bool, ...]:
-    """Public-only anti-loop restrictions (native legality unchanged).
-
-    - Commit room exit (`return_to_room`) and merchant exit (`enter_shop` after `leave_shop`).
-    - Direct campfire smithing (`rest_open_smith` masked whenever `rest_smith` is legal).
-    - Closing a card reward without taking a card is final (`closed_card_rewards`).
-    - Avoid visible optional Prismatic Shard (unsupported cross-color cards, Issue #202).
-    """
+    """Public-only anti-loop restrictions (native legality unchanged)."""
     direct_smith = any(a.kind == "rest_smith" for a in actions)
     has_confirm_grid = isinstance(observation.screen, GridScreen) and any(a.kind == "confirm_grid" for a in actions)
     has_boss_proceed = (
@@ -170,9 +160,7 @@ def macro_eligibility(
     belt_full = bool(observation.context.potion_slots) and all(
         slot.content_key is not None for slot in observation.context.potion_slots
     )
-    closed = closed_card_rewards
-    if closed is not None and all(a.kind in _OPEN_CARD_REWARD for a in actions):
-        closed = None
+    closed = None if (closed_card_rewards is not None and all(a.kind in _OPEN_CARD_REWARD for a in actions)) else closed_card_rewards
 
     def at(items: tuple, slot: int | None):
         if slot is None or not 0 <= slot < len(items):
@@ -195,33 +183,25 @@ def macro_eligibility(
             assert isinstance(observation.screen, RewardScreen)
             key = at(observation.screen.boss_relic_choices, action.reward_slot)
 
-        blocked_shard = avoid_prismatic and len(actions) > 1 and key == RelicKey.PRISMATIC_SHARD
-        blocked_nav = action.kind == "return_to_room" or (shop_finished and action.kind == "enter_shop")
-        blocked_smith = direct_smith and action.kind == "rest_open_smith"
-        blocked_reopen = closed is not None and closed.blocks(observation, action)
-        blocked_boss_skip = action.kind == "skip_reward" and has_boss_proceed
-        blocked_full_potion = (
-            action.kind == "take_potion_reward" and belt_full and not has_sozu and len(actions) > 1
-        )
-        blocked_grid_toggle = False
+        blocked_grid = False
         if isinstance(observation.screen, GridScreen):
             gs = observation.screen
             if action.kind == "toggle_grid_card":
-                already_selected = action.card_slot == gs.selected or action.card_slot in gs.selected_indices
-                blocked_grid_toggle = has_confirm_grid or already_selected
+                blocked_grid = has_confirm_grid or action.card_slot == gs.selected or action.card_slot in gs.selected_indices
             elif action.kind == "cancel_grid" and len(actions) > 1:
-                blocked_grid_toggle = True
-        result.append(
-            not (
-                blocked_shard
-                or blocked_nav
-                or blocked_smith
-                or blocked_reopen
-                or blocked_boss_skip
-                or blocked_full_potion
-                or blocked_grid_toggle
-            )
+                blocked_grid = True
+
+        blocked = (
+            (avoid_prismatic and len(actions) > 1 and key == RelicKey.PRISMATIC_SHARD)
+            or action.kind == "return_to_room"
+            or (shop_finished and action.kind == "enter_shop")
+            or (direct_smith and action.kind == "rest_open_smith")
+            or (closed is not None and closed.blocks(observation, action))
+            or (action.kind == "skip_reward" and has_boss_proceed)
+            or (action.kind == "take_potion_reward" and belt_full and not has_sozu and len(actions) > 1)
+            or blocked_grid
         )
+        result.append(not blocked)
 
     if not any(result):
         raise ValueError("Policy restriction left no eligible macro action")
@@ -234,53 +214,119 @@ def _text(text: str) -> int:
     return _TEXT0 + int.from_bytes(digest, "little") % TEXT_BUCKETS
 
 
-def _card(card: Card) -> Token:
+_T_SUMMARY = _text("type=summary")
+_T_DECK = _text("type=deck")
+_T_REWARD_CARD = _text("type=reward_card")
+_T_SHOP_OFFER = _text("type=shop_offer")
+_T_RELIC = _text("type=relic")
+_T_POTION = _text("type=potion")
+_T_EMPTY = _text("empty")
+_T_MAP = _text("type=map")
+_T_CANDIDATE = _text("type=candidate")
+_T_UPGRADED = _text("upgraded")
+_T_BOTTLED = _text("bottled")
+
+
+@lru_cache(maxsize=4096)
+def _tag(prefix: str, value: object) -> int:
+    return _text(f"{prefix}{value}")
+
+
+@lru_cache(maxsize=4096)
+def _card_encoded(card: Card) -> tuple[tuple[int, ...], tuple[float, float, float, float, float]]:
     key = card.content_key.value
-    ids = [_CARD[key.removesuffix("+")]]
+    c_ids: list[int] = [_CARD[key.removesuffix("+")]]
     if key.endswith("+") or card.upgrade_level:
-        ids.append(_text("upgraded"))
+        c_ids.append(_T_UPGRADED)
     if card.bottled:
-        ids.append(_text("bottled"))
-    values = card.dynamic
-    dynamic = sum(
-        v or 0
-        for v in (
-            values.rampage_damage_bonus,
-            values.ritual_dagger_damage_bonus,
-            values.windmill_retain_damage,
-            values.steam_barrier_block_reduction,
-        )
+        c_ids.append(_T_BOTTLED)
+    v = card.dynamic
+    dyn = (
+        (v.rampage_damage_bonus or 0)
+        + (v.ritual_dagger_damage_bonus or 0)
+        + (v.windmill_retain_damage or 0)
+        + (v.steam_barrier_block_reduction or 0)
     )
-    return ids, {
-        UPGRADES: card.upgrade_level / 5.0,
-        COST: card.cost / 3.0,
-        COST_MODIFIED: float(card.cost_is_modified),
-        TEMPORARY: float(card.temporary),
-        DYNAMIC: dynamic / 10.0,
-    }
+    return tuple(c_ids), (card.upgrade_level / 5.0, card.cost / 3.0, float(card.cost_is_modified), float(card.temporary), dyn / 10.0)
 
 
-def _relic(relic: Relic) -> Token:
-    if len(relic.state) > COUNTER_SLOTS:
-        raise ValueError(f"Too many public counters on {relic.content_key.value}")
-    counters = sorted(relic.state, key=lambda c: c.key.value)
-    return [_text("type=relic"), _RELIC[relic.content_key.value]], {
-        COUNTERS + i: c.value / 10.0 for i, c in enumerate(counters)
-    }
+def _write_card(ids: np.ndarray, numbers: np.ndarray, row: int, col0: int, card: Card) -> int:
+    c_ids, c_nums = _card_encoded(card)
+    for k, cid in enumerate(c_ids):
+        ids[row, col0 + k] = cid
+    numbers[row, UPGRADES] = c_nums[0]
+    numbers[row, COST] = c_nums[1]
+    numbers[row, COST_MODIFIED] = c_nums[2]
+    numbers[row, TEMPORARY] = c_nums[3]
+    numbers[row, DYNAMIC] = c_nums[4]
+    return col0 + len(c_ids)
 
 
-def _price(gold: int, value: int) -> dict[int, float]:
-    return {PRICE: value / 100.0, AFFORDABLE: float(gold >= value)}
+class _IdCache:
+    """Bounded identity-checked cache for immutable sts_sim tuples (avoids recursive hashing)."""
+
+    __slots__ = ("_store", "_limit")
+
+    def __init__(self, limit: int = 512) -> None:
+        self._store: dict[Any, tuple[object, Any]] = {}
+        self._limit = limit
+
+    def get(self, key: Any, owner: object) -> Any:
+        hit = self._store.get(key)
+        return hit[1] if hit is not None and hit[0] is owner else None
+
+    def put(self, key: Any, owner: object, val: Any) -> Any:
+        if len(self._store) >= self._limit:
+            self._store.clear()
+        self._store[key] = (owner, val)
+        return val
 
 
-def _shop_offer(gold: int, offer: ShopOffer) -> Token:
-    if isinstance(offer, ShopCardOffer):
-        ids, numbers = _card(offer.card)
-    else:
-        key = offer.content_key
-        ids = [_RELIC[key.value] if isinstance(key, RelicKey) else _POTION[key.value]]
-        numbers = {}
-    return [_text("type=shop_offer"), *ids], numbers | _price(gold, offer.price)
+_DECK_CACHE = _IdCache(512)
+_RELIC_CACHE = _IdCache(512)
+_POTION_CACHE = _IdCache(512)
+_MAP_CACHE = _IdCache(512)
+_MAP_AHEAD_CACHE = _IdCache(2048)
+
+
+def _deck_arrays(deck: tuple[Card, ...]) -> tuple[np.ndarray, np.ndarray]:
+    hit = _DECK_CACHE.get(id(deck), deck)
+    if hit is not None:
+        return hit
+    d_ids = np.zeros((len(deck), IDS), dtype=np.int64)
+    d_nums = np.zeros((len(deck), MACRO_NUMBERS), dtype=np.float32)
+    for i, card in enumerate(deck):
+        d_ids[i, 0] = _T_DECK
+        _write_card(d_ids, d_nums, i, 1, card)
+    return _DECK_CACHE.put(id(deck), deck, (d_ids, d_nums))
+
+
+def _relics_arrays(relics: tuple[Relic, ...]) -> tuple[np.ndarray, np.ndarray]:
+    hit = _RELIC_CACHE.get(id(relics), relics)
+    if hit is not None:
+        return hit
+    r_ids = np.zeros((len(relics), IDS), dtype=np.int64)
+    r_nums = np.zeros((len(relics), MACRO_NUMBERS), dtype=np.float32)
+    for i, relic in enumerate(relics):
+        if len(relic.state) > COUNTER_SLOTS:
+            raise ValueError(f"Too many public counters on {relic.content_key.value}")
+        r_ids[i, 0] = _T_RELIC
+        r_ids[i, 1] = _RELIC[relic.content_key.value]
+        if relic.state:
+            for j, c in enumerate(sorted(relic.state, key=lambda x: x.key.value)):
+                r_nums[i, COUNTERS + j] = c.value / 10.0
+    return _RELIC_CACHE.put(id(relics), relics, (r_ids, r_nums))
+
+
+def _potions_ids(potion_slots: tuple[PotionSlot, ...]) -> np.ndarray:
+    hit = _POTION_CACHE.get(id(potion_slots), potion_slots)
+    if hit is not None:
+        return hit
+    p_ids = np.zeros((len(potion_slots), IDS), dtype=np.int64)
+    for i, slot in enumerate(potion_slots):
+        p_ids[i, 0] = _T_POTION
+        p_ids[i, 1] = _POTION[slot.content_key.value] if slot.content_key is not None else _T_EMPTY
+    return _POTION_CACHE.put(id(potion_slots), potion_slots, p_ids)
 
 
 def _ahead(nodes: tuple[MapNode, ...], start: tuple[int, ...]) -> dict[int, int]:
@@ -297,125 +343,122 @@ def _ahead(nodes: tuple[MapNode, ...], start: tuple[int, ...]) -> dict[int, int]
     return distance
 
 
-@lru_cache(maxsize=256)
-def _map_tokens(screen: MapScreen) -> tuple[Token, ...]:
-    return tuple(
-        (
-            [_text("type=map"), _text(f"room={screen.nodes[slot].room_kind}")],
-            {DISTANCE: dist / 15.0, BURNING: float(screen.nodes[slot].burning_elite)},
-        )
-        for slot, dist in _ahead(screen.nodes, screen.reachable_nodes).items()
-    )
+def _map_arrays(screen: MapScreen) -> tuple[np.ndarray, np.ndarray]:
+    nodes, reach = screen.nodes, screen.reachable_nodes
+    key = (id(nodes), reach)
+    hit = _MAP_CACHE.get(key, nodes)
+    if hit is not None:
+        return hit
+    ahead = _ahead(nodes, reach)
+    m_ids = np.zeros((len(ahead), IDS), dtype=np.int64)
+    m_nums = np.zeros((len(ahead), MACRO_NUMBERS), dtype=np.float32)
+    for i, (slot, dist) in enumerate(ahead.items()):
+        nd = nodes[slot]
+        m_ids[i, 0] = _T_MAP
+        m_ids[i, 1] = _tag("room=", nd.room_kind)
+        m_nums[i, DISTANCE] = dist / 15.0
+        m_nums[i, BURNING] = float(nd.burning_elite)
+    return _MAP_CACHE.put(key, nodes, (m_ids, m_nums))
 
 
-def _candidate_facts(observation: Observation, action: PolicyAction) -> tuple[object, ...]:
-    facts: list[object] = [action]
-
-    def at(items: tuple, slot: int | None) -> object:
-        if slot is None or not 0 <= slot < len(items):
-            raise ValueError(f"Unresolved public candidate reference: {action.kind}")
-        return items[slot]
-
-    if action.potion_slot is not None:
-        facts.append(at(observation.context.potion_slots, action.potion_slot))
-    if observation.kind == "event" and action.kind == "choose_event_option":
-        assert isinstance(observation.screen, EventScreen)
-        facts.append(at(observation.screen.choices, action.option_slot))
-    if action.card_slot is not None:
-        cards = observation.screen.cards if isinstance(observation.screen, GridScreen) else observation.context.deck
-        facts.append(at(cards, action.card_slot))
-    if action.node_slot is not None:
-        assert isinstance(observation.screen, MapScreen)
-        node = observation.screen.nodes[action.node_slot]
-        facts.extend((node, tuple(observation.screen.nodes[i] for i in node.children)))
-    if action.shop_slot is not None:
-        assert isinstance(observation.screen, ShopScreen)
-        offers = {
-            "buy_shop_card": observation.screen.cards,
-            "buy_shop_relic": observation.screen.relics,
-            "buy_shop_potion": observation.screen.potions,
-        }
-        facts.append(at(offers[action.kind], action.shop_slot))
-    if isinstance(observation.screen, RewardScreen):
-        screen = observation.screen
-        if action.reward_slot is not None:
-            offers = {
-                "take_card_reward": screen.cards,
-                "take_relic_reward_at": screen.relic_offers,
-                "choose_boss_relic_reward": screen.boss_relic_choices,
-                "open_queued_card_reward": screen.queued_card_rewards,
-                "take_potion_reward": screen.potion_offers or (screen.potion_offer,),
-            }
-            facts.append(at(offers[action.kind], action.reward_slot))
-        if action.kind == "take_relic_reward":
-            facts.append(screen.relic_offer)
-        if action.kind == "take_sapphire_key":
-            facts.append(at(screen.relic_offers, screen.sapphire_key_relic_slot))
-        if action.kind in ("take_gold_reward", "take_stolen_gold_reward"):
-            facts.append(screen.gold_offer if action.kind == "take_gold_reward" else screen.stolen_gold_offer)
-    return tuple(facts)
+def _map_node_ahead_vec(nodes: tuple[MapNode, ...], node_slot: int) -> np.ndarray:
+    key = (id(nodes), node_slot)
+    hit = _MAP_AHEAD_CACHE.get(key, nodes)
+    if hit is not None:
+        return hit
+    vec = np.zeros(len(ROOMS), dtype=np.float32)
+    ahead = _ahead(nodes, nodes[node_slot].children)
+    if ahead:
+        counts = [0] * len(ROOMS)
+        for slot in ahead:
+            idx = _ROOM_INDEX.get(nodes[slot].room_kind)
+            if idx is not None:
+                counts[idx] += 1
+        denom = max(1, sum(counts))
+        for col, c in enumerate(counts):
+            vec[col] = c / denom
+    return _MAP_AHEAD_CACHE.put(key, nodes, vec)
 
 
-def _candidate_token(observation: Observation, action: PolicyAction) -> Token:
-    ids = [_text("type=candidate"), _text(f"kind={action.kind}")]
-    numbers: dict[int, float] = {}
+def _write_candidate(ids: np.ndarray, numbers: np.ndarray, row: int, observation: Observation, action: PolicyAction) -> None:
+    ids[row, 0] = _T_CANDIDATE
+    ids[row, 1] = _tag("kind=", action.kind)
+    col = 2
     gold = observation.context.gold
     screen = observation.screen
+    kind = action.kind
 
-    if action.kind == "open_shop_remove":
+    def at(items: tuple, slot: int | None):
+        if slot is None or not 0 <= slot < len(items):
+            raise ValueError(f"Unresolved public candidate reference: {kind}")
+        return items[slot]
+
+    if kind == "open_shop_remove":
         assert isinstance(screen, ShopScreen) and screen.remove_cost is not None
-        numbers.update(_price(gold, screen.remove_cost))
-
-    for fact in _candidate_facts(observation, action)[1:]:
-        if isinstance(fact, CardSlot):
-            fact = fact.card
-        if isinstance(fact, Card):
-            c_ids, c_nums = _card(fact)
-            ids += c_ids
-            numbers |= c_nums
-            if action.kind == "toggle_grid_card":
-                assert isinstance(screen, GridScreen)
-                numbers[SELECTED] = float(
-                    action.card_slot == screen.selected or action.card_slot in screen.selected_indices
-                )
-        elif isinstance(fact, ShopCardOffer):
-            c_ids, c_nums = _card(fact.card)
-            ids += c_ids
-            numbers |= c_nums
-            numbers.update(_price(gold, fact.price))
-        elif isinstance(fact, ShopOffer):
-            key = fact.content_key
-            ids.append(_RELIC[key.value] if isinstance(key, RelicKey) else _POTION[key.value])
-            numbers.update(_price(gold, fact.price))
-        elif isinstance(fact, RelicOffer):
-            ids.append(_RELIC[fact.content_key.value])
-        elif isinstance(fact, RelicKey):
-            ids.append(_RELIC[fact.value])
-        elif isinstance(fact, PotionKey):
-            ids.append(_POTION[fact.value])
-        elif isinstance(fact, PotionSlot):
-            if fact.content_key is not None:
-                ids.append(_POTION[fact.content_key.value])
-        elif isinstance(fact, EventChoice):
-            assert isinstance(screen, EventScreen)
-            ids.append(_text(f"choice={screen.event.value}:{fact.label}"))
-        elif isinstance(fact, MapNode):
-            assert isinstance(screen, MapScreen)
-            ids.append(_text(f"room={fact.room_kind}"))
-            numbers[BURNING] = float(fact.burning_elite)
-            rooms: Counter[str] = Counter(screen.nodes[slot].room_kind for slot in _ahead(screen.nodes, fact.children))
-            denom = max(1, sum(rooms.values()))
-            for col, room in enumerate(ROOMS):
-                numbers[AHEAD + col] = rooms[room] / denom
-        elif isinstance(fact, QueuedCardReward):
-            numbers[AMOUNT] = fact.choice_count / 100.0
-        elif isinstance(fact, int):
-            numbers[AMOUNT] = fact / 100.0
-        elif isinstance(fact, tuple) or fact is None:
-            continue
+        numbers[row, PRICE], numbers[row, AFFORDABLE] = screen.remove_cost / 100.0, float(gold >= screen.remove_cost)
+    if action.potion_slot is not None:
+        pslot = at(observation.context.potion_slots, action.potion_slot)
+        if pslot.content_key is not None:
+            ids[row, col] = _POTION[pslot.content_key.value]
+            col += 1
+    if observation.kind == "event" and kind == "choose_event_option":
+        assert isinstance(screen, EventScreen)
+        ids[row, col] = _tag(f"choice={screen.event.value}:", at(screen.choices, action.option_slot).label)
+        col += 1
+    if action.card_slot is not None:
+        cards = screen.cards if isinstance(screen, GridScreen) else observation.context.deck
+        item = at(cards, action.card_slot)
+        col = _write_card(ids, numbers, row, col, item.card if isinstance(item, CardSlot) else item)
+        if kind == "toggle_grid_card":
+            assert isinstance(screen, GridScreen)
+            numbers[row, SELECTED] = float(action.card_slot == screen.selected or action.card_slot in screen.selected_indices)
+    if action.node_slot is not None:
+        assert isinstance(screen, MapScreen)
+        node = screen.nodes[action.node_slot]
+        ids[row, col] = _tag("room=", node.room_kind)
+        col += 1
+        numbers[row, BURNING] = float(node.burning_elite)
+        numbers[row, AHEAD : AHEAD + len(ROOMS)] = _map_node_ahead_vec(screen.nodes, action.node_slot)
+    if action.shop_slot is not None:
+        assert isinstance(screen, ShopScreen)
+        if kind == "buy_shop_card":
+            offer = at(screen.cards, action.shop_slot)
+            col = _write_card(ids, numbers, row, col, offer.card)
         else:
-            raise TypeError(f"Unsupported candidate fact: {type(fact).__name__}")
-    return ids, numbers
+            offer = at(screen.relics if kind == "buy_shop_relic" else screen.potions, action.shop_slot)
+            okey = offer.content_key
+            ids[row, col] = _RELIC[okey.value] if isinstance(okey, RelicKey) else _POTION[okey.value]
+            col += 1
+        numbers[row, PRICE], numbers[row, AFFORDABLE] = offer.price / 100.0, float(gold >= offer.price)
+    if isinstance(screen, RewardScreen):
+        if action.reward_slot is not None:
+            if kind == "take_card_reward":
+                col = _write_card(ids, numbers, row, col, at(screen.cards, action.reward_slot).card)
+            elif kind == "take_relic_reward_at":
+                ids[row, col] = _RELIC[at(screen.relic_offers, action.reward_slot).content_key.value]
+                col += 1
+            elif kind == "choose_boss_relic_reward":
+                ids[row, col] = _RELIC[at(screen.boss_relic_choices, action.reward_slot).value]
+                col += 1
+            elif kind == "open_queued_card_reward":
+                numbers[row, AMOUNT] = at(screen.queued_card_rewards, action.reward_slot).choice_count / 100.0
+            elif kind == "take_potion_reward":
+                p_item = at(screen.potion_offers or (screen.potion_offer,), action.reward_slot)
+                if p_item is not None:
+                    ids[row, col] = _POTION[p_item.value]
+                    col += 1
+            else:
+                raise ValueError(f"Unresolved public candidate reference: {kind}")
+        if kind == "take_relic_reward" and screen.relic_offer is not None:
+            ids[row, col] = _RELIC[screen.relic_offer.value]
+            col += 1
+        if kind == "take_sapphire_key":
+            ids[row, col] = _RELIC[at(screen.relic_offers, screen.sapphire_key_relic_slot).content_key.value]
+            col += 1
+        if kind == "take_gold_reward":
+            numbers[row, AMOUNT] = screen.gold_offer / 100.0
+        elif kind == "take_stolen_gold_reward":
+            numbers[row, AMOUNT] = screen.stolen_gold_offer / 100.0
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -426,7 +469,7 @@ class MacroInput:
     numbers: np.ndarray  # [tokens, MACRO_NUMBERS] float32
     count: int
     eligibility: tuple[bool, ...]
-    smith_indices: tuple[int, ...]  # eligible candidate indices whose kind == "rest_smith"
+    smith_indices: tuple[int, ...]
 
 
 def encode_macro(
@@ -451,7 +494,7 @@ def encode_macro(
     )
     smith_indices = tuple(i for i, (a, ok) in enumerate(zip(actions, eligibility, strict=True)) if ok and a.kind == "rest_smith")
 
-    context = observation.context
+    ctx = observation.context
     screen = observation.screen
     detail = (
         screen.event.value
@@ -464,97 +507,200 @@ def encode_macro(
         if isinstance(screen, RewardScreen)
         else ""
     )
-    tokens: list[Token] = [
-        (
-            [
-                _text("type=summary"),
-                _text(f"screen={observation.kind}"),
-                _text(f"act={context.act}"),
-                _text(f"boss={context.act_boss}"),
-                _text(f"detail={detail}"),
-                _text(f"previous={previous.kind if previous else None}"),
-            ],
-            {
-                HP_FRACTION: context.player_hp / max(1, context.player_max_hp),
-                HP: context.player_hp / 100.0,
-                MAX_HP: context.player_max_hp / 100.0,
-                GOLD: float(np.log1p(context.gold)) / 7.0,
-                FLOOR: context.floor / 55.0,
-                DECK_SIZE: len(context.deck) / 40.0,
-                RUBY: float(context.keys.ruby),
-                EMERALD: float(context.keys.emerald),
-                SAPPHIRE: float(context.keys.sapphire),
-                FINAL_ACT: float(context.final_act_available),
-            },
-        )
-    ]
-    for card in context.deck:
-        c_ids, c_nums = _card(card)
-        tokens.append(([_text("type=deck"), *c_ids], c_nums))
-    if isinstance(screen, RewardScreen):
-        for slot in screen.cards:
-            c_ids, c_nums = _card(slot.card)
-            tokens.append(([_text("type=reward_card"), *c_ids], c_nums))
-    if isinstance(screen, ShopScreen):
-        tokens += [
-            _shop_offer(context.gold, offer)
-            for offer in (*screen.cards, *screen.relics, *screen.potions)
-            if not offer.sold
-        ]
-    tokens += [_relic(relic) for relic in context.relics]
-    tokens += [
-        (
-            [_text("type=potion"), _POTION[slot.content_key.value] if slot.content_key is not None else _text("empty")],
-            {},
-        )
-        for slot in context.potion_slots
-    ]
-    if context.map is not None:
-        tokens += _map_tokens(context.map)
-    tokens += [_candidate_token(observation, action) for action in actions]
 
-    ids = np.zeros((len(tokens), IDS), dtype=np.int64)
-    numbers = np.zeros((len(tokens), MACRO_NUMBERS), dtype=np.float32)
-    for row, (t_ids, t_nums) in enumerate(tokens):
-        if len(t_ids) > IDS:
-            raise ValueError(f"Token exceeded {IDS} id slots")
-        ids[row, : len(t_ids)] = t_ids
-        for col, val in t_nums.items():
-            numbers[row, col] = val
+    deck_ids, deck_nums = _deck_arrays(ctx.deck)
+    relic_ids, relic_nums = _relics_arrays(ctx.relics)
+    pot_ids = _potions_ids(ctx.potion_slots)
+    map_ids, map_nums = _map_arrays(ctx.map) if ctx.map is not None else (None, None)
+    reward_cards = screen.cards if isinstance(screen, RewardScreen) else ()
+    shop_offers = [o for o in (*screen.cards, *screen.relics, *screen.potions) if not o.sold] if isinstance(screen, ShopScreen) else ()
+
+    n_deck, n_rc, n_shop, n_rel, n_pot = len(deck_ids), len(reward_cards), len(shop_offers), len(relic_ids), len(pot_ids)
+    n_map = len(map_ids) if map_ids is not None else 0
+    total = 1 + n_deck + n_rc + n_shop + n_rel + n_pot + n_map + len(actions)
+    ids = np.zeros((total, IDS), dtype=np.int64)
+    numbers = np.zeros((total, MACRO_NUMBERS), dtype=np.float32)
+
+    ids[0] = (
+        _T_SUMMARY,
+        _tag("screen=", observation.kind),
+        _tag("act=", ctx.act),
+        _tag("boss=", ctx.act_boss),
+        _tag("detail=", detail),
+        _tag("previous=", previous.kind if previous else None),
+    )
+    numbers[0, HP_FRACTION] = ctx.player_hp / max(1, ctx.player_max_hp)
+    numbers[0, HP] = ctx.player_hp / 100.0
+    numbers[0, MAX_HP] = ctx.player_max_hp / 100.0
+    numbers[0, GOLD] = math.log1p(ctx.gold) / 7.0
+    numbers[0, FLOOR] = ctx.floor / 55.0
+    numbers[0, DECK_SIZE] = n_deck / 40.0
+    numbers[0, RUBY], numbers[0, EMERALD], numbers[0, SAPPHIRE] = float(ctx.keys.ruby), float(ctx.keys.emerald), float(ctx.keys.sapphire)
+    numbers[0, FINAL_ACT] = float(ctx.final_act_available)
+
+    pos = 1
+    if n_deck:
+        ids[pos : pos + n_deck], numbers[pos : pos + n_deck] = deck_ids, deck_nums
+        pos += n_deck
+    for slot in reward_cards:
+        ids[pos, 0] = _T_REWARD_CARD
+        _write_card(ids, numbers, pos, 1, slot.card)
+        pos += 1
+    for offer in shop_offers:
+        ids[pos, 0] = _T_SHOP_OFFER
+        if isinstance(offer, ShopCardOffer):
+            _write_card(ids, numbers, pos, 1, offer.card)
+        else:
+            okey = offer.content_key
+            ids[pos, 1] = _RELIC[okey.value] if isinstance(okey, RelicKey) else _POTION[okey.value]
+        numbers[pos, PRICE], numbers[pos, AFFORDABLE] = offer.price / 100.0, float(ctx.gold >= offer.price)
+        pos += 1
+    if n_rel:
+        ids[pos : pos + n_rel], numbers[pos : pos + n_rel] = relic_ids, relic_nums
+        pos += n_rel
+    if n_pot:
+        ids[pos : pos + n_pot] = pot_ids
+        pos += n_pot
+    if n_map and map_ids is not None and map_nums is not None:
+        ids[pos : pos + n_map], numbers[pos : pos + n_map] = map_ids, map_nums
+        pos += n_map
+    for action in actions:
+        _write_candidate(ids, numbers, pos, observation, action)
+        pos += 1
+
     return MacroInput(ids, numbers, len(actions), eligibility, smith_indices)
 
 
 @dataclass(frozen=True)
-class MacroBatch:
-    ids: Tensor  # [B, max_T, IDS]
-    numbers: Tensor  # [B, max_T, MACRO_NUMBERS]
-    padding: Tensor  # [B, max_T] bool (True where padded)
-    cand_starts: tuple[int, ...]  # start token index of candidates in each row
-    lengths: tuple[int, ...]
-    eligibilities: tuple[tuple[bool, ...], ...]
-    smith_indices: tuple[tuple[int, ...], ...]
+class MacroBatch[A]:
+    """Padded macro batch holding either host NumPy arrays or device PyTorch tensors."""
+
+    ids: A  # [B, max_T, IDS]
+    numbers: A  # [B, max_T, MACRO_NUMBERS]
+    padding: A  # [B, max_T] bool
+    cand_pos: A  # [B, max_C] int64
+    other_mask: A  # [B, max_C] bool
+    smith_mask: A  # [B, max_C] bool
+    safe_smith_mask: A  # [B, max_C] bool
+    has_smith: A  # [B] bool
+    token_lengths: np.ndarray  # [B] int64 (CPU)
+    cand_lengths: np.ndarray  # [B] int64 (CPU)
+
+    @property
+    def bsize(self) -> int:
+        return len(self.token_lengths)
+
+    @property
+    def total_lens(self) -> np.ndarray:
+        return self.token_lengths
+
+    def to_device(self: "MacroBatch[np.ndarray]", device: torch.device) -> "MacroBatch[Tensor]":
+        id_sz = self.ids.size
+        int_buf = torch.from_numpy(np.concatenate((self.ids.reshape(-1), self.cand_pos.reshape(-1)))).to(device)
+        p_sz, om_sz, sm_sz, ssm_sz = self.padding.size, self.other_mask.size, self.smith_mask.size, self.safe_smith_mask.size
+        bool_buf = torch.from_numpy(
+            np.concatenate(
+                (self.padding.reshape(-1), self.other_mask.reshape(-1), self.smith_mask.reshape(-1), self.safe_smith_mask.reshape(-1), self.has_smith)
+            )
+        ).to(device)
+        o1, o2, o3, o4 = p_sz, p_sz + om_sz, p_sz + om_sz + sm_sz, p_sz + om_sz + sm_sz + ssm_sz
+        return MacroBatch(
+            ids=int_buf[:id_sz].view(self.ids.shape),
+            numbers=torch.from_numpy(self.numbers).to(device),
+            padding=bool_buf[:o1].view(self.padding.shape),
+            cand_pos=int_buf[id_sz:].view(self.cand_pos.shape),
+            other_mask=bool_buf[o1:o2].view(self.other_mask.shape),
+            smith_mask=bool_buf[o2:o3].view(self.smith_mask.shape),
+            safe_smith_mask=bool_buf[o3:o4].view(self.safe_smith_mask.shape),
+            has_smith=bool_buf[o4:].view(self.has_smith.shape),
+            token_lengths=self.token_lengths,
+            cand_lengths=self.cand_lengths,
+        )
+
+    def index_select(self: "MacroBatch[Tensor]", idx_np: np.ndarray, idx_gpu: Tensor) -> "MacroBatch[Tensor]":
+        tok_lens = self.token_lengths[idx_np]
+        cnd_lens = self.cand_lengths[idx_np]
+        mt, mc = int(tok_lens.max()), int(cnd_lens.max())
+        return MacroBatch(
+            ids=self.ids.index_select(0, idx_gpu)[:, :mt],
+            numbers=self.numbers.index_select(0, idx_gpu)[:, :mt],
+            padding=self.padding.index_select(0, idx_gpu)[:, :mt],
+            cand_pos=self.cand_pos.index_select(0, idx_gpu)[:, :mc],
+            other_mask=self.other_mask.index_select(0, idx_gpu)[:, :mc],
+            smith_mask=self.smith_mask.index_select(0, idx_gpu)[:, :mc],
+            safe_smith_mask=self.safe_smith_mask.index_select(0, idx_gpu)[:, :mc],
+            has_smith=self.has_smith.index_select(0, idx_gpu),
+            token_lengths=tok_lens,
+            cand_lengths=cnd_lens,
+        )
 
 
-def pack_macro_inputs(inputs: list[MacroInput], device: torch.device) -> MacroBatch:
+def pack_macro_inputs_host(inputs: list[MacroInput]) -> MacroBatch[np.ndarray]:
     if not inputs:
         raise ValueError("Cannot pack empty macro input list")
-    max_t = max(len(row.ids) for row in inputs)
-    ids = np.zeros((len(inputs), max_t, IDS), dtype=np.int64)
-    numbers = np.zeros((len(inputs), max_t, MACRO_NUMBERS), dtype=np.float32)
-    padding = np.ones((len(inputs), max_t), dtype=np.bool_)
-    starts: list[int] = []
+    b = len(inputs)
+    tok_lens = np.fromiter((len(r.ids) for r in inputs), dtype=np.int64, count=b)
+    cnd_lens = np.fromiter((r.count for r in inputs), dtype=np.int64, count=b)
+    mt, mc = int(tok_lens.max()), int(cnd_lens.max())
+    ids = np.zeros((b, mt, IDS), dtype=np.int64)
+    numbers = np.zeros((b, mt, MACRO_NUMBERS), dtype=np.float32)
+    padding = np.ones((b, mt), dtype=np.bool_)
+    cand_pos = np.zeros((b, mc), dtype=np.int64)
+    other_mask = np.zeros((b, mc), dtype=np.bool_)
+    smith_mask = np.zeros((b, mc), dtype=np.bool_)
+    has_smith = np.zeros(b, dtype=np.bool_)
     for i, row in enumerate(inputs):
-        size = len(row.ids)
-        ids[i, :size] = row.ids
-        numbers[i, :size] = row.numbers
-        padding[i, :size] = False
-        starts.append(size - row.count)
+        sz, cnt = int(tok_lens[i]), int(cnd_lens[i])
+        ids[i, :sz], numbers[i, :sz], padding[i, :sz] = row.ids, row.numbers, False
+        cand_pos[i, :cnt] = np.arange(sz - cnt, sz, dtype=np.int64)
+        if row.smith_indices:
+            has_smith[i] = True
+            ss = set(row.smith_indices)
+            for j in row.smith_indices:
+                smith_mask[i, j] = True
+            for j, ok in enumerate(row.eligibility):
+                if ok and j not in ss:
+                    other_mask[i, j] = True
+        else:
+            other_mask[i, :cnt] = row.eligibility
+    safe_smith_mask = smith_mask.copy()
+    safe_smith_mask[~has_smith, 0] = True
+    return MacroBatch(ids, numbers, padding, cand_pos, other_mask, smith_mask, safe_smith_mask, has_smith, tok_lens, cnd_lens)
+
+
+def pack_macro_inputs(inputs: list[MacroInput], device: torch.device) -> MacroBatch[Tensor]:
+    return pack_macro_inputs_host(inputs).to_device(device)
+
+
+def merge_macro_batches(batches: list[MacroBatch[np.ndarray]], device: torch.device) -> MacroBatch[Tensor]:
+    if len(batches) == 1:
+        return batches[0].to_device(device)
+    n = sum(b.bsize for b in batches)
+    mt = max(b.ids.shape[1] for b in batches)
+    mc = max(b.cand_pos.shape[1] for b in batches)
+    ids = np.zeros((n, mt, IDS), dtype=np.int64)
+    numbers = np.zeros((n, mt, MACRO_NUMBERS), dtype=np.float32)
+    padding = np.ones((n, mt), dtype=np.bool_)
+    cand_pos = np.zeros((n, mc), dtype=np.int64)
+    other_mask = np.zeros((n, mc), dtype=np.bool_)
+    smith_mask = np.zeros((n, mc), dtype=np.bool_)
+    safe_smith_mask = np.zeros((n, mc), dtype=np.bool_)
+    pos = 0
+    for b in batches:
+        end, wt, wc = pos + b.bsize, b.ids.shape[1], b.cand_pos.shape[1]
+        ids[pos:end, :wt], numbers[pos:end, :wt], padding[pos:end, :wt] = b.ids, b.numbers, b.padding
+        cand_pos[pos:end, :wc], other_mask[pos:end, :wc] = b.cand_pos, b.other_mask
+        smith_mask[pos:end, :wc], safe_smith_mask[pos:end, :wc] = b.smith_mask, b.safe_smith_mask
+        pos = end
     return MacroBatch(
-        ids=torch.from_numpy(ids).to(device),
-        numbers=torch.from_numpy(numbers).to(device),
-        padding=torch.from_numpy(padding).to(device),
-        cand_starts=tuple(starts),
-        lengths=tuple(row.count for row in inputs),
-        eligibilities=tuple(row.eligibility for row in inputs),
-        smith_indices=tuple(row.smith_indices for row in inputs),
-    )
+        ids=ids,
+        numbers=numbers,
+        padding=padding,
+        cand_pos=cand_pos,
+        other_mask=other_mask,
+        smith_mask=smith_mask,
+        safe_smith_mask=safe_smith_mask,
+        has_smith=np.concatenate([b.has_smith for b in batches]),
+        token_lengths=np.concatenate([b.token_lengths for b in batches]),
+        cand_lengths=np.concatenate([b.cand_lengths for b in batches]),
+    ).to_device(device)

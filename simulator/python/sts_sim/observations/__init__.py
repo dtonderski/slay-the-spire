@@ -130,6 +130,11 @@ OBSERVATION_TYPES: tuple[type[Observation], ...] = (
 )
 
 
+_OBS_REQUIRED = frozenset({"schema_version", "phase", "kind", "context", "screen"})
+_PHASE_VALUES = get_args(Phase)
+_KIND_VALUES = get_args(ObservationKind)
+
+
 def decode_observation(
     value: object,
     path: str = "observation",
@@ -142,16 +147,12 @@ def decode_observation(
     native source. Parts whose payload is unchanged (act map, deck, relics,
     potions, hand and piles) share its frozen decode instead of being re-decoded.
     """
-    data = _mapping(
-        value,
-        path,
-        required=frozenset({"schema_version", "phase", "kind", "context", "screen"}),
-    )
+    data = _mapping(value, path, required=_OBS_REQUIRED)
     schema_version = _int(data["schema_version"], f"{path}.schema_version")
     if schema_version != FAIR_RUN_OBSERVATION_SCHEMA_VERSION:
         raise ValueError(f"{path}.schema_version: unsupported fair run schema {schema_version}")
-    phase = _literal(data["phase"], f"{path}.phase", get_args(Phase))
-    kind = _literal(data["kind"], f"{path}.kind", get_args(ObservationKind))
+    phase = _literal(data["phase"], f"{path}.phase", _PHASE_VALUES)
+    kind = _literal(data["kind"], f"{path}.kind", _KIND_VALUES)
     context = decode_run_context(data["context"], f"{path}.context", _child(previous, "context"))
     screen_value = data["screen"]
     same_kind = None if previous is None or previous[1].kind != kind else previous
