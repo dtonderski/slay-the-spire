@@ -6203,20 +6203,26 @@ pub fn confirm_liquid_memories_select(state: &mut CombatState) -> SimResult<()> 
     if selected.len() > discard_select.max_choices {
         return Err(SimError::IllegalAction("too many discard select choices"));
     }
-    selected.sort_unstable();
-    selected.dedup();
-    for index in &selected {
-        if *index >= state.piles.discard_pile.len() {
+    let mut unique_selected = Vec::with_capacity(selected.len());
+    for index in selected {
+        if index >= state.piles.discard_pile.len() {
             return Err(SimError::IllegalAction("discard select index out of range"));
         }
+        if !unique_selected.contains(&index) {
+            unique_selected.push(index);
+        }
+    }
+    if unique_selected.len() < discard_select.max_choices {
+        return Err(SimError::IllegalAction("discard select choice is required"));
     }
     let available_hand_slots =
         crate::combat::draw::MAX_HAND_SIZE.saturating_sub(state.piles.hand.len());
-    let mut cards = Vec::new();
-    for index in selected.into_iter().rev() {
-        cards.push(state.piles.discard_pile[index]);
-    }
-    cards.reverse();
+    // BetterDiscardPileToHandAction iterates gridSelectScreen.selectedCards in
+    // selection order, adding each card to hand while hand.size() < 10.
+    let cards: Vec<_> = unique_selected
+        .into_iter()
+        .map(|index| state.piles.discard_pile[index])
+        .collect();
     for mut card in cards.into_iter().take(available_hand_slots) {
         let index = state
             .piles
