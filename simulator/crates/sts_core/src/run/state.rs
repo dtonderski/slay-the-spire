@@ -1267,6 +1267,8 @@ pub struct RunState {
     pub girya_lifts: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub matryoshka_chests_opened: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nloths_mask_used: bool,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub tiny_chest_counter: u32,
     /// Target `EventHelper.MONSTER_CHANCE` probability in `[0, ∞)`.
@@ -3145,6 +3147,7 @@ impl RunState {
             ancient_tea_set_armed: false,
             girya_lifts: 0,
             matryoshka_chests_opened: 0,
+            nloths_mask_used: false,
             tiny_chest_counter: 0,
             event_room_monster_chance: EventRoomChance::new(DEFAULT_EVENT_ROOM_MONSTER_CHANCE),
             event_room_shop_chance: EventRoomChance::new(DEFAULT_EVENT_ROOM_SHOP_CHANCE),
@@ -3261,6 +3264,7 @@ impl RunState {
             ancient_tea_set_armed: false,
             girya_lifts: 0,
             matryoshka_chests_opened: 0,
+            nloths_mask_used: false,
             tiny_chest_counter: 0,
             event_room_monster_chance: EventRoomChance::new(DEFAULT_EVENT_ROOM_MONSTER_CHANCE),
             event_room_shop_chance: EventRoomChance::new(DEFAULT_EVENT_ROOM_SHOP_CHANCE),

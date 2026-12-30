@@ -1397,7 +1397,6 @@ impl Relic {
             | Relic::HolyWater
             | Relic::RingOfTheSnake
             | Relic::RingOfTheSerpent
-            | Relic::NlothsMask
             | Relic::OddMushroom
             | Relic::NlothsGift => RelicEffectStatus::Unsupported,
             _ => RelicEffectStatus::Partial,

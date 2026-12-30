@@ -1207,6 +1207,7 @@ mod tests {
             Relic::AncientTeaSet,
             Relic::Girya,
             Relic::Matryoshka,
+            Relic::NlothsMask,
             Relic::TinyChest,
             Relic::WingBoots,
             Relic::NeowsLament,
@@ -1218,6 +1219,7 @@ mod tests {
         run.ancient_tea_set_armed = true;
         run.girya_lifts = 2;
         run.matryoshka_chests_opened = 1;
+        run.nloths_mask_used = true;
         run.tiny_chest_counter = 3;
         run.wing_boots_charges = 2;
         run.neow_lament_combats_remaining = 1;
@@ -1239,6 +1241,10 @@ mod tests {
         assert_eq!(
             relic_counter(&observation, "Matryoshka", "chests_remaining"),
             Some(1)
+        );
+        assert_eq!(
+            relic_counter(&observation, "NlothsMask", "chests_remaining"),
+            Some(0)
         );
         assert_eq!(relic_counter(&observation, "Tiny Chest", "rooms"), Some(3));
         assert_eq!(
