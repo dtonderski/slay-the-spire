@@ -274,7 +274,7 @@ const TASKMASTER_SCOURING_WHIP_DAMAGE: i32 = 7;
 const TASKMASTER_WOUNDS: i32 = 1;
 const TASKMASTER_A3_WOUNDS: i32 = 2;
 const TASKMASTER_A18_WOUNDS: i32 = 3;
-const TASKMASTER_A18_STRENGTH: i32 = 1;
+pub(crate) const TASKMASTER_A18_STRENGTH: i32 = 1;
 const GREMLIN_LEADER_STAB_DAMAGE: i32 = 6;
 const GREMLIN_LEADER_STAB_HITS: i32 = 3;
 const GREMLIN_LEADER_STRENGTH: i32 = 3;
@@ -2510,7 +2510,7 @@ fn target_city_member_spawn(
             });
             spawn.powers.push(TargetSpawnPower {
                 id: "Angry",
-                amount: GREMLIN_WARRIOR_ANGER,
+                amount: gremlin_warrior_anger(ascension),
             });
         }
         "GremlinThief" | "GremlinFat" | "GremlinTsundere" | "GremlinWizard" => {
@@ -9798,12 +9798,21 @@ fn exit_guardian_defensive_mode(monster: &mut MonsterState, ascension: u8) {
 
 /// Decrements Mode Shift when the Guardian loses HP outside defensive mode.
 pub fn guardian_on_hp_damage(monster: &mut MonsterState, hp_damage: i32) {
+    guardian_on_hp_damage_for_ascension(monster, hp_damage, 0);
+}
+
+/// Decrements Mode Shift using the combat's ascension level.
+pub fn guardian_on_hp_damage_for_ascension(
+    monster: &mut MonsterState,
+    hp_damage: i32,
+    ascension: u8,
+) {
     if monster.content_id != GUARDIAN_ID || hp_damage <= 0 || monster.in_defensive_mode {
         return;
     }
     monster.mode_shift -= hp_damage;
     if monster.mode_shift <= 0 {
-        enter_guardian_defensive_mode(monster);
+        enter_guardian_defensive_mode_for_ascension(monster, ascension);
     }
 }
 
@@ -10664,7 +10673,7 @@ fn apply_monster_intent_with_card_rng_inner(
     card_random_rng: &mut StsRng,
     queued_strength: Option<i32>,
 ) -> SimResult<PreparedMonsterIntent> {
-    use crate::combat::damage::deal_unmodified_damage_to_monster;
+    use crate::combat::damage::deal_unmodified_damage_to_monster_for_ascension;
     use crate::combat::turn_powers::monster_damage_to_player_with_relics;
     use crate::power::{
         apply_player_confusion, apply_player_constricted, reduce_player_dexterity,
@@ -10933,12 +10942,9 @@ fn apply_monster_intent_with_card_rng_inner(
         }
         MonsterIntent::AttackAddWoundsToDiscard { damage, .. } => {
             let damage_taken = monster_damage_to_player(player_before, monster, damage)?;
-            if monster.content_id == TASKMASTER_ID && ascension >= 18 {
-                checked_add_monster_strength_value(
-                    &mut monster.powers.strength,
-                    TASKMASTER_A18_STRENGTH,
-                )?;
-            }
+            // Taskmaster.takeTurn queues DamageAction -> MakeTempCardInDiscardAction
+            // -> ApplyPowerAction(Strength, 1) at A18+. Resolve the Strength gain
+            // after damage in combat/turn.rs so lethal hits do not apply it.
             (damage_taken, 1)
         }
         MonsterIntent::AttackStealGold { damage, amount } => {
@@ -11162,9 +11168,10 @@ fn apply_monster_intent_with_card_rng_inner(
         // than capping their combined amount once.
         for thorns in [player.powers.thorns, player.temp_thorns] {
             if thorns > 0 {
-                deal_unmodified_damage_to_monster(
+                deal_unmodified_damage_to_monster_for_ascension(
                     monster,
                     checked_monster_intent_mul(thorns, thorns_hits)?,
+                    ascension,
                 );
             }
         }
@@ -14922,5 +14929,29 @@ mod tests {
             target_city_member_spawn("Byrd", &mut hp_rng, &mut misc_rng, 17, false).expect("byrd");
         assert_eq!(byrd_a17.powers[0].id, "Flight");
         assert_eq!(byrd_a17.powers[0].amount, 4);
+    }
+
+    #[test]
+    fn gremlin_warrior_city_spawn_uses_a17_anger() {
+        let mut hp_rng = StsRng::new(7);
+        let mut misc_rng = StsRng::new(11);
+        let a16 = target_city_member_spawn("GremlinWarrior", &mut hp_rng, &mut misc_rng, 16, false)
+            .expect("GremlinWarrior A16");
+        assert_eq!(
+            a16.powers
+                .iter()
+                .find(|p| p.id == "Angry")
+                .map(|p| p.amount),
+            Some(1)
+        );
+        let a17 = target_city_member_spawn("GremlinWarrior", &mut hp_rng, &mut misc_rng, 17, false)
+            .expect("GremlinWarrior A17");
+        assert_eq!(
+            a17.powers
+                .iter()
+                .find(|p| p.id == "Angry")
+                .map(|p| p.amount),
+            Some(2)
+        );
     }
 }

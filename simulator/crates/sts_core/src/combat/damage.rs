@@ -1,8 +1,9 @@
 use crate::{
     combat::{MonsterState, PlayerState},
     content::monsters::{
-        guardian_on_hp_damage, large_acid_slime_on_hp_damage, mark_awakened_one_half_dead, BYRD_ID,
-        DARKLING_ID, GREMLIN_WARRIOR_ID, TRANSIENT_ID,
+        guardian_on_hp_damage_for_ascension, large_acid_slime_on_hp_damage,
+        mark_awakened_one_half_dead, BYRD_ID, DARKLING_ID, GREMLIN_WARRIOR_ID, SHELLED_PARASITE_ID,
+        TRANSIENT_ID,
     },
     ids::{CardId, MonsterId},
     power::PlayerPowers,
@@ -32,13 +33,29 @@ pub struct AttackDamageResult {
 }
 
 pub fn deal_unmodified_damage_to_monster(monster: &mut MonsterState, amount: i32) -> i32 {
-    let hp_damage = deal_unmodified_damage_to_monster_inner(monster, amount, true);
+    deal_unmodified_damage_to_monster_for_ascension(monster, amount, 0)
+}
+
+pub(crate) fn deal_unmodified_damage_to_monster_for_ascension(
+    monster: &mut MonsterState,
+    amount: i32,
+    ascension: u8,
+) -> i32 {
+    let hp_damage = deal_unmodified_damage_to_monster_inner(monster, amount, true, ascension);
     mark_byrd_death_intent(monster);
     hp_damage
 }
 
 /// HP_LOSS-style damage (e.g. Charon's Ashes): ignores Block, does not trigger Malleable.
 pub fn deal_hp_loss_damage_to_monster(monster: &mut MonsterState, amount: i32) -> i32 {
+    deal_hp_loss_damage_to_monster_for_ascension(monster, amount, 0)
+}
+
+pub(crate) fn deal_hp_loss_damage_to_monster_for_ascension(
+    monster: &mut MonsterState,
+    amount: i32,
+    ascension: u8,
+) -> i32 {
     let amount = cap_monster_damage_with_intangible(monster, amount);
     let amount = if monster.powers.invincible_max > 0 {
         amount.min(monster.powers.invincible.max(0))
@@ -59,7 +76,7 @@ pub fn deal_hp_loss_damage_to_monster(monster: &mut MonsterState, amount: i32) -
             mark_darkling_half_dead(monster);
         }
     }
-    guardian_on_hp_damage(monster, hp_damage);
+    guardian_on_hp_damage_for_ascension(monster, hp_damage, ascension);
     large_acid_slime_on_hp_damage(monster, hp_damage);
     transient_shifting_on_hp_damage(monster, hp_damage);
     mark_byrd_death_intent(monster);
@@ -125,7 +142,7 @@ pub(crate) fn deal_unmodified_damage_to_monster_deferred_guardian(
     monster: &mut MonsterState,
     amount: i32,
 ) -> i32 {
-    let hp_damage = deal_unmodified_damage_to_monster_inner(monster, amount, false);
+    let hp_damage = deal_unmodified_damage_to_monster_inner(monster, amount, false, 0);
     mark_byrd_death_intent(monster);
     hp_damage
 }
@@ -134,6 +151,7 @@ fn deal_unmodified_damage_to_monster_inner(
     monster: &mut MonsterState,
     amount: i32,
     resolve_guardian_mode_shift: bool,
+    ascension: u8,
 ) -> i32 {
     let amount = cap_monster_damage_with_intangible(monster, amount);
     let amount = if monster.powers.invincible_max > 0 {
@@ -160,7 +178,7 @@ fn deal_unmodified_damage_to_monster_inner(
         }
     }
     if resolve_guardian_mode_shift {
-        guardian_on_hp_damage(monster, hp_damage);
+        guardian_on_hp_damage_for_ascension(monster, hp_damage, ascension);
     }
     large_acid_slime_on_hp_damage(monster, hp_damage);
     transient_shifting_on_hp_damage(monster, hp_damage);
@@ -275,9 +293,9 @@ fn reduce_monster_plated_armor_after_hp_damage(monster: &mut MonsterState, hp_da
     }
 
     monster.powers.plated_armor -= 1;
-    // Shell-break Stun is ChangeStateAction addToBot after the hitting
-    // DamageAction, so Headbutt's PutOnDeck grid still shows the prior intent.
-    monster.powers.plated_armor == 0
+    // Shell-break Stun is ChangeStateAction("ARMOR_BREAK") after Plated Armor
+    // is removed; only Shelled Parasite handles that state change in vanilla.
+    monster.content_id == SHELLED_PARASITE_ID && monster.powers.plated_armor == 0
 }
 
 fn transient_shifting_on_hp_damage(monster: &mut MonsterState, hp_damage: i32) {
@@ -410,5 +428,56 @@ mod tests {
         unmodified.hp = 1;
         assert_eq!(deal_unmodified_damage_to_monster(&mut unmodified, 1), 1);
         assert_darkling_count_pose(&unmodified);
+    }
+
+    #[test]
+    fn plated_armor_break_only_signals_stun_for_shelled_parasite() {
+        let mut donu = monster_state(&crate::content::monsters::DONU_A0, MonsterId::new(1));
+        donu.powers.plated_armor = 1;
+        let donu_res = deal_damage_info_to_monster_with_result(
+            &mut donu,
+            DamageInfo {
+                source: DamageSource::Card(CardId::new(1)),
+                target: MonsterId::new(1),
+                amount: 5,
+            },
+            PlayerPowers::default(),
+            0,
+            &[],
+        );
+        assert_eq!(donu.powers.plated_armor, 0);
+        assert!(!donu_res.shell_broke);
+
+        let mut parasite = monster_state(
+            &crate::content::monsters::SHELLED_PARASITE_A0,
+            MonsterId::new(2),
+        );
+        parasite.block = 0;
+        parasite.powers.plated_armor = 1;
+        let parasite_res = deal_damage_info_to_monster_with_result(
+            &mut parasite,
+            DamageInfo {
+                source: DamageSource::Card(CardId::new(1)),
+                target: MonsterId::new(2),
+                amount: 5,
+            },
+            PlayerPowers::default(),
+            0,
+            &[],
+        );
+        assert_eq!(parasite.powers.plated_armor, 0);
+        assert!(parasite_res.shell_broke);
+    }
+
+    #[test]
+    fn guardian_unmodified_damage_uses_a19_sharp_hide() {
+        let mut guardian = monster_state(&crate::content::monsters::GUARDIAN_A0, MonsterId::new(1));
+        guardian.mode_shift = 5;
+        deal_unmodified_damage_to_monster_for_ascension(&mut guardian, 5, 19);
+        assert!(guardian.in_defensive_mode);
+        assert_eq!(
+            guardian.intent,
+            crate::MonsterIntent::GuardianCloseUp { sharp_hide: 4 }
+        );
     }
 }

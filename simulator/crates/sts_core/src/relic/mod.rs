@@ -3338,13 +3338,16 @@ fn deal_unmodified_damage_to_living_monsters_deferred_deaths(
     let mut dead = Vec::new();
     for monster_id in targets {
         let (killed, broke_block) = {
+            let ascension = state.ascension;
             let monster = state
                 .monsters
                 .iter_mut()
                 .find(|monster| monster.id == monster_id)
                 .expect("Stone Calendar target still exists");
             let block_before = monster.block;
-            crate::combat::damage::deal_unmodified_damage_to_monster(monster, amount);
+            crate::combat::damage::deal_unmodified_damage_to_monster_for_ascension(
+                monster, amount, ascension,
+            );
             (!monster.alive, block_before > 0 && monster.block == 0)
         };
         if let Some(monster) = state

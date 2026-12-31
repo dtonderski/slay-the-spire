@@ -76,7 +76,8 @@ use crate::{
         REPULSOR_ID, SENTRY_ID, SHELLED_PARASITE_ID, SLAVER_BLUE_ID, SLAVER_RED_ID, SLIME_BOSS_ID,
         SNAKE_PLANT_ID, SNECKO_ID, SPHERIC_GUARDIAN_ID, SPIKER_ID, SPIKE_SLIME_ID,
         SPIKE_SLIME_L_SPIT_DAMAGE, SPIKE_SLIME_S_A7_HP_RANGE, SPIRE_GROWTH_ID, SPIRE_SHIELD_ID,
-        SPIRE_SPEAR_ID, THE_COLLECTOR_ID, TORCH_HEAD_ID, TRANSIENT_ID, WRITHING_MASS_ID,
+        SPIRE_SPEAR_ID, TASKMASTER_A18_STRENGTH, TASKMASTER_ID, THE_COLLECTOR_ID, TORCH_HEAD_ID,
+        TRANSIENT_ID, WRITHING_MASS_ID,
     },
     ids::MonsterId,
     relic::HpLossDrawPolicy,
@@ -1516,9 +1517,10 @@ fn run_monster_turn(state: &mut CombatState) -> SimResult<()> {
             if queued_turn == 0 && state.monsters[index].alive {
                 let poison = state.monsters[index].powers.poison;
                 if poison > 0 {
-                    crate::combat::damage::deal_hp_loss_damage_to_monster(
+                    crate::combat::damage::deal_hp_loss_damage_to_monster_for_ascension(
                         &mut state.monsters[index],
                         poison,
+                        state.ascension,
                     );
                     state.monsters[index].powers.poison = poison.saturating_sub(1);
                     if !state.monsters[index].alive {
@@ -1683,22 +1685,15 @@ fn execute_generic_monster_intent(
     {
         state.writhing_mass_mega_debuff_triggered = true;
     }
-    if state.monsters[index].content_id == crate::content::monsters::TIME_EATER_ID
+    let time_eater_head_slam = state.monsters[index].content_id
+        == crate::content::monsters::TIME_EATER_ID
         && matches!(intent, crate::MonsterIntent::Attack { damage: 26 | 32 })
-        && !state.time_warp_duplicate_monster_queue
-    {
-        // Head Slam addToBot ApplyPowerAction(DrawReductionPower). Artifact
-        // consumes that DEBUFF (FIDL01762 step 1846) instead of shrinking
-        // gameHandSize for the following start-of-turn draw. A leftover Time
-        // Warp END still runs that same action (FIDL01566); skip only the
-        // duplicate-queue replay that would stack a second Head Slam.
-        crate::power::apply_player_draw_reduction(&mut state.player.powers, 1)?;
-        // TimeEater.takeTurn (move 4) also queues 2 Slimed to discard on A19+.
-        if ascension >= 19 && state.player.hp > 0 {
-            let allocated_card_id_through = state.max_authoritative_card_instance_id();
-            add_cards_to_discard(&mut state.piles, SLIMED_ID, 2, allocated_card_id_through)?;
-        }
-    }
+        && !state.time_warp_duplicate_monster_queue;
+    let time_eater_slimed_to_discard = if time_eater_head_slam && ascension >= 19 {
+        2
+    } else {
+        0
+    };
     let monster = &state.monsters[index];
     let half_dead_relic_death = monster.escaped
         && (monster.content_id == crate::content::monsters::DARKLING_ID
@@ -1742,6 +1737,7 @@ fn execute_generic_monster_intent(
         || has_queued_post_attack_player_debuffs(intent)
         || burn_to_discard_and_draw > 0
         || dazed_to_discard > 0
+        || time_eater_slimed_to_discard > 0
         || weak > 0
         || deferred_burn_to_discard > 0
         || deferred_burn_to_draw_top > 0
@@ -1783,6 +1779,7 @@ fn execute_generic_monster_intent(
             precomputed_thorns_owner_death,
             burn_to_discard_and_draw,
             dazed_to_discard,
+            time_eater_slimed_to_discard,
             weak,
             deferred_burn_to_discard,
             deferred_burn_to_draw_top,
@@ -1899,6 +1896,25 @@ fn execute_generic_monster_intent(
                 deferred_wounds_to_discard,
                 allocated_card_id_through,
             )?;
+            // Taskmaster.takeTurn queues Strength +1 after DamageAction and
+            // MakeTempCardInDiscardAction at A18+, so lethal hits skip it.
+            if state.monsters[index].content_id == TASKMASTER_ID
+                && ascension >= 18
+                && state.monsters[index].alive
+            {
+                state.monsters[index].powers.strength = checked_turn_add(
+                    state.monsters[index].powers.strength,
+                    TASKMASTER_A18_STRENGTH,
+                )?
+                .clamp(-999, 999);
+            }
+        }
+        if time_eater_head_slam {
+            // Head Slam addToBot ApplyPowerAction(DrawReductionPower) runs
+            // after DamageAction so lethal hits skip it. Artifact consumes the
+            // debuff (FIDL01762 step 1846); a leftover Time Warp END still runs
+            // it (FIDL01566).
+            crate::power::apply_player_draw_reduction(&mut state.player.powers, 1)?;
         }
     }
     if state.monsters[index].alive && state.monsters[index].content_id == NEMESIS_ID {
@@ -2215,6 +2231,7 @@ fn execute_spawning_or_targeted_special_intent(
                 0,
                 0,
                 false,
+                0,
                 0,
                 0,
                 0,
@@ -2590,6 +2607,7 @@ fn apply_monster_pending_effects(
     precomputed_thorns_owner_death: bool,
     burn_to_discard_and_draw: i32,
     dazed_to_discard: i32,
+    time_eater_slimed_to_discard: i32,
     weak: i32,
     burn_to_discard: i32,
     burn_to_draw_top: i32,
@@ -2686,6 +2704,7 @@ fn apply_monster_pending_effects(
             || burn_to_draw_top > 0
             || burn_to_discard_and_draw > 0
             || dazed_to_discard > 0
+            || time_eater_slimed_to_discard > 0
         {
             deal_damage_to_player_with_draw_policy(state, damage, HpLossDrawPolicy::DeferDraws)?
         } else {
@@ -2789,6 +2808,15 @@ fn apply_monster_pending_effects(
             allocated_card_id_through,
         )?;
     }
+    if time_eater_slimed_to_discard > 0 {
+        let allocated_card_id_through = state.max_authoritative_card_instance_id();
+        add_cards_to_discard(
+            &mut state.piles,
+            SLIMED_ID,
+            time_eater_slimed_to_discard,
+            allocated_card_id_through,
+        )?;
+    }
     crate::combat::transition::resolve_deferred_draw_follow_ups(state, inter_hit_draw_follow_ups)?;
     Ok(())
 }
@@ -2809,7 +2837,11 @@ fn apply_queued_multi_hit_thorns(
     }
     let attacker_id = attacker.id;
     let was_alive = attacker.alive;
-    crate::combat::damage::deal_unmodified_damage_to_monster(&mut state.monsters[index], amount);
+    crate::combat::damage::deal_unmodified_damage_to_monster_for_ascension(
+        &mut state.monsters[index],
+        amount,
+        state.ascension,
+    );
     check_slime_boss_split(state, attacker_id);
     let monster = &state.monsters[index];
     let half_dead_relic_death = monster.escaped
@@ -2990,7 +3022,11 @@ fn apply_attack_heal_self_thorns_after_heal(
         .iter_mut()
         .find(|monster| monster.id == monster_id && monster.alive)
     {
-        crate::combat::damage::deal_unmodified_damage_to_monster(monster, thorns_damage);
+        crate::combat::damage::deal_unmodified_damage_to_monster_for_ascension(
+            monster,
+            thorns_damage,
+            state.ascension,
+        );
     }
 }
 
@@ -4343,6 +4379,7 @@ mod tests {
                 0,
                 0,
                 false,
+                0,
                 0,
                 0,
                 1,
@@ -6364,6 +6401,7 @@ mod tests {
             0,
             0,
             0,
+            0,
             false,
             0,
             None,
@@ -6404,6 +6442,7 @@ mod tests {
             0,
             0,
             false,
+            0,
             0,
             0,
             0,
@@ -6450,6 +6489,7 @@ mod tests {
             0,
             0,
             false,
+            0,
             0,
             0,
             0,
@@ -6512,6 +6552,7 @@ mod tests {
             0,
             0,
             0,
+            0,
             false,
             0,
             Some(0),
@@ -6558,6 +6599,7 @@ mod tests {
             0,
             3,
             false,
+            0,
             0,
             0,
             0,
@@ -9013,5 +9055,67 @@ mod tests {
                 .count(),
             4
         );
+    }
+
+    #[test]
+    fn taskmaster_a18_strength_gain_is_skipped_on_lethal_hit() {
+        let mut lethal = CombatState::initial_fixture();
+        lethal.ascension = 18;
+        lethal.player.hp = 5;
+        lethal.player.block = 0;
+        let mut tm = monster_state_for_ascension(
+            &crate::content::monsters::TASKMASTER_A0,
+            MonsterId::new(1),
+            18,
+        );
+        tm.powers.strength = 0;
+        tm.intent = crate::MonsterIntent::AttackAddWoundsToDiscard {
+            damage: 7,
+            count: 3,
+        };
+        lethal.monsters = vec![tm];
+        let after_lethal = end_player_turn(&lethal).expect("lethal Taskmaster turn resolves");
+        assert_eq!(after_lethal.player.hp, 0);
+        assert_eq!(after_lethal.monsters[0].powers.strength, 0);
+
+        let mut survived = lethal;
+        survived.player.hp = 50;
+        let after_survived =
+            end_player_turn(&survived).expect("non-lethal Taskmaster turn resolves");
+        assert_eq!(after_survived.player.hp, 43);
+        assert_eq!(after_survived.monsters[0].powers.strength, 1);
+    }
+
+    #[test]
+    fn time_eater_a19_head_slam_adds_slimed_after_runic_cube_draw_shuffle() {
+        let mut state = CombatState::initial_fixture();
+        state.ascension = 19;
+        state.player.hp = 80;
+        state.player.block = 0;
+        state.player.authority.relics = vec![Relic::RunicCube];
+        let mut te = monster_state_for_ascension(
+            &crate::content::monsters::TIME_EATER_A0,
+            MonsterId::new(1),
+            19,
+        );
+        te.intent = crate::MonsterIntent::Attack { damage: 32 };
+        state.monsters = vec![te];
+        state.piles.hand.clear();
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile = (1..=7)
+            .map(|id| CardInstance::new(CardId::new(id), STRIKE_R_ID))
+            .collect();
+
+        let next = end_player_turn(&state).expect("Time Eater Head Slam with Runic Cube");
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .map(|c| c.content_id)
+                .collect::<Vec<_>>(),
+            vec![SLIMED_ID, SLIMED_ID],
+            "Time Eater's 2 A19+ Slimed must enter discard after Runic Cube shuffles and draws"
+        );
+        assert_eq!(next.player.powers.draw_reduction, 1);
     }
 }

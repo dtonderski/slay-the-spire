@@ -198,8 +198,11 @@ pub(super) fn lose_monster_hp(
         return Ok(Vec::new());
     }
     let killed = {
+        let ascension = state.ascension;
         let monster = living_monster_mut(state, target)?;
-        crate::combat::damage::deal_hp_loss_damage_to_monster(monster, amount);
+        crate::combat::damage::deal_hp_loss_damage_to_monster_for_ascension(
+            monster, amount, ascension,
+        );
         !monster.alive
     };
     if killed {
@@ -920,11 +923,14 @@ pub(super) fn deal_fire_potion_damage(
     amount: i32,
 ) -> SimResult<Vec<InternalAction>> {
     let (killed, broke_block) = {
+        let ascension = state.ascension;
         let Some(monster) = living_monster_mut_opt(state, target) else {
             return Ok(Vec::new());
         };
         let block_before = monster.block;
-        let hp_damage = crate::combat::damage::deal_unmodified_damage_to_monster(monster, amount);
+        let hp_damage = crate::combat::damage::deal_unmodified_damage_to_monster_for_ascension(
+            monster, amount, ascension,
+        );
         if wake_lagavulin_on_damage(monster, hp_damage) {
             reduce_lagavulin_sleep_metallicize(monster);
         }
@@ -964,12 +970,14 @@ pub(super) fn deal_explosive_potion_damage(
     let mut follow_ups = Vec::new();
     for target in targets {
         let (killed, broke_block) = {
+            let ascension = state.ascension;
             let Some(monster) = living_monster_mut_opt(state, target) else {
                 continue;
             };
             let block_before = monster.block;
-            let hp_damage =
-                crate::combat::damage::deal_unmodified_damage_to_monster(monster, amount);
+            let hp_damage = crate::combat::damage::deal_unmodified_damage_to_monster_for_ascension(
+                monster, amount, ascension,
+            );
             if wake_lagavulin_on_damage(monster, hp_damage) {
                 reduce_lagavulin_sleep_metallicize(monster);
             }

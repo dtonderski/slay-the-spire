@@ -26,8 +26,9 @@ use crate::{
         apply_burning_blood,
         cost::{effective_card_cost, printed_card_cost, reset_turn_only_card_cost},
         damage::{
-            deal_damage_info_to_monster_with_result, deal_unmodified_damage_to_monster,
-            reflect_spikes_to_player, DamageInfo, DamageSource,
+            deal_damage_info_to_monster_with_result,
+            deal_unmodified_damage_to_monster_for_ascension, reflect_spikes_to_player, DamageInfo,
+            DamageSource,
         },
         validate_combat_action, CombatDecisionState, CombatPhase, DiscardSelectPurpose,
         DrawSelectPurpose, HandSelectPurpose,
@@ -3067,8 +3068,9 @@ fn deal_unmodified_damage_to_living_monster(
         return Ok(());
     }
     let still_alive = {
+        let ascension = state.ascension;
         let monster = living_monster_mut(state, target)?;
-        let hp_damage = deal_unmodified_damage_to_monster(monster, amount);
+        let hp_damage = deal_unmodified_damage_to_monster_for_ascension(monster, amount, ascension);
         if wake_lagavulin_on_damage(monster, hp_damage) {
             reduce_lagavulin_sleep_metallicize(monster);
         }
@@ -3414,6 +3416,7 @@ fn execute_judgement(
     target: MonsterId,
     threshold: i32,
 ) -> SimResult<Vec<InternalAction>> {
+    let ascension = state.ascension;
     let Some(monster) = living_monster_mut_opt(state, target) else {
         return Ok(Vec::new());
     };
@@ -3423,7 +3426,7 @@ fn execute_judgement(
     // InstantKillAction: currentHealth = 0, then damage(HP_LOSS, 0).
     // Darkling.damage still enters the first-death COUNT / Life Link pose.
     monster.hp = 0;
-    crate::combat::damage::deal_hp_loss_damage_to_monster(monster, 0);
+    crate::combat::damage::deal_hp_loss_damage_to_monster_for_ascension(monster, 0, ascension);
     apply_monster_death_hooks(state, target)?;
     Ok(Vec::new())
 }
@@ -3461,9 +3464,10 @@ pub(crate) fn apply_juggernaut_random_damage(
         .relics
         .contains(&crate::Relic::HandDrill);
     let (still_alive, broke_block) = {
+        let ascension = state.ascension;
         let monster = living_monster_mut(state, target)?;
         let block_before = monster.block;
-        let hp_damage = deal_unmodified_damage_to_monster(monster, amount);
+        let hp_damage = deal_unmodified_damage_to_monster_for_ascension(monster, amount, ascension);
         if wake_lagavulin_on_damage(monster, hp_damage) {
             reduce_lagavulin_sleep_metallicize(monster);
         }
@@ -3789,6 +3793,7 @@ fn apply_on_exhaust_effects_inner(
             .collect::<Vec<_>>();
         for target in targets {
             let (still_alive, broke_block) = {
+                let ascension = state.ascension;
                 let Ok(monster) = living_monster_mut(state, target) else {
                     // A prior Charon's Ashes hit can resolve a death hook that
                     // removes or replaces another collected target. The target
@@ -3797,8 +3802,11 @@ fn apply_on_exhaust_effects_inner(
                     continue;
                 };
                 let block_before = monster.block;
-                let hp_damage =
-                    deal_unmodified_damage_to_monster(monster, crate::relic::CHARONS_ASHES_DAMAGE);
+                let hp_damage = deal_unmodified_damage_to_monster_for_ascension(
+                    monster,
+                    crate::relic::CHARONS_ASHES_DAMAGE,
+                    ascension,
+                );
                 if wake_lagavulin_on_damage(monster, hp_damage) {
                     reduce_lagavulin_sleep_metallicize(monster);
                 }
