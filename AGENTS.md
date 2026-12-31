@@ -19,6 +19,12 @@ its fair-state boundary.
   match an observation. Whole-state rollback for rejected transitions is fine;
   post-hoc correction of accepted gameplay is not.
 
+## Communication
+
+Be concise and human-readable. Lead with conclusions.
+Skip internal identifiers, implementation details and jargon
+unless explicitly requested.
+
 ## Blameless, evidence-first communication
 
 - Prioritize truth and reasoning over apologies, self-blame, or reassurance.
