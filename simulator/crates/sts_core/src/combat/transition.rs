@@ -1568,6 +1568,22 @@ fn push_follow_up(
             queue.insert(index, follow_up);
             return;
         }
+        // AttackDamageRandomEnemyAction (Sword Boomerang, Ragnarok) calculates
+        // card damage at execution time, so Pain + Rupture Strength applies to
+        // its hits (FIDL00936). RipAndTearAction and DealDamage freeze damage
+        // earlier and are intentionally excluded.
+        if let Some(index) = queue.iter().position(|action| {
+            matches!(
+                action,
+                InternalAction::DealDamageRandomEnemy {
+                    recalculates_damage: true,
+                    ..
+                }
+            )
+        }) {
+            queue.insert(index, follow_up);
+            return;
+        }
         // UseCardAction applies Pain before it settles the played card.
         // Runic Cube's wasHPLost DrawCardAction therefore shuffles/draws
         // before the source card enters discard (FIDL02215 Bash).
@@ -1913,9 +1929,11 @@ fn apply_internal_action_with_defer(
         InternalAction::DealHandOfGreedDamage { info, gold } => {
             damage_actions::deal_hand_of_greed_damage(state, info, gold)
         }
-        InternalAction::DealDamageRandomEnemy { source, amount } => {
-            damage_actions::deal_damage_random_enemy(state, source, amount)
-        }
+        InternalAction::DealDamageRandomEnemy {
+            source,
+            amount,
+            recalculates_damage: _,
+        } => damage_actions::deal_damage_random_enemy(state, source, amount),
         InternalAction::DealDamageAndHealUnblocked { info } => {
             damage_actions::deal_damage_and_heal_unblocked(state, info)
         }
@@ -10877,6 +10895,77 @@ mod tests {
                 "monster Vulnerable application overflows i32"
             ))
         );
+    }
+
+    #[test]
+    fn sword_boomerang_with_pain_and_rupture_applies_strength_to_hits() {
+        let mut state = CombatState::cultist_fixture();
+        state.player.hp = 50;
+        state.player.max_hp = 80;
+        state.player.energy = 3;
+        state.player.powers.rupture = 1;
+        state.monsters[0].hp = 40;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), crate::content::cards::SWORD_BOOMERANG_ID),
+            CardInstance::new(CardId::new(2), PAIN_ID),
+        ];
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Sword Boomerang with Pain + Rupture resolves");
+
+        assert_eq!(next.player.hp, 49);
+        assert_eq!(next.player.powers.strength, 1);
+        assert_eq!(
+            next.monsters[0].hp,
+            40 - 3 * 4,
+            "AttackDamageRandomEnemyAction recalculates damage after Pain + Rupture (+1 Str)"
+        );
+    }
+
+    #[test]
+    fn just_lucky_empty_draw_skips_scry_and_grants_nirvana_block() {
+        let mut state = CombatState::cultist_fixture();
+        state.player.energy = 3;
+        state.player.block = 3;
+        state.player.powers.nirvana = 4;
+        state.player.powers.frail = 2;
+        state.monsters[0].hp = 20;
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+        state.piles.hand = vec![CardInstance::new(
+            CardId::new(1),
+            crate::content::cards::JUST_LUCKY_ANY_COLOR_ID,
+        )];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("Just Lucky with empty draw pile resolves immediately");
+
+        assert!(next.decision.is_none());
+        assert_eq!(next.monsters[0].hp, 17);
+        assert_eq!(
+            next.player.block, 8,
+            "3 starting + floor(2 * 0.75) (=1) Just Lucky + 4 Nirvana direct block = 8"
+        );
+        assert_eq!(next.piles.discard_pile.len(), 1);
+        assert_eq!(
+            next.piles.discard_pile[0].content_id,
+            crate::content::cards::JUST_LUCKY_ANY_COLOR_ID
+        );
+        assert!(next.piles.limbo.is_empty());
+        assert!(next.card_in_use.is_none());
     }
 
     #[test]

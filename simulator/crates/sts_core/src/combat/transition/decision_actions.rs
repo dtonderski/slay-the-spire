@@ -268,6 +268,22 @@ pub(super) fn await_draw_select(
     }
     let mut selectable_card_ids = Vec::new();
     if purpose == DrawSelectPurpose::Scry {
+        if state.piles.draw_pile.is_empty() {
+            // ScryAction.update triggers onScry() (Nirvana) before returning
+            // early on an empty draw pile, skips GridSelectScreen and
+            // discardPile.triggerOnScry(), and lets the source card finish
+            // resolving its remaining queued actions before settling.
+            if state.monsters.iter().any(|monster| monster.alive) && state.player.powers.nirvana > 0
+            {
+                super::apply_player_direct_block_gain(state, state.player.powers.nirvana)?;
+            }
+            return Ok(vec![
+                crate::action::InternalAction::SettleStagedSourceCard {
+                    card_id: source_card_id,
+                    force_exhaust: false,
+                },
+            ]);
+        }
         let scry_count = state
             .piles
             .limbo
@@ -279,6 +295,12 @@ pub(super) fn await_draw_select(
                         5
                     } else {
                         3
+                    }
+                } else if card.content_id == crate::content::cards::JUST_LUCKY_ANY_COLOR_ID {
+                    if card.upgrades > 0 {
+                        2
+                    } else {
+                        1
                     }
                 } else {
                     1
