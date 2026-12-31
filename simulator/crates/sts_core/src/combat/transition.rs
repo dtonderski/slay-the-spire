@@ -6450,8 +6450,14 @@ pub(super) fn move_forethought_selected_card_to_draw_bottom(
     card_id: CardId,
 ) -> SimResult<()> {
     let mut card = remove_card_from_pile(state, card_id, CardPile::Hand)?;
-    crate::combat::cost::set_card_cost_for_turn(&mut card, 0)?;
-    card.free_to_play_once = true;
+    // ForethoughtAction.update() sets `freeToPlayOnce = true` when `card.cost > 0`
+    // and then calls `moveToBottomOfDeck()`, which resets turn-only cost overrides.
+    let combat_cost =
+        crate::combat::cost::printed_card_cost(&card)? - card.blood_for_blood_cost_reduction;
+    if combat_cost > 0 {
+        card.free_to_play_once = true;
+    }
+    crate::combat::cost::reset_turn_only_card_cost(&mut card);
     state.piles.insert_draw_bottom(card);
     Ok(())
 }
@@ -21146,6 +21152,44 @@ mod tests {
         )
         .expect("manual Defend_R play");
         assert_eq!(after_manual.player.energy, 1);
+    }
+
+    #[test]
+    fn forethought_plus_with_confusion_keeps_randomized_combat_cost_on_same_turn_redraw() {
+        // ForethoughtAction sets freeToPlayOnce = true when cost > 0 without
+        // calling setCostForTurn(0). When Confusion rolls a new combat cost on
+        // same-turn redraw, it clears freeToPlayOnce and the player spends the
+        // rolled cost (2), not 0.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.confusion = 1;
+        let mut body_slam = CardInstance::new(CardId::new(10), BODY_SLAM_PLUS_ID);
+        body_slam.temp_cost = Some(2);
+        body_slam.temp_cost_turn_only = false;
+        state.piles.hand = vec![body_slam];
+        state.piles.draw_pile.clear();
+
+        move_forethought_selected_card_to_draw_bottom(&mut state, CardId::new(10))
+            .expect("Forethought moves Body Slam+ to draw bottom");
+        let bottom = state.piles.draw_pile[0];
+        assert!(bottom.free_to_play_once);
+        assert_eq!(bottom.temp_cost, Some(2));
+        assert!(!bottom.temp_cost_turn_only);
+
+        // Simulate ConfusionPower.onCardDraw clearing freeToPlayOnce and keeping cost 2.
+        state.piles.draw_pile[0].free_to_play_once = false;
+        let redrawn = state.piles.draw_pile.remove(0);
+        state.piles.hand.push(redrawn);
+        let monster_id = state.monsters[0].id;
+        let after_play = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(10),
+                target: Some(monster_id),
+            },
+        )
+        .expect("play redrawn Body Slam+");
+        assert_eq!(after_play.player.energy, 1);
     }
 
     #[test]

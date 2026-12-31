@@ -1345,9 +1345,6 @@ pub(crate) fn apply_validated_potion_action_owned(
     next.provision_combat_card_rng();
     match action {
         RunAction::UsePotion { slot, target } => {
-            let entropic_brew_had_open_slot = next.potion_at_slot(slot)
-                == Some(Potion::EntropicBrew)
-                && next.open_potion_slots() > 0;
             let potion = next.take_potion_slot(slot)?;
             if let (Some(target_id), Some(combat)) = (target, next.combat.as_mut()) {
                 // PotionPopUp.updateTargetMode updates flipHorizontal for
@@ -1765,11 +1762,15 @@ pub(crate) fn apply_validated_potion_action_owned(
                     )?;
                 }
                 Potion::EntropicBrew => {
+                    // EntropicBrew.use() queues ObtainPotionAction (combat) or
+                    // ObtainPotionEffect in effectsQueue (non-combat), both of
+                    // which execute after TopPanel.destroyPotion(slot) frees
+                    // Entropic Brew's own belt slot.
                     let mut rng = crate::rng::StsRng::with_counter(
                         next.potion_rng_seed as i64,
                         next.potion_rng_counter,
                     );
-                    if next.can_gain_potions() && entropic_brew_had_open_slot {
+                    if next.can_gain_potions() {
                         let capacity = next.potion_capacity();
                         let combat_fill = next.phase == RunPhase::Combat;
                         for _ in 0..capacity {
@@ -2639,7 +2640,7 @@ mod tests {
     }
 
     #[test]
-    fn full_belt_entropic_brew_checks_capacity_before_consuming_itself() {
+    fn full_belt_entropic_brew_frees_its_slot_before_refilling() {
         let mut run = RunState::map_fixture();
         run.potions = vec![Potion::Swift, Potion::Elixir, Potion::EntropicBrew];
         run.empty_potion_slots.clear();
@@ -2652,11 +2653,11 @@ mod tests {
                 target: None,
             },
         )
-        .expect("full-belt Entropic Brew is consumed without generating a potion");
+        .expect("full-belt Entropic Brew frees its slot and refills");
 
-        assert_eq!(next.potions, vec![Potion::Swift, Potion::Elixir]);
-        assert_eq!(next.empty_potion_slots, vec![2]);
-        assert_eq!(next.potion_rng_counter, starting_rng_counter);
+        assert_eq!(next.potions.len(), next.potion_capacity());
+        assert!(next.empty_potion_slots.is_empty());
+        assert!(next.potion_rng_counter > starting_rng_counter);
     }
 
     #[test]

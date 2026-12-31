@@ -335,7 +335,8 @@ fn duplicated_forethought_auto_place_does_not_replay_the_same_card() {
         next.piles.draw_pile[0].content_id,
         cards::CURSE_OF_THE_BELL_ID
     );
-    assert!(next.piles.draw_pile[0].free_to_play_once);
+    // ForethoughtAction.update() only sets freeToPlayOnce when c.cost > 0.
+    assert!(!next.piles.draw_pile[0].free_to_play_once);
     assert_eq!(next.piles.draw_pile[1].content_id, cards::STRIKE_R_ID);
     assert_eq!(
         next.piles

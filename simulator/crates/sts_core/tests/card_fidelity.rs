@@ -4162,7 +4162,8 @@ fn forethought_places_selected_card_on_bottom_of_draw_pile() {
 
     assert_eq!(next.piles.draw_pile.len(), 2);
     assert_eq!(next.piles.draw_pile[0].content_id, cards::BASH_ID);
-    assert_eq!(next.piles.draw_pile[0].temp_cost, Some(0));
+    assert!(next.piles.draw_pile[0].free_to_play_once);
+    assert_eq!(next.piles.draw_pile[0].temp_cost, None);
     assert_eq!(next.piles.draw_pile[1].content_id, cards::STRIKE_R_ID);
     assert_eq!(next.piles.hand.len(), 1);
     assert_eq!(next.piles.hand[0].content_id, cards::DEFEND_R_ID);
@@ -4226,7 +4227,8 @@ fn base_forethought_auto_places_only_other_card_on_bottom_of_draw_pile() {
     assert!(next.piles.hand.is_empty());
     assert_eq!(next.piles.draw_pile.len(), 2);
     assert_eq!(next.piles.draw_pile[0].content_id, cards::BASH_ID);
-    assert_eq!(next.piles.draw_pile[0].temp_cost, Some(0));
+    assert!(next.piles.draw_pile[0].free_to_play_once);
+    assert_eq!(next.piles.draw_pile[0].temp_cost, None);
     assert_eq!(next.piles.draw_pile[1].content_id, cards::STRIKE_R_ID);
     assert_eq!(next.piles.discard_pile.len(), 1);
     assert_eq!(next.piles.discard_pile[0].content_id, cards::FORETHOUGHT_ID);
@@ -4261,7 +4263,8 @@ fn base_forethought_auto_place_draws_with_unceasing_top() {
     assert_eq!(next.piles.hand[0].content_id, cards::WOUND_ID);
     assert_eq!(next.piles.draw_pile.len(), 2);
     assert_eq!(next.piles.draw_pile[0].content_id, cards::BASH_ID);
-    assert_eq!(next.piles.draw_pile[0].temp_cost, Some(0));
+    assert!(next.piles.draw_pile[0].free_to_play_once);
+    assert_eq!(next.piles.draw_pile[0].temp_cost, None);
     assert_eq!(next.piles.draw_pile[1].content_id, cards::DEFEND_R_ID);
     assert_eq!(next.piles.discard_pile.len(), 1);
     assert_eq!(next.piles.discard_pile[0].content_id, cards::FORETHOUGHT_ID);
@@ -4299,9 +4302,11 @@ fn forethought_plus_places_multiple_selected_cards_on_bottom_of_draw_pile() {
     assert_eq!(next.piles.hand[0].content_id, cards::ANGER_ID);
     assert_eq!(next.piles.draw_pile.len(), 3);
     assert_eq!(next.piles.draw_pile[0].content_id, cards::DEFEND_R_ID);
-    assert_eq!(next.piles.draw_pile[0].temp_cost, Some(0));
+    assert!(next.piles.draw_pile[0].free_to_play_once);
+    assert_eq!(next.piles.draw_pile[0].temp_cost, None);
     assert_eq!(next.piles.draw_pile[1].content_id, cards::BASH_ID);
-    assert_eq!(next.piles.draw_pile[1].temp_cost, Some(0));
+    assert!(next.piles.draw_pile[1].free_to_play_once);
+    assert_eq!(next.piles.draw_pile[1].temp_cost, None);
     assert_eq!(next.piles.draw_pile[2].content_id, cards::STRIKE_R_ID);
     assert_eq!(next.piles.discard_pile.len(), 1);
     assert_eq!(

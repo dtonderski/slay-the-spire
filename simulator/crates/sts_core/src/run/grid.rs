@@ -283,23 +283,17 @@ fn validate_deck_derived_grid_payload(run: &RunState, grid: &CardGridScreen) -> 
         ),
         // Empty Cage opens `getPurgeableCards` only. Bottled cards stay
         // eligible; special unremovable curses do not (FIDL01565).
-        GridPurpose::EmptyCage { .. } => Some(
-            run.deck
-                .iter()
-                .filter(|card| is_purgeable_card_content(card.content_id))
-                .copied()
-                .collect::<Vec<_>>(),
-        ),
-        GridPurpose::NeowRemove { .. }
+        GridPurpose::EmptyCage { .. }
+        | GridPurpose::NeowRemove { .. }
         | GridPurpose::NeowTransform { .. }
-        | GridPurpose::DollysMirror => Some(run.deck.clone()),
-        GridPurpose::Astrolabe => Some(
+        | GridPurpose::Astrolabe => Some(
             run.deck
                 .iter()
                 .filter(|card| is_purgeable_card_content(card.content_id))
                 .copied()
                 .collect::<Vec<_>>(),
         ),
+        GridPurpose::DollysMirror => Some(run.deck.clone()),
         GridPurpose::Bottle { card_type } => {
             let mut cards = run
                 .deck
@@ -321,12 +315,13 @@ fn validate_deck_derived_grid_payload(run: &RunState, grid: &CardGridScreen) -> 
     };
 
     let matches_deferred_neow_curse = matches!(grid.purpose, GridPurpose::NeowTransform { .. })
-        && run.deck.len() == grid.cards.len() + 1
-        && run.deck[..grid.cards.len()] == grid.cards
-        && run
-            .deck
-            .last()
-            .is_some_and(|card| is_curse_content_id(card.content_id));
+        && expected.as_ref().is_some_and(|cards| {
+            cards.len() == grid.cards.len() + 1
+                && cards[..grid.cards.len()] == grid.cards
+                && cards
+                    .last()
+                    .is_some_and(|card| is_curse_content_id(card.content_id))
+        });
     if expected.as_ref().is_some_and(|cards| cards != &grid.cards) && !matches_deferred_neow_curse {
         return Err(SimError::InvalidState(
             "card grid payload does not match its deck-derived authority",
@@ -657,12 +652,18 @@ pub fn open_empty_cage_grid(run: &mut RunState) {
 }
 
 pub fn open_neow_remove_grid(run: &mut RunState, count: u8) {
-    if run.deck.is_empty() || count == 0 {
+    let cards = run
+        .deck
+        .iter()
+        .copied()
+        .filter(|card| is_purgeable_card_content(card.content_id))
+        .collect::<Vec<_>>();
+    if cards.is_empty() || count == 0 {
         return;
     }
 
     run.card_grid = Some(CardGridScreen {
-        cards: run.deck.clone(),
+        cards,
         purpose: GridPurpose::NeowRemove { remaining: count },
         selected: None,
         selected_indices: Vec::new(),
@@ -689,12 +690,18 @@ pub fn open_neow_upgrade_grid(run: &mut RunState) {
 }
 
 pub fn open_neow_transform_grid(run: &mut RunState, count: u8) {
-    if run.deck.is_empty() || count == 0 {
+    let cards = run
+        .deck
+        .iter()
+        .copied()
+        .filter(|card| is_purgeable_card_content(card.content_id))
+        .collect::<Vec<_>>();
+    if cards.is_empty() || count == 0 {
         return;
     }
 
     run.card_grid = Some(CardGridScreen {
-        cards: run.deck.clone(),
+        cards,
         purpose: GridPurpose::NeowTransform { count },
         selected: None,
         selected_indices: Vec::new(),
@@ -1375,9 +1382,15 @@ fn remove_grid_card(run: &mut RunState, card: CardInstance, purpose: GridPurpose
     };
     run.remove_deck_card(card.id)
         .expect("remove grid selected a deck card");
-    if remaining > 1 && !run.deck.is_empty() {
+    let cards = run
+        .deck
+        .iter()
+        .copied()
+        .filter(|candidate| is_purgeable_card_content(candidate.content_id))
+        .collect::<Vec<_>>();
+    if remaining > 1 && !cards.is_empty() {
         run.card_grid = Some(CardGridScreen {
-            cards: run.deck.clone(),
+            cards,
             purpose: match purpose {
                 GridPurpose::EmptyCage { .. } => GridPurpose::EmptyCage {
                     remaining: remaining - 1,
@@ -3051,5 +3064,34 @@ mod tests {
         after_select
             .validate()
             .expect("shop after Dolly's Mirror copy remains valid");
+    }
+
+    #[test]
+    fn neow_remove_and_transform_grids_exclude_ascenders_bane() {
+        let mut run = RunState::seeded_ironclad(1, 20);
+        run.phase = RunPhase::Event;
+        assert_eq!(run.deck[0].content_id, ASCENDERS_BANE_ID);
+
+        open_neow_remove_grid(&mut run, 1);
+        run.validate().expect("A20 Neow remove grid validates");
+        let remove_cards = &run.card_grid.as_ref().expect("remove grid open").cards;
+        assert_eq!(remove_cards.len(), run.deck.len() - 1);
+        assert!(remove_cards
+            .iter()
+            .all(|card| card.content_id != ASCENDERS_BANE_ID));
+
+        open_neow_transform_grid(&mut run, 2);
+        run.validate().expect("A20 Neow transform grid validates");
+        let transform_cards = &run.card_grid.as_ref().expect("transform grid open").cards;
+        assert_eq!(transform_cards.len(), run.deck.len() - 1);
+        assert!(transform_cards
+            .iter()
+            .all(|card| card.content_id != ASCENDERS_BANE_ID));
+
+        // Deferred Neow curse appended to deck still validates against the filtered grid.
+        run.gain_deck_card(crate::content::cards::REGRET_ID)
+            .expect("gain curse");
+        run.validate()
+            .expect("A20 Neow transform grid with deferred curse validates");
     }
 }
