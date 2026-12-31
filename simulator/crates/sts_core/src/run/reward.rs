@@ -2170,7 +2170,9 @@ fn apply_dead_branch_for_exhaust_count_with_placement(
 ) -> SimResult<()> {
     if exhaust_count == 0
         || !run.relics.contains(&Relic::DeadBranch)
-        || !combat.monsters.iter().any(|monster| monster.alive)
+        || !combat.monsters.iter().any(|monster| {
+            monster.alive || crate::content::monsters::awakened_one_is_half_dead(monster)
+        })
     {
         return Ok(());
     }

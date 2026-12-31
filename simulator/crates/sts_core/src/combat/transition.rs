@@ -3368,9 +3368,9 @@ fn feel_no_pain_block_follow_up(state: &CombatState) -> Vec<InternalAction> {
     }
 }
 
-/// STS DarkEmbracePower.onExhaust addToBot's DrawCardAction.
+/// STS DarkEmbracePower.onExhaust addToBot's DrawCardAction only while combat continues.
 fn dark_embrace_draw_follow_up(state: &CombatState) -> Vec<InternalAction> {
-    if state.player.powers.dark_embrace > 0 {
+    if state.player.powers.dark_embrace > 0 && combat_continues_after_monster_death(state) {
         vec![InternalAction::DrawCards {
             count: state.player.powers.dark_embrace.max(0) as usize,
         }]
@@ -4663,8 +4663,10 @@ pub fn confirm_hand_select_with_time_warp_policy(
             hand_select.purpose,
             HandSelectPurpose::WarcryPutOnDraw
                 | HandSelectPurpose::ThinkingAheadPutOnDraw
+                | HandSelectPurpose::ArmamentsUpgrade
                 | HandSelectPurpose::ForethoughtPutOnDraw
                 | HandSelectPurpose::ForethoughtPutAnyOnDraw
+                | HandSelectPurpose::DualWieldCopy
         );
     let mut handled_dead_branch_count = 0;
     match hand_select.purpose {
@@ -4688,6 +4690,7 @@ pub fn confirm_hand_select_with_time_warp_policy(
                 hand_select.source_card_id,
                 required_hand_select_index(&hand_select)?,
                 hand_select.dual_wield_restore_on_confirm,
+                !source_settlement_after_pending,
             )?;
         }
         HandSelectPurpose::ForethoughtPutOnDraw => {
@@ -4713,12 +4716,13 @@ pub fn confirm_hand_select_with_time_warp_policy(
             )?;
         }
         HandSelectPurpose::DualWieldCopy => {
-            confirm_dual_wield_select(
+            handled_dead_branch_count = confirm_dual_wield_select(
                 state,
                 hand_select.source_card_id,
                 required_hand_select_index(&hand_select)?,
                 hand_select.dual_wield_restore_on_confirm,
                 hand_select.dual_wield_force_exhaust,
+                !source_settlement_after_pending,
             )?;
         }
     };
@@ -4729,38 +4733,59 @@ pub fn confirm_hand_select_with_time_warp_policy(
     if source_settlement_after_pending {
         state.defer_time_warp_end_turn = true;
     }
-    // PutOnDeckAction completes, then UseCardAction, then Evolve's addToBot
-    // DrawCardAction from the earlier Warcry/Thinking Ahead draw. Hex Dazed
-    // inserts are onUseCard and stay ahead of source settlement. Evolve extra
-    // draws must run after the source leaves hand, or the limbo card occupies
-    // a slot and the chain stops at 10 (FIDL01514: Shrug stays in the draw pile).
+    // PutOnDeckAction / ArmamentsAction / DualWieldAction complete, then
+    // onUseCard actions (Hex Dazed insert, Ink Bottle draw, Time Warp), then
+    // UseCardAction settles the source, then Evolve's addToBot DrawCardAction
+    // from an earlier draw (FIDL01514: Shrug stays in draw pile).
     let (pending_before_source, pending_after_source) = if source_settlement_after_pending {
         partition_put_on_deck_source_pending(pending_actions)
     } else {
         (pending_actions, VecDeque::new())
     };
     let (pending_before_source, copied_effects) = split_copied_card_pending(pending_before_source);
+    let armaments_force_exhaust = hand_select.purpose == HandSelectPurpose::ArmamentsUpgrade
+        && state.play_top_force_exhaust_active;
+    let exhaust_before_pending = state.piles.exhaust_pile.len();
     resume_actions_after_hand_select(state, pending_before_source)?;
+    handled_dead_branch_count += state
+        .piles
+        .exhaust_pile
+        .len()
+        .saturating_sub(exhaust_before_pending);
     if source_settlement_after_pending {
         // UseCardAction exhaust is addToBot Feel No Pain, Dead Branch, then
         // Dark Embrace. Immediate Dark Embrace draw would place the run-level
         // Dead Branch card after the put-on-top draw (FIDL01520).
-        handled_dead_branch_count = move_delayed_played_source_with_bot_exhaust_queue(
+        let force_exhaust = hand_select.dual_wield_force_exhaust || armaments_force_exhaust;
+        handled_dead_branch_count += move_delayed_played_source_with_bot_exhaust_queue(
             state,
             hand_select.source_card_id,
             pending_after_source,
-            hand_select.dual_wield_force_exhaust,
+            force_exhaust,
         )?;
+        state.play_top_force_exhaust_active = false;
         state.defer_time_warp_end_turn = previous_defer_time_warp;
         if state.piles.hand.is_empty() {
             apply_unceasing_top_after_hand_emptied(state)?;
         }
         // GameActionManager services the DuplicationPower card-queue item only
         // after UseCardAction drains.
+        let exhaust_before_copies = state.piles.exhaust_pile.len();
         resume_actions_after_hand_select(state, copied_effects)?;
+        handled_dead_branch_count += state
+            .piles
+            .exhaust_pile
+            .len()
+            .saturating_sub(exhaust_before_copies);
     } else {
+        let exhaust_before_after = state.piles.exhaust_pile.len();
         resume_actions_after_hand_select(state, pending_after_source)?;
         resume_actions_after_hand_select(state, copied_effects)?;
+        handled_dead_branch_count += state
+            .piles
+            .exhaust_pile
+            .len()
+            .saturating_sub(exhaust_before_after);
     }
     state.activate_next_queued_decision_if_idle();
     if state.decision.is_none() && state.phase != CombatPhase::Lost {
@@ -5181,7 +5206,10 @@ fn is_copied_card_boundary(action: &InternalAction) -> bool {
 fn split_copied_card_pending(
     mut pending_actions: VecDeque<InternalAction>,
 ) -> (VecDeque<InternalAction>, VecDeque<InternalAction>) {
-    let index = pending_actions.iter().position(is_copied_card_boundary);
+    let index = pending_actions.iter().position(|action| {
+        is_copied_card_boundary(action)
+            || matches!(action, InternalAction::ResolveTopDrawCard { .. })
+    });
     let Some(index) = index else {
         return (pending_actions, VecDeque::new());
     };
@@ -5685,12 +5713,18 @@ fn move_delayed_played_source_with_bot_exhaust_queue(
             )?);
         }
     }
+    let exhaust_before = state.piles.exhaust_pile.len();
     resume_actions_after_hand_select(state, pending_before_exhaust_callbacks)?;
     settle_combat_end_from_current_hp(state)?;
-    Ok(usize::from(generated))
+    let nested_exhausts = state
+        .piles
+        .exhaust_pile
+        .len()
+        .saturating_sub(exhaust_before);
+    Ok(usize::from(generated) + nested_exhausts)
 }
 
-fn move_delayed_played_source_with_exhaust_policy(
+pub(super) fn move_delayed_played_source_with_exhaust_policy(
     state: &mut CombatState,
     source_card_id: CardId,
     queue_bot_exhaust_follow_ups: bool,
@@ -5705,7 +5739,7 @@ fn move_delayed_played_source_with_exhaust_policy(
     }
     if queue_bot_exhaust_follow_ups {
         let generated = state.player.authority.relics.contains(&Relic::DeadBranch)
-            && state.monsters.iter().any(|monster| monster.alive);
+            && combat_continues_after_monster_death(state);
         let transition = process_internal_queue(
             state,
             VecDeque::from([InternalAction::CardExhausted {
@@ -5895,7 +5929,7 @@ fn force_exhaust_armaments_source(
     // generated card remains ahead of Dark Embrace's addToBot draw.
     let queue_bot_exhaust_follow_ups = state.player.authority.relics.contains(&Relic::DeadBranch)
         && state.player.powers.dark_embrace > 0
-        && state.monsters.iter().any(|monster| monster.alive);
+        && combat_continues_after_monster_death(state);
     move_delayed_played_source_with_exhaust_policy(
         state,
         source_card_id,
@@ -5909,6 +5943,7 @@ fn confirm_armaments_select(
     source_card_id: CardId,
     index: usize,
     restore_on_confirm: Vec<CardInstance>,
+    settle_source: bool,
 ) -> SimResult<usize> {
     let selected = *state
         .piles
@@ -5944,16 +5979,30 @@ fn confirm_armaments_select(
     // upgraded cards (FIDL01334 Berserk after Havoc+).
     state.piles.hand.push(upgraded);
     state.piles.hand.extend(restore_on_confirm);
-    let handled_dead_branch_count =
-        if state.play_top_force_exhaust_active && !source_already_settled {
-            force_exhaust_armaments_source(state, source_card_id)?
-        } else {
-            if !source_already_settled {
-                // Ordinary hand Armaments still settles the delayed source on CONFIRM.
-                move_delayed_played_source_with_strange_spoon(state, source_card_id)?;
-            }
-            0
-        };
+    if !settle_source {
+        // Keep Armaments in limbo (cardInUse) while pending onUseCard actions
+        // (Ink Bottle draw, Hex Dazed insert) resolve ahead of UseCardAction.
+        if let Some(pos) = state
+            .piles
+            .hand
+            .iter()
+            .position(|card| card.id == source_card_id)
+        {
+            let source = state.piles.hand.remove(pos);
+            state.piles.limbo.push(source);
+        }
+        return Ok(0);
+    }
+    let handled_dead_branch_count = if !source_already_settled {
+        move_delayed_played_source_with_exhaust_policy(
+            state,
+            source_card_id,
+            true,
+            state.play_top_force_exhaust_active,
+        )?
+    } else {
+        0
+    };
     state.play_top_force_exhaust_active = false;
     if state.piles.hand.is_empty() {
         apply_unceasing_top_after_hand_emptied(state)?;
@@ -6057,28 +6106,21 @@ pub(super) fn confirm_dual_wield_select(
     index: usize,
     restore_on_confirm: Vec<CardInstance>,
     force_exhaust: bool,
-) -> SimResult<()> {
+    settle_source: bool,
+) -> SimResult<usize> {
     if index >= state.piles.hand.len() {
         return Err(SimError::IllegalAction("hand select index out of range"));
     }
-    // await_hand_select parks Dual Wield in limbo (cardInUse). Return it to hand
-    // so delayed source settlement can exhaust/discard it after copies.
-    if let Some(limbo_index) = state
+    let source_definition = state
         .piles
         .limbo
         .iter()
-        .position(|card| card.id == source_card_id)
-    {
-        let source = state.piles.limbo.remove(limbo_index);
-        state.piles.hand.push(source);
-    }
-    let source_card_in_hand = state
-        .piles
-        .hand
-        .iter()
+        .chain(state.piles.hand.iter())
+        .chain(state.piles.exhaust_pile.iter())
+        .chain(state.piles.discard_pile.iter())
         .find(|card| card.id == source_card_id)
-        .copied();
-    let source_definition = card_content_definition(state, source_card_id)?;
+        .and_then(|card| get_card_definition(card.content_id))
+        .ok_or(SimError::UnknownCard(source_card_id))?;
     let copy_count = if source_definition.id == DUAL_WIELD_PLUS_ID {
         2
     } else {
@@ -6098,11 +6140,13 @@ pub(super) fn confirm_dual_wield_select(
     let mut unselected_selectable = Vec::new();
     let mut nonselectable = Vec::new();
     let mut preserved_order = Vec::new();
+    let mut source_card_in_hand = None;
     for (hand_index, card) in std::mem::take(&mut state.piles.hand)
         .into_iter()
         .enumerate()
     {
         if card.id == source_card_id {
+            source_card_in_hand = Some(card);
             continue;
         }
         preserved_order.push(card);
@@ -6142,22 +6186,27 @@ pub(super) fn confirm_dual_wield_select(
         next_id += 1;
     }
     if let Some(source_card) = source_card_in_hand {
-        state.piles.hand.push(source_card);
+        state.piles.limbo.push(source_card);
     }
-    if force_exhaust {
+    if !settle_source {
+        // Leave Dual Wield parked in limbo while pending onUseCard actions
+        // (Hex, Ink Bottle, Time Warp) resolve ahead of UseCardAction.
+        return Ok(0);
+    }
+    let handled_dead_branch_count = if force_exhaust {
         // Havoc/Mayhem/Distilled Chaos: exhaustOnUseOnce, not the card keyword.
         if let Some(position) = state
             .piles
-            .hand
+            .limbo
             .iter()
             .position(|card| card.id == source_card_id)
         {
-            let source = state.piles.hand.remove(position);
+            let source = state.piles.limbo.remove(position);
             state.piles.exhaust_pile.push(source);
             if state.card_in_use == Some(source_card_id) {
                 state.card_in_use = None;
             }
-            apply_on_exhaust_effects(state, source_card_id)?;
+            apply_purity_card_exhausted(state, source_card_id)?
         } else if !state
             .piles
             .exhaust_pile
@@ -6168,15 +6217,17 @@ pub(super) fn confirm_dual_wield_select(
             // Singleton force-play already settled the source. UseCardAction's
             // Strange Spoon roll can send an exhaustOnUseOnce card to discard.
             return Err(SimError::UnknownCard(source_card_id));
+        } else {
+            0
         }
     } else {
-        move_delayed_played_source_with_strange_spoon(state, source_card_id)?;
-    }
+        move_delayed_played_source_with_exhaust_policy(state, source_card_id, true, false)?
+    };
     state.play_top_force_exhaust_active = false;
     if state.piles.hand.is_empty() {
         apply_unceasing_top_after_hand_emptied(state)?;
     }
-    Ok(())
+    Ok(handled_dead_branch_count)
 }
 
 /// DualWieldAction skipped-retrieval: no MakeTempCardInHand copies; selected card
@@ -6867,10 +6918,12 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
         }
     }
     let mut dead_branch_count = 0;
-    let burning_pact_drains_pending = matches!(
+    let confirm_drains_pending = matches!(
         purpose,
         crate::combat::ExhaustSelectPurpose::BurningPactDraw2
             | crate::combat::ExhaustSelectPurpose::BurningPactDraw3
+            | crate::combat::ExhaustSelectPurpose::TrueGritExhaustOne
+            | crate::combat::ExhaustSelectPurpose::ExhumeReturnToHand
     );
     let mut older_purity_thorns = VecDeque::new();
     if purpose == crate::combat::ExhaustSelectPurpose::PurityExhaustUpTo3 {
@@ -6891,7 +6944,7 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
             confirm_gambling_chip_select(state, exhaust_select.selected_hand_indices)?;
         }
         crate::combat::ExhaustSelectPurpose::ExhumeReturnToHand => {
-            confirm_exhume_select(state, exhaust_select)?;
+            dead_branch_count = confirm_exhume_select(state, exhaust_select)?;
         }
         crate::combat::ExhaustSelectPurpose::PurityExhaustUpTo3 => {
             dead_branch_count = confirm_purity_select(state, exhaust_select, older_purity_thorns)?;
@@ -6903,7 +6956,7 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
             dead_branch_count = confirm_burning_pact_select(state, exhaust_select, 3)?;
         }
         crate::combat::ExhaustSelectPurpose::TrueGritExhaustOne => {
-            confirm_true_grit_select(state, exhaust_select)?;
+            dead_branch_count = confirm_true_grit_select(state, exhaust_select)?;
         }
         crate::combat::ExhaustSelectPurpose::RecycleExhaustOne => {
             dead_branch_count = confirm_recycle_select(state, exhaust_select)?;
@@ -6927,12 +6980,23 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
             }
             // Elixir (and any other ExhaustSelectPurpose::Exhaust source) moves
             // selected cards into the exhaust pile permanently for the rest of
-            // combat, matching ExhaustAction.moveToExhaustPile. On-exhaust
-            // effects (Feel No Pain, Dark Embrace, etc.) still fire here.
+            // combat, matching ExhaustAction.moveToExhaustPile. Queue per-card
+            // Feel No Pain / Dead Branch / Dark Embrace follow-ups in FIFO
+            // order so Dead Branch stays ahead of Dark Embrace.
+            let mut bot_follow_ups = Vec::new();
             for card in exhausted {
                 let card_id = card.id;
                 state.piles.exhaust_pile.push(card);
-                apply_on_exhaust_effects(state, card_id)?;
+                queue_bot_exhaust_callbacks(
+                    state,
+                    card_id,
+                    &mut bot_follow_ups,
+                    &mut dead_branch_count,
+                )?;
+            }
+            if !bot_follow_ups.is_empty() {
+                let transition = process_internal_queue(state, bot_follow_ups.into())?;
+                *state = transition.state;
             }
         }
     }
@@ -6951,9 +7015,15 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
     // Dazed index 6 vs 5 → unplayable PLAY).
     // Burning Pact already drained these after DrawCardAction(2/3) and before
     // Evolve follow-ups (FIDL01740).
-    if !burning_pact_drains_pending && !pending_actions.is_empty() {
+    if !confirm_drains_pending && !pending_actions.is_empty() {
+        let exhaust_before = state.piles.exhaust_pile.len();
         let transition = process_internal_queue(state, pending_actions)?;
         *state = transition.state;
+        dead_branch_count += state
+            .piles
+            .exhaust_pile
+            .len()
+            .saturating_sub(exhaust_before);
     }
     // Burning Pact draws apply Fire Breathing immediately. Those pulses can
     // kill the last monster without going through process_internal_queue when
@@ -6997,10 +7067,38 @@ pub(crate) fn settle_combat_end_from_current_hp(state: &mut CombatState) -> SimR
     Ok(())
 }
 
+fn queue_bot_exhaust_callbacks(
+    state: &mut CombatState,
+    card_id: CardId,
+    bot_follow_ups: &mut Vec<InternalAction>,
+    dead_branch_count: &mut usize,
+) -> SimResult<()> {
+    apply_on_exhaust_effects_except_bot_queued_powers(state, card_id)?;
+    bot_follow_ups.extend(feel_no_pain_block_follow_up(state));
+    if !combat_continues_after_monster_death(state) {
+        // Lethal Charon's Ashes (DamageAllEnemiesAction) calls
+        // clearPostCombatActions, cancelling queued draw and card-generation
+        // actions while preserving Feel No Pain block.
+        bot_follow_ups.retain(|action| {
+            !is_post_lethal_cancelled_action(action)
+                && !matches!(action, InternalAction::AddGeneratedCardToPile { .. })
+        });
+        return Ok(());
+    }
+    if let Some(dead_branch) = dead_branch_follow_up(state) {
+        bot_follow_ups.push(dead_branch);
+        *dead_branch_count += 1;
+    }
+    bot_follow_ups.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
+        state, card_id,
+    ));
+    Ok(())
+}
+
 fn confirm_true_grit_select(
     state: &mut CombatState,
     exhaust_select: crate::combat::ExhaustSelectState,
-) -> SimResult<()> {
+) -> SimResult<usize> {
     let source_card_id = exhaust_select.source_card_id;
     let selected = unique_selected_indices_in_choice_order(exhaust_select.selected_hand_indices);
     let target_index = selected.first().copied().ok_or(SimError::IllegalAction(
@@ -7021,13 +7119,45 @@ fn confirm_true_grit_select(
         .position(|card| card.id == target_card_id)
         .ok_or(SimError::UnknownCard(target_card_id))?;
     let target_card = state.piles.hand.remove(target_position);
+    // Park held source in limbo while pending onUseCard actions (Hex, Ink Bottle)
+    // run so its CardId remains reserved and Ink Bottle does not see it in hand
+    // or discard.
+    let held_source_in_limbo = if let Some(source_card) = exhaust_select.source_card {
+        state.piles.limbo.push(source_card);
+        Some(source_card.id)
+    } else if let Some(src_id) = source_card_id {
+        if let Some(pos) = state.piles.hand.iter().position(|card| card.id == src_id) {
+            let source_card = state.piles.hand.remove(pos);
+            state.piles.limbo.push(source_card);
+            Some(src_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // ExhaustAction always moves the selection to exhaust before resolving
-    // on-exhaust hooks. Feel No Pain / Dark Embrace are addToBot and must
-    // wait until UseCardAction discards True Grit (FIDL00081).
+    // on-exhaust hooks. Selected-card FNP resolves before Beat of Death;
+    // Dead Branch / Dark Embrace / Necronomicurse are addToBot and wait until
+    // pending onUseCard actions (Hex, Ink Bottle) and UseCardAction settle
+    // True Grit (FIDL00081, FIDL00216, QLFE00025).
+    let mut selected_feel_no_pain = Vec::new();
+    let mut bot_follow_ups = Vec::new();
+    let mut dead_branch_count = 0;
     state.piles.exhaust_pile.push(target_card);
     apply_on_exhaust_effects_except_bot_queued_powers(state, target_card_id)?;
-    let mut bot_follow_ups = feel_no_pain_block_follow_up(state);
-    bot_follow_ups.extend(dark_embrace_draw_follow_up(state));
+    selected_feel_no_pain.extend(feel_no_pain_block_follow_up(state));
+    if combat_continues_after_monster_death(state) {
+        if let Some(dead_branch) = dead_branch_follow_up(state) {
+            bot_follow_ups.push(dead_branch);
+            dead_branch_count += 1;
+        }
+        bot_follow_ups.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
+            state,
+            target_card_id,
+        ));
+    }
 
     // A prior skipped hand-selection can still own cards in the source
     // HandCardSelectScreen while a forced True Grit selection is being
@@ -7040,81 +7170,89 @@ fn confirm_true_grit_select(
         let card_id = card.id;
         state.piles.exhaust_pile.push(card);
         apply_on_exhaust_effects_except_bot_queued_powers(state, card_id)?;
-        bot_follow_ups.extend(feel_no_pain_block_follow_up(state));
-        bot_follow_ups.extend(dark_embrace_draw_follow_up(state));
+        selected_feel_no_pain.extend(feel_no_pain_block_follow_up(state));
+        if !combat_continues_after_monster_death(state) {
+            bot_follow_ups.retain(|action| {
+                !is_post_lethal_cancelled_action(action)
+                    && !matches!(action, InternalAction::AddGeneratedCardToPile { .. })
+            });
+        } else {
+            if let Some(dead_branch) = dead_branch_follow_up(state) {
+                bot_follow_ups.push(dead_branch);
+                dead_branch_count += 1;
+            }
+            bot_follow_ups.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
+                state, card_id,
+            ));
+        }
     }
 
-    if let Some(source_card) = exhaust_select.source_card {
-        let source_id = source_card.id;
-        if state.card_in_use == Some(source_id) {
-            state.card_in_use = None;
-        }
-        if exhaust_select.source_card_force_exhaust {
-            let definition = get_card_definition(source_card.content_id)
-                .ok_or(SimError::UnknownContent(source_card.content_id))?;
-            match forced_source_card_destination(state, definition) {
-                CardPile::ExhaustPile => {
-                    state.piles.exhaust_pile.push(source_card);
-                    apply_on_exhaust_effects(state, source_id)?;
-                }
-                CardPile::DiscardPile => state.piles.discard_pile.push(source_card),
-                CardPile::Hand => state.piles.hand.push(source_card),
-                CardPile::DrawPile => state.piles.push_draw_top(source_card),
-            }
+    if !selected_feel_no_pain.is_empty() {
+        let transition = process_internal_queue(state, selected_feel_no_pain.into())?;
+        *state = transition.state;
+    }
+
+    // onUseCard actions (Hex Dazed insert, Ink Bottle draw, Time Warp) were
+    // queued ahead of UseCardAction and ahead of ExhaustAction's addToBot
+    // callbacks; copied card-queue items (Duplication / Echo Form) wait until
+    // after UseCardAction and its callbacks drain.
+    let (pending_before_source, copied_effects) =
+        split_copied_card_pending(exhaust_select.pending_actions);
+    let previous_defer_time_warp = state.defer_time_warp_end_turn;
+    state.defer_time_warp_end_turn = true;
+    if !pending_before_source.is_empty() {
+        let exhaust_before = state.piles.exhaust_pile.len();
+        let transition = process_internal_queue(state, pending_before_source)?;
+        *state = transition.state;
+        dead_branch_count += state
+            .piles
+            .exhaust_pile
+            .len()
+            .saturating_sub(exhaust_before);
+    }
+    state.defer_time_warp_end_turn = previous_defer_time_warp;
+    if !combat_continues_after_monster_death(state) {
+        bot_follow_ups.retain(|action| {
+            !is_post_lethal_cancelled_action(action)
+                && !matches!(action, InternalAction::AddGeneratedCardToPile { .. })
+        });
+    }
+
+    if let Some(source_id) = held_source_in_limbo {
+        let source_index = state
+            .piles
+            .limbo
+            .iter()
+            .position(|card| card.id == source_id)
+            .ok_or(SimError::UnknownCard(source_id))?;
+        let source_card = state.piles.limbo.remove(source_index);
+        clear_card_in_use_if_matches(state, source_id);
+        let definition = get_card_definition(source_card.content_id)
+            .ok_or(SimError::UnknownContent(source_card.content_id))?;
+        let destination = if exhaust_select.source_card_force_exhaust {
+            forced_source_card_destination(state, definition)
         } else {
             // Ordinary hand-played True Grit+ follows UseCardAction settlement.
             // Corruption (or an intrinsic exhaust keyword) still rewrites that
             // delayed source move to exhaust after the selection closes.
-            let definition = get_card_definition(source_card.content_id)
-                .ok_or(SimError::UnknownContent(source_card.content_id))?;
-            match delayed_source_card_destination(state, definition) {
-                CardPile::ExhaustPile => {
-                    state.piles.exhaust_pile.push(source_card);
-                    apply_on_exhaust_effects(state, source_id)?;
-                }
-                CardPile::DiscardPile => state.piles.discard_pile.push(source_card),
-                CardPile::Hand => state.piles.hand.push(source_card),
-                CardPile::DrawPile => state.piles.push_draw_top(source_card),
+            delayed_source_card_destination(state, definition)
+        };
+        match destination {
+            CardPile::ExhaustPile => {
+                state.piles.exhaust_pile.push(source_card);
+                queue_bot_exhaust_callbacks(
+                    state,
+                    source_id,
+                    &mut bot_follow_ups,
+                    &mut dead_branch_count,
+                )?;
             }
+            CardPile::DiscardPile => state.piles.discard_pile.push(source_card),
+            CardPile::Hand => state.piles.hand.push(source_card),
+            CardPile::DrawPile => state.piles.push_draw_top(source_card),
         }
     } else if let Some(source_card_id) = source_card_id {
-        if let Some(source_position) = state
-            .piles
-            .hand
-            .iter()
-            .position(|card| card.id == source_card_id)
-        {
-            let source_card = state.piles.hand.remove(source_position);
-            if state.card_in_use == Some(source_card_id) {
-                state.card_in_use = None;
-            }
-            if exhaust_select.source_card_force_exhaust {
-                let definition = get_card_definition(source_card.content_id)
-                    .ok_or(SimError::UnknownContent(source_card.content_id))?;
-                match forced_source_card_destination(state, definition) {
-                    CardPile::ExhaustPile => {
-                        state.piles.exhaust_pile.push(source_card);
-                        apply_on_exhaust_effects(state, source_card_id)?;
-                    }
-                    CardPile::DiscardPile => state.piles.discard_pile.push(source_card),
-                    CardPile::Hand => state.piles.hand.push(source_card),
-                    CardPile::DrawPile => state.piles.push_draw_top(source_card),
-                }
-            } else {
-                let definition = get_card_definition(source_card.content_id)
-                    .ok_or(SimError::UnknownContent(source_card.content_id))?;
-                match delayed_source_card_destination(state, definition) {
-                    CardPile::ExhaustPile => {
-                        state.piles.exhaust_pile.push(source_card);
-                        apply_on_exhaust_effects(state, source_card_id)?;
-                    }
-                    CardPile::DiscardPile => state.piles.discard_pile.push(source_card),
-                    CardPile::Hand => state.piles.hand.push(source_card),
-                    CardPile::DrawPile => state.piles.push_draw_top(source_card),
-                }
-            }
-        } else if !state
-            .piles
+        if !state
             .exhaust_pile
             .iter()
             .any(|card| card.id == source_card_id)
@@ -7129,7 +7267,17 @@ fn confirm_true_grit_select(
     if state.piles.hand.is_empty() {
         apply_unceasing_top_after_hand_emptied(state)?;
     }
-    Ok(())
+    if !copied_effects.is_empty() {
+        let exhaust_before = state.piles.exhaust_pile.len();
+        let transition = process_internal_queue(state, copied_effects)?;
+        *state = transition.state;
+        dead_branch_count += state
+            .piles
+            .exhaust_pile
+            .len()
+            .saturating_sub(exhaust_before);
+    }
+    Ok(dead_branch_count)
 }
 
 fn confirm_recycle_select(
@@ -7308,7 +7456,8 @@ fn confirm_burning_pact_select(
     // start verifier via seed_start_burning_pact_deferred_selection_state —
     // same pattern as Dual Wield skipped retrieval. Cultist-potion
     // interruption still parks the selection until end-turn.
-    let mut deferred_bot_on_exhaust = Vec::new();
+    let mut selected_bot_on_exhaust = Vec::new();
+    let mut source_bot_on_exhaust = Vec::new();
     let mut selected_feel_no_pain = Vec::new();
     let mut dead_branch_count = 0;
     if exhaust_select.interrupted_by_cultist_potion {
@@ -7324,13 +7473,13 @@ fn confirm_burning_pact_select(
         apply_on_exhaust_effects_except_bot_queued_powers(state, card.id)?;
         selected_feel_no_pain.extend(feel_no_pain_block_follow_up(state));
         if let Some(dead_branch) = dead_branch_follow_up(state) {
-            deferred_bot_on_exhaust.push(dead_branch);
+            selected_bot_on_exhaust.push(dead_branch);
             dead_branch_count += 1;
         }
         // ExhaustAction addToBots onExhaust (DE draw, then Necro MakeTemp).
         // Burning Pact already queued DrawCardAction, so do not apply Necro
         // immediately — that would insert it before BP's draws (FIDL02209).
-        deferred_bot_on_exhaust.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
+        selected_bot_on_exhaust.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
             state, card.id,
         ));
     }
@@ -7361,8 +7510,14 @@ fn confirm_burning_pact_select(
         }
     }
     if !pre_source_pending.is_empty() {
+        let exhaust_before = state.piles.exhaust_pile.len();
         let transition = process_internal_queue(state, pre_source_pending)?;
         *state = transition.state;
+        dead_branch_count += state
+            .piles
+            .exhaust_pile
+            .len()
+            .saturating_sub(exhaust_before);
     }
     state.defer_time_warp_end_turn = previous_defer_time_warp;
     // UseCardAction settles Burning Pact after its primary DrawCardAction and
@@ -7393,12 +7548,12 @@ fn confirm_burning_pact_select(
             CardPile::ExhaustPile => {
                 state.piles.exhaust_pile.push(source_card);
                 apply_on_exhaust_effects_except_bot_queued_powers(state, source_id)?;
-                deferred_bot_on_exhaust.extend(feel_no_pain_block_follow_up(state));
+                source_bot_on_exhaust.extend(feel_no_pain_block_follow_up(state));
                 if let Some(dead_branch) = dead_branch_follow_up(state) {
-                    deferred_bot_on_exhaust.push(dead_branch);
+                    source_bot_on_exhaust.push(dead_branch);
                     dead_branch_count += 1;
                 }
-                deferred_bot_on_exhaust.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
+                source_bot_on_exhaust.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
                     state, source_id,
                 ));
             }
@@ -7409,22 +7564,19 @@ fn confirm_burning_pact_select(
     } else {
         move_delayed_played_source_with_strange_spoon(state, source_card_id)?;
     }
-    if post_source_pending.is_empty() {
-        resolve_deferred_draw_follow_ups(state, evolve_follow_ups)?;
-        if !deferred_bot_on_exhaust.is_empty() {
-            let transition =
-                process_internal_queue(state, deferred_bot_on_exhaust.into_iter().collect())?;
-            *state = transition.state;
-        }
-    } else {
-        // Potion actions queued while Burning Pact's selection was open precede
-        // CONFIRM-time Evolve and on-exhaust addToBot callbacks. Running all
-        // three in one queue ensures a modal potion parks trailing callbacks
-        // behind its screen and a lethal potion cancels them post-combat.
-        let mut trailing = post_source_pending;
-        trailing.extend(evolve_follow_ups);
-        trailing.extend(deferred_bot_on_exhaust);
-        let transition = process_internal_queue(state, trailing)?;
+    // Exact vanilla FIFO tail after UseCardAction settles Burning Pact:
+    // 1. Potion actions queued while Burning Pact's selection was open.
+    // 2. Selected card's addToBot onExhaust (Dead Branch, Dark Embrace, Necro),
+    //    queued during ExhaustAction before DrawCardAction(2/3).
+    // 3. Evolve/Fire Breathing/Void follow-ups queued during DrawCardAction(2/3).
+    // 4. Burning Pact's own addToBot onExhaust (Corruption/Havoc), queued during
+    //    UseCardAction after DrawCardAction(2/3).
+    let mut trailing_queue = post_source_pending;
+    trailing_queue.extend(selected_bot_on_exhaust);
+    trailing_queue.extend(evolve_follow_ups);
+    trailing_queue.extend(source_bot_on_exhaust);
+    if !trailing_queue.is_empty() {
+        let transition = process_internal_queue(state, trailing_queue)?;
         *state = transition.state;
     }
     Ok(dead_branch_count)
@@ -7586,14 +7738,17 @@ fn confirm_burning_pact_select_skipped_retrieval_with_time_warp_policy(
 /// Purity: Pommel then Dark Embrace). Do not run these hooks through
 /// `process_internal_queue`: cloning mid-CONFIRM can leave the same instance in
 /// two piles when several cards exhaust (FIDL01582).
-fn apply_purity_card_exhausted(state: &mut CombatState, card_id: CardId) -> SimResult<usize> {
+pub(super) fn apply_purity_card_exhausted(
+    state: &mut CombatState,
+    card_id: CardId,
+) -> SimResult<usize> {
     apply_on_exhaust_effects_inner(state, card_id, false, true, false)?;
     let mut dead_branch_count = 0;
     if let Some(content_id) = reserve_dead_branch_card_content(state) {
         add_generated_card_to_pile(state, content_id, CardPile::Hand, None, false)?;
         dead_branch_count = 1;
     }
-    if state.player.powers.dark_embrace > 0 {
+    if state.player.powers.dark_embrace > 0 && combat_continues_after_monster_death(state) {
         player_draw_cards(state, state.player.powers.dark_embrace as usize)?;
     }
     Ok(dead_branch_count)
@@ -7861,8 +8016,8 @@ fn exhumable_ui_to_exhaust_index(state: &CombatState, ui_index: usize) -> SimRes
 
 fn confirm_exhume_select(
     state: &mut CombatState,
-    exhaust_select: crate::combat::ExhaustSelectState,
-) -> SimResult<()> {
+    mut exhaust_select: crate::combat::ExhaustSelectState,
+) -> SimResult<usize> {
     let source_card_id = exhaust_select
         .source_card_id
         .ok_or(SimError::IllegalAction("exhaust select source is required"))?;
@@ -7882,18 +8037,72 @@ fn confirm_exhume_select(
     }
     state.piles.exhaust_pile.remove(index);
     state.piles.hand.push(card);
-    settle_exhume_source_after_selection(state, exhaust_select, source_card_id)
+    // Keep held Exhume in limbo while pending onUseCard actions (Hex Dazed
+    // insert, Ink Bottle draw, Time Warp) run ahead of UseCardAction.
+    let held_source_in_limbo = if let Some(source_card) = exhaust_select.source_card.take() {
+        state.piles.limbo.push(source_card);
+        true
+    } else if let Some(pos) = state
+        .piles
+        .hand
+        .iter()
+        .position(|candidate| candidate.id == source_card_id)
+    {
+        let source_card = state.piles.hand.remove(pos);
+        state.piles.limbo.push(source_card);
+        true
+    } else {
+        false
+    };
+    let (pending_before_source, copied_effects) =
+        split_copied_card_pending(std::mem::take(&mut exhaust_select.pending_actions));
+    let mut dead_branch_count = 0;
+    let previous_defer_time_warp = state.defer_time_warp_end_turn;
+    state.defer_time_warp_end_turn = true;
+    if !pending_before_source.is_empty() {
+        let exhaust_before = state.piles.exhaust_pile.len();
+        let transition = process_internal_queue(state, pending_before_source)?;
+        *state = transition.state;
+        dead_branch_count += state
+            .piles
+            .exhaust_pile
+            .len()
+            .saturating_sub(exhaust_before);
+    }
+    state.defer_time_warp_end_turn = previous_defer_time_warp;
+    if held_source_in_limbo {
+        let pos = state
+            .piles
+            .limbo
+            .iter()
+            .position(|candidate| candidate.id == source_card_id)
+            .ok_or(SimError::UnknownCard(source_card_id))?;
+        exhaust_select.source_card = Some(state.piles.limbo.remove(pos));
+    }
+    dead_branch_count +=
+        settle_exhume_source_after_selection(state, exhaust_select, source_card_id)?;
+    if !copied_effects.is_empty() {
+        let exhaust_before = state.piles.exhaust_pile.len();
+        let transition = process_internal_queue(state, copied_effects)?;
+        *state = transition.state;
+        dead_branch_count += state
+            .piles
+            .exhaust_pile
+            .len()
+            .saturating_sub(exhaust_before);
+    }
+    Ok(dead_branch_count)
 }
 
 fn settle_exhume_source_after_selection(
     state: &mut CombatState,
     exhaust_select: crate::combat::ExhaustSelectState,
     source_card_id: CardId,
-) -> SimResult<()> {
+) -> SimResult<usize> {
     if move_exhume_source_to_exhaust(state, exhaust_select, source_card_id)? {
-        apply_on_exhaust_effects(state, source_card_id)?;
+        return apply_purity_card_exhausted(state, source_card_id);
     }
-    Ok(())
+    Ok(0)
 }
 
 fn move_exhume_source_to_exhaust(
@@ -18199,5 +18408,500 @@ mod tests {
             "EndPlayTopCardResolution must not resurrect already-settled Burning Pact into card_in_use"
         );
         opened.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn corrupted_armaments_confirm_places_dead_branch_before_dark_embrace() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.corruption = 1;
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics = vec![Relic::DeadBranch];
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), ARMAMENTS_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(4), BASH_ID)];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Armaments opens hand select");
+        choose_hand_select(&mut opened, 0).expect("choose Strike_R");
+        let handled = confirm_hand_select(&mut opened).expect("confirm Armaments");
+        assert_eq!(handled, 1, "Dead Branch generation must be accounted for");
+        assert_eq!(opened.piles.hand.len(), 4);
+        assert!(
+            opened.piles.hand[2].combat_only,
+            "Dead Branch card must precede Dark Embrace draw"
+        );
+        assert_eq!(
+            opened.piles.hand[3].id,
+            CardId::new(4),
+            "Dark Embrace draw must land after Dead Branch card"
+        );
+        opened.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn true_grit_confirm_places_dead_branch_before_dark_embrace() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics = vec![Relic::DeadBranch];
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), TRUE_GRIT_PLUS_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(4), BASH_ID)];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("True Grit+ opens exhaust select");
+        choose_exhaust_select(&mut opened, 0).expect("choose Strike_R");
+        let handled = confirm_exhaust_select_with_dead_branch_count(&mut opened, true)
+            .expect("confirm True Grit+");
+        assert_eq!(handled, 1);
+        assert_eq!(opened.piles.hand.len(), 3);
+        assert!(
+            opened.piles.hand[1].combat_only,
+            "Dead Branch card must precede Dark Embrace draw"
+        );
+        assert_eq!(opened.piles.hand[2].id, CardId::new(4));
+        opened.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn exhume_confirm_places_dead_branch_before_dark_embrace() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics = vec![Relic::DeadBranch];
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), EXHUME_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+        ];
+        state.piles.exhaust_pile = vec![
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            CardInstance::new(CardId::new(4), CLEAVE_ID),
+        ];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(5), BASH_ID)];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Exhume opens exhaust grid");
+        choose_exhaust_select(&mut opened, 0).expect("choose Defend_R");
+        let handled = confirm_exhaust_select_with_dead_branch_count(&mut opened, true)
+            .expect("confirm Exhume");
+        assert_eq!(handled, 1);
+        assert_eq!(opened.piles.hand.len(), 4);
+        assert_eq!(opened.piles.hand[1].id, CardId::new(3));
+        assert!(
+            opened.piles.hand[2].combat_only,
+            "Dead Branch card must precede Dark Embrace draw"
+        );
+        assert_eq!(opened.piles.hand[3].id, CardId::new(5));
+        opened.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn burning_pact_confirm_places_selected_dead_branch_before_evolve_draw() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.evolve = 1;
+        state.player.authority.relics = vec![Relic::DeadBranch];
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), BURNING_PACT_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+        // Burning Pact draws top 2: Strike (id 6), then Dazed (id 5), triggering Evolve.
+        // Selected card's Dead Branch was queued during ExhaustAction (before DrawCardAction(2)),
+        // so Dead Branch lands before Evolve's Bash draw (id 4).
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(4), BASH_ID),
+            CardInstance::new(CardId::new(5), DAZED_ID),
+            CardInstance::new(CardId::new(6), STRIKE_R_ID),
+        ];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Burning Pact opens exhaust select");
+        choose_exhaust_select(&mut opened, 0).expect("choose Strike_R");
+        let handled = confirm_exhaust_select_with_dead_branch_count(&mut opened, true)
+            .expect("confirm Burning Pact");
+        assert_eq!(handled, 1);
+        assert_eq!(opened.piles.hand.len(), 5);
+        assert_eq!(opened.piles.hand[1].id, CardId::new(6));
+        assert_eq!(opened.piles.hand[2].id, CardId::new(5));
+        assert!(
+            opened.piles.hand[3].combat_only,
+            "selected-card Dead Branch must land before Evolve's draw"
+        );
+        assert_eq!(opened.piles.hand[4].id, CardId::new(4));
+        opened.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn corrupted_dual_wield_with_half_dead_awakened_one_triggers_dead_branch() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.corruption = 1;
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics = vec![Relic::DeadBranch];
+        let mut awakened = monster_state(
+            &crate::content::monsters::AWAKENED_ONE_A0,
+            MonsterId::new(1),
+        );
+        awakened.hp = 0;
+        awakened.alive = false;
+        awakened.mode_shift = -1;
+        awakened.intent = crate::MonsterIntent::AwakenedOneHalfDead;
+        state.monsters = vec![awakened];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), DUAL_WIELD_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), BASH_ID),
+            CardInstance::new(CardId::new(4), DEFEND_R_ID),
+            CardInstance::new(CardId::new(5), DEFEND_R_ID),
+            CardInstance::new(CardId::new(6), DEFEND_R_ID),
+            CardInstance::new(CardId::new(7), DEFEND_R_ID),
+            CardInstance::new(CardId::new(8), DEFEND_R_ID),
+            CardInstance::new(CardId::new(9), DEFEND_R_ID),
+            CardInstance::new(CardId::new(10), DEFEND_R_ID),
+        ];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Dual Wield opens hand select");
+        choose_hand_select(&mut opened, 0).expect("choose Strike_R");
+        let handled = confirm_hand_select(&mut opened).expect("confirm Dual Wield");
+        assert_eq!(
+            handled, 1,
+            "Dead Branch must still fire while Awakened One is half-dead"
+        );
+        assert_eq!(opened.piles.hand.len(), 10);
+        assert_eq!(
+            opened.piles.discard_pile.len(),
+            1,
+            "overflow Dead Branch card must enter discard pile"
+        );
+        assert!(opened.piles.discard_pile[0].combat_only);
+        opened.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn elixir_exhaust_select_places_dead_branch_before_dark_embrace() {
+        let mut state = CombatState::initial_fixture();
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics = vec![Relic::DeadBranch];
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), STRIKE_R_ID),
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+        ];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(3), BASH_ID)];
+        state.decision = Some(CombatDecisionState::ExhaustSelect {
+            state: crate::combat::ExhaustSelectState {
+                purpose: crate::combat::ExhaustSelectPurpose::Exhaust,
+                source_card_id: None,
+                source_card: None,
+                source_card_force_exhaust: false,
+                selected_hand_indices: vec![0],
+                pending_actions: VecDeque::new(),
+                interrupted_by_cultist_potion: false,
+            },
+        });
+
+        let handled = confirm_exhaust_select_with_dead_branch_count(&mut state, true)
+            .expect("confirm Elixir");
+        assert_eq!(handled, 1);
+        assert_eq!(state.piles.hand.len(), 3);
+        assert!(
+            state.piles.hand[1].combat_only,
+            "Dead Branch card must precede Dark Embrace draw"
+        );
+        assert_eq!(state.piles.hand[2].id, CardId::new(3));
+        state.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn dual_wield_singleton_under_corruption_generates_dead_branch_with_or_without_dark_embrace() {
+        for dark_embrace in [0, 1] {
+            let mut state = CombatState::initial_fixture();
+            state.player.energy = 3;
+            state.player.powers.corruption = 1;
+            state.player.powers.dark_embrace = dark_embrace;
+            state.player.authority.relics = vec![Relic::DeadBranch];
+            state.piles.hand = vec![
+                CardInstance::new(CardId::new(1), DUAL_WIELD_ID),
+                CardInstance::new(CardId::new(2), STRIKE_R_ID),
+                CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            ];
+            state.piles.draw_pile = vec![CardInstance::new(CardId::new(4), BASH_ID)];
+            state.piles.discard_pile.clear();
+
+            let next = apply_combat_action(
+                &state,
+                CombatAction::PlayCard {
+                    card_id: CardId::new(1),
+                    target: None,
+                },
+            )
+            .expect("singleton Dual Wield auto-applies");
+            assert!(next.decision.is_none());
+            assert_eq!(
+                next.piles.hand.iter().filter(|c| c.combat_only).count(),
+                2,
+                "singleton Dual Wield under Corruption must generate both its copy and Dead Branch (dark_embrace={dark_embrace})"
+            );
+            if dark_embrace > 0 {
+                assert_eq!(next.piles.hand.len(), 5);
+                assert!(next.piles.hand[3].combat_only);
+                assert_eq!(next.piles.hand[4].id, CardId::new(4));
+            } else {
+                assert_eq!(next.piles.hand.len(), 4);
+                assert!(next.piles.hand[3].combat_only);
+            }
+            next.validate().expect("combat state remains valid");
+        }
+    }
+
+    #[test]
+    fn elixir_multi_card_exhaust_interleaves_dead_branch_and_dark_embrace_fifo() {
+        let mut state = CombatState::initial_fixture();
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics = vec![Relic::DeadBranch];
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), STRIKE_R_ID),
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+            CardInstance::new(CardId::new(3), CLEAVE_ID),
+        ];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(4), BASH_ID),
+            CardInstance::new(CardId::new(5), POMMEL_STRIKE_ID),
+        ];
+        state.piles.discard_pile.clear();
+        state.decision = Some(CombatDecisionState::ExhaustSelect {
+            state: crate::combat::ExhaustSelectState {
+                purpose: crate::combat::ExhaustSelectPurpose::Exhaust,
+                source_card_id: None,
+                source_card: None,
+                source_card_force_exhaust: false,
+                selected_hand_indices: vec![0, 1],
+                pending_actions: VecDeque::new(),
+                interrupted_by_cultist_potion: false,
+            },
+        });
+
+        let handled = confirm_exhaust_select_with_dead_branch_count(&mut state, true)
+            .expect("confirm multi-card Elixir");
+        assert_eq!(handled, 2);
+        assert_eq!(state.piles.hand.len(), 5);
+        assert_eq!(state.piles.hand[0].id, CardId::new(3));
+        assert!(state.piles.hand[1].combat_only, "DB1");
+        assert_eq!(state.piles.hand[2].id, CardId::new(5), "DE1");
+        assert!(state.piles.hand[3].combat_only, "DB2");
+        assert_eq!(state.piles.hand[4].id, CardId::new(4), "DE2");
+        state.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn true_grit_under_corruption_and_necronomicurse_follow_vanilla_exhaust_order() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.corruption = 1;
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics = vec![Relic::DeadBranch];
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), TRUE_GRIT_PLUS_ID),
+            CardInstance::new(CardId::new(2), NECRONOMICURSE_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(4), BASH_ID),
+            CardInstance::new(CardId::new(5), CLEAVE_ID),
+        ];
+        state.piles.discard_pile.clear();
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("True Grit+ opens exhaust select");
+        choose_exhaust_select(&mut opened, 0).expect("choose Necronomicurse");
+        let handled = confirm_exhaust_select_with_dead_branch_count(&mut opened, true)
+            .expect("confirm True Grit+ under Corruption");
+        assert_eq!(handled, 2);
+        // Expected FIFO order after Defend_R:
+        // [DB_sel, DE_sel (Cleave), Necronomicurse_replacement, DB_src, DE_src (Bash)]
+        assert_eq!(opened.piles.hand.len(), 6);
+        assert_eq!(opened.piles.hand[0].id, CardId::new(3));
+        assert!(opened.piles.hand[1].combat_only, "DB_sel");
+        assert_eq!(opened.piles.hand[2].id, CardId::new(5), "DE_sel");
+        assert_eq!(
+            opened.piles.hand[3].content_id, NECRONOMICURSE_ID,
+            "Necronomicurse replacement follows DE_sel"
+        );
+        assert!(opened.piles.hand[4].combat_only, "DB_src");
+        assert_eq!(opened.piles.hand[5].id, CardId::new(4), "DE_src");
+        opened.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn exhume_and_true_grit_drain_hex_before_source_dead_branch_and_dark_embrace() {
+        // 1. Exhume + Hex + Dead Branch + Dark Embrace:
+        // Hex inserts Dazed into empty draw pile BEFORE UseCardAction exhausts Exhume,
+        // so Exhume's Dark Embrace draws that Dazed and Dead Branch rolls AFTER Hex's insert.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.hex = 1;
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics = vec![Relic::DeadBranch];
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), EXHUME_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+        ];
+        state.piles.exhaust_pile = vec![
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            CardInstance::new(CardId::new(4), CLEAVE_ID),
+        ];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile = vec![CardInstance::new(CardId::new(5), BASH_ID)];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Exhume opens exhaust select");
+        choose_exhaust_select(&mut opened, 0).expect("choose Defend_R");
+        let handled = confirm_exhaust_select_with_dead_branch_count(&mut opened, true)
+            .expect("confirm Exhume with Hex");
+        assert_eq!(handled, 1);
+        assert_eq!(
+            opened.piles.hand.last().map(|c| c.content_id),
+            Some(DAZED_ID),
+            "Hex Dazed must be inserted before Exhume's Dark Embrace draws"
+        );
+        assert_eq!(
+            opened.piles.discard_pile.len(),
+            1,
+            "draw pile received Hex Dazed so no shuffle occurred"
+        );
+        opened.validate().expect("combat state remains valid");
+
+        // 2. True Grit+ + Hex + Dark Embrace (empty draw pile):
+        // Hex inserts Dazed before Dark Embrace draws, so Dark Embrace draws Dazed without shuffling.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.hex = 1;
+        state.player.powers.dark_embrace = 1;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), TRUE_GRIT_PLUS_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile = vec![CardInstance::new(CardId::new(4), BASH_ID)];
+
+        let mut opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("True Grit+ opens exhaust select");
+        choose_exhaust_select(&mut opened, 0).expect("choose Strike_R");
+        confirm_exhaust_select_with_dead_branch_count(&mut opened, true)
+            .expect("confirm True Grit+ with Hex");
+        assert_eq!(
+            opened.piles.hand.last().map(|c| c.content_id),
+            Some(DAZED_ID),
+            "Hex Dazed must be inserted before True Grit+'s Dark Embrace draws"
+        );
+        assert_eq!(opened.piles.discard_pile.len(), 2);
+        opened.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn lethal_charons_ashes_on_exhaust_skips_dark_embrace_and_cancels_queued_card_manip() {
+        // Multi-card Elixir: card 1 queues DB1 + DE1 + FNP1; card 2's Charon's Ashes
+        // kills the last monster (3 HP), cancelling DB1/DE1 and skipping DB2/DE2 while
+        // preserving Feel No Pain block.
+        let mut state = CombatState::initial_fixture();
+        state.player.powers.feel_no_pain = 3;
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics = vec![Relic::CharonsAshes, Relic::DeadBranch];
+        state.monsters[0].hp = 5;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), STRIKE_R_ID),
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+            CardInstance::new(CardId::new(3), CLEAVE_ID),
+        ];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(4), BASH_ID),
+            CardInstance::new(CardId::new(5), POMMEL_STRIKE_ID),
+        ];
+        state.piles.discard_pile.clear();
+        state.decision = Some(CombatDecisionState::ExhaustSelect {
+            state: crate::combat::ExhaustSelectState {
+                purpose: crate::combat::ExhaustSelectPurpose::Exhaust,
+                source_card_id: None,
+                source_card: None,
+                source_card_force_exhaust: false,
+                selected_hand_indices: vec![0, 1],
+                pending_actions: VecDeque::new(),
+                interrupted_by_cultist_potion: false,
+            },
+        });
+
+        let _ = confirm_exhaust_select_with_dead_branch_count(&mut state, true)
+            .expect("confirm lethal Charon's Ashes Elixir");
+        assert_eq!(state.phase, CombatPhase::Won);
+        assert_eq!(
+            state.piles.hand.len(),
+            1,
+            "lethal Charon's Ashes must cancel queued Dead Branch and skip Dark Embrace draws"
+        );
+        assert_eq!(state.piles.draw_pile.len(), 2);
+        assert_eq!(
+            state.player.block, 6,
+            "Feel No Pain block from both exhausted cards still resolves"
+        );
+        state.validate().expect("combat state remains valid");
     }
 }
