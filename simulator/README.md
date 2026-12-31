@@ -13,10 +13,13 @@ cargo run -p sts_verify --bin sts_verify -- simulator/verification/corpus/perman
 ```
 
 The permanent corpus (schemas 6 and 7) lives outside Git in
-`dtonderski/sts-permanent-traces`. With `HF_TOKEN` available,
-`bash .cursor/start.sh` downloads it. Pass one file or directory. The verifier
-uses up to 24 workers and fails on invalid, incomplete or divergent traces.
-[Capture](tools/communication/README.md), replay and promotion are separate.
+`dtonderski/sts-permanent-traces`, organized into cohort subdirectories such as
+`ironclad_a0/` and `ironclad_a20h/`. With `HF_TOKEN` available,
+`bash .cursor/start.sh` downloads it. Pass one file or directory (`sts_verify`
+recurses into subdirectories, so you can target the full corpus or a single
+cohort). The verifier uses up to 24 workers and fails on invalid, incomplete or
+divergent traces. [Capture](tools/communication/README.md), replay and promotion
+are separate.
 
 - Validate the declared start, including profile, unlocks and any `START_VERIFY`
   HP override. Check each command's settlement fence and apply it once.

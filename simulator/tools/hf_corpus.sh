@@ -27,13 +27,25 @@ repo_id() {
   printf '%s\n' "$value"
 }
 
+is_safe_relative_path() {
+  local rel="$1"
+  [[ -n "$rel" && "$rel" != /* && "$rel" != */ && "$rel" != *"//"* ]] || return 1
+  local segment
+  local IFS='/'
+  for segment in $rel; do
+    [[ -n "$segment" && "$segment" != "." && "$segment" != ".." && "$segment" != .* ]] || return 1
+  done
+}
+
 upload() {
   local repo
   repo="$(repo_id "$@")"
   [[ -d "$corpus_dir" ]] || die "corpus directory does not exist: $corpus_dir"
 
-  shopt -s nullglob
-  local traces=("$corpus_dir"/*.jsonl)
+  local traces=()
+  while IFS= read -r -d '' trace; do
+    traces+=("$trace")
+  done < <(find "$corpus_dir" -not -path '*/.*' -type f -name '*.jsonl' -print0 | LC_ALL=C sort -z)
   ((${#traces[@]} > 0)) || die "no .jsonl traces found in $corpus_dir"
 
   local staging_dir="${STS_HF_CORPUS_UPLOAD_DIR:-$repo_root/tmp/hf-permanent-traces}"
@@ -42,25 +54,30 @@ upload() {
   declare -A expected_archives=()
   local trace archive temp stale_archive relative
   for trace in "${traces[@]}"; do
-    expected_archives["$(basename "$trace").gz"]=1
+    relative="${trace#"$corpus_dir"/}"
+    is_safe_relative_path "$relative" || die "unsafe local trace path: $relative"
+    expected_archives["$relative.gz"]=1
   done
   while IFS= read -r -d '' stale_archive; do
     relative="${stale_archive#"$staging_dir"/}"
-    if [[ "$relative" != "$(basename "$relative")" || -z "${expected_archives[$relative]:-}" ]]; then
+    if [[ -z "${expected_archives[$relative]:-}" ]]; then
       printf 'removing stale upload archive %s\n' "$relative"
       rm -- "$stale_archive"
     fi
   done < <(find "$staging_dir" -type f -name '*.jsonl.gz' -print0)
+  find "$staging_dir" -mindepth 1 -type d -empty -delete
 
   for trace in "${traces[@]}"; do
-    archive="$staging_dir/$(basename "$trace").gz"
+    relative="${trace#"$corpus_dir"/}"
+    archive="$staging_dir/$relative.gz"
     if [[ -s "$archive" ]]; then
       if gzip -t -- "$archive" && gzip -d -c -- "$archive" | cmp -s - "$trace"; then
         continue
       fi
-      printf 'replacing stale same-name archive %s\n' "$(basename "$archive")"
+      printf 'replacing stale same-name archive %s\n' "$relative.gz"
     fi
-    printf 'compressing %s\n' "$(basename "$trace")"
+    printf 'compressing %s\n' "$relative"
+    mkdir -p "$(dirname "$archive")"
     temp="$archive.tmp"
     gzip -n -1 -c -- "$trace" >"$temp"
     mv -- "$temp" "$archive"
@@ -115,34 +132,35 @@ download() {
     --local-dir "$download_dir"
 
   declare -A remote_archives=()
-  local archives=() relative archive target temp stale_archive stale_target
+  local relatives=() relative archive target temp stale_archive stale_target
   while IFS= read -r relative; do
-    [[ "$relative" == "$(basename "$relative")" && "$relative" == *.jsonl.gz ]] ||
+    is_safe_relative_path "$relative" && [[ "$relative" == *.jsonl.gz ]] ||
       die "unsafe dataset trace archive path: $relative"
     remote_archives["$relative"]=1
     archive="$download_dir/$relative"
     [[ -s "$archive" ]] || die "downloaded archive is missing: $archive"
-    archives+=("$archive")
+    relatives+=("$relative")
   done <"$manifest"
   rm -f -- "$manifest" "$manifest_unique"
 
-  shopt -s nullglob
   local stale_cache=0
-  for stale_archive in "$download_dir"/*.jsonl.gz; do
-    if [[ -z "${remote_archives[$(basename "$stale_archive")]:-}" ]]; then
-      printf 'removing stale download archive %s\n' "$(basename "$stale_archive")"
+  while IFS= read -r -d '' stale_archive; do
+    relative="${stale_archive#"$download_dir"/}"
+    if [[ -z "${remote_archives[$relative]:-}" ]]; then
+      printf 'removing stale download archive %s\n' "$relative"
       rm -- "$stale_archive"
       stale_cache=$((stale_cache + 1))
     fi
-  done
+  done < <(find "$download_dir" -type f -name '*.jsonl.gz' -print0)
+  find "$download_dir" -mindepth 1 -type d -empty -delete
 
   local quarantine_dir="${STS_HF_CORPUS_QUARANTINE_DIR:-$(dirname "$corpus_dir")/quarantined_traces/hf-remote-removed}"
   local quarantined=0
-  for stale_target in "$corpus_dir"/*.jsonl; do
-    relative="$(basename "$stale_target").gz"
-    if [[ -z "${remote_archives[$relative]:-}" ]]; then
-      mkdir -p "$quarantine_dir"
-      target="$quarantine_dir/$(basename "$stale_target")"
+  while IFS= read -r -d '' stale_target; do
+    relative="${stale_target#"$corpus_dir"/}"
+    if [[ -z "${remote_archives[$relative.gz]:-}" ]]; then
+      target="$quarantine_dir/$relative"
+      mkdir -p "$(dirname "$target")"
       if [[ -e "$target" ]]; then
         cmp -s -- "$stale_target" "$target" ||
           die "quarantine collision for removed remote trace: $target"
@@ -150,14 +168,16 @@ download() {
       else
         mv -- "$stale_target" "$target"
       fi
-      printf 'quarantined remote-removed trace %s\n' "$(basename "$stale_target")"
+      printf 'quarantined remote-removed trace %s\n' "$relative"
       quarantined=$((quarantined + 1))
     fi
-  done
+  done < <(find "$corpus_dir" -not -path '*/.*' -type f -name '*.jsonl' -print0)
+  find "$corpus_dir" -mindepth 1 -type d -empty -delete
 
   local extracted=0 existing=0
-  for archive in "${archives[@]}"; do
-    target="$corpus_dir/$(basename "${archive%.gz}")"
+  for relative in "${relatives[@]}"; do
+    archive="$download_dir/$relative"
+    target="$corpus_dir/${relative%.gz}"
     if [[ -s "$target" ]]; then
       gzip -t -- "$archive"
       gzip -d -c -- "$archive" | cmp -s - "$target" ||
@@ -165,7 +185,8 @@ download() {
       existing=$((existing + 1))
       continue
     fi
-    printf 'extracting %s\n' "$(basename "$target")"
+    printf 'extracting %s\n' "${relative%.gz}"
+    mkdir -p "$(dirname "$target")"
     temp="$target.tmp.$$"
     gzip -t -- "$archive"
     gzip -d -c -- "$archive" >"$temp"
@@ -174,7 +195,7 @@ download() {
   done
 
   printf 'corpus ready: %s existing, %s extracted, %s total, %s stale cache removed, %s traces quarantined in %s\n' \
-    "$existing" "$extracted" "${#archives[@]}" "$stale_cache" "$quarantined" "$corpus_dir"
+    "$existing" "$extracted" "${#relatives[@]}" "$stale_cache" "$quarantined" "$corpus_dir"
 }
 
 case "${1:-}" in
@@ -191,9 +212,9 @@ usage:
   simulator/tools/hf_corpus.sh download [owner/dataset]
 
 Set HF_CORPUS_REPO instead of passing owner/dataset if preferred. Upload uses
-the cached Hugging Face login or HF_TOKEN and replaces the remote root
-`*.jsonl.gz` set exactly; download requires HF_TOKEN and quarantines local
-traces no longer present remotely.
+the cached Hugging Face login or HF_TOKEN and replaces the remote
+`*.jsonl.gz` set (preserving cohort subdirectories) exactly; download requires
+HF_TOKEN and quarantines local traces no longer present remotely.
 EOF
   exit 2
   ;;

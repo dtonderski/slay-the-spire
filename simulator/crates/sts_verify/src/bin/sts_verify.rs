@@ -68,6 +68,26 @@ fn classify(path: &Path, report: SimRealReport) -> ResultRow {
     }
 }
 
+fn collect_trace_paths(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_dir() {
+            collect_trace_paths(&path, out)?;
+        } else if file_type.is_file()
+            && path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn trace_paths(input: &Path) -> Result<Vec<PathBuf>, String> {
     if input.is_file() {
         return Ok(vec![input.to_owned()]);
@@ -75,15 +95,8 @@ fn trace_paths(input: &Path) -> Result<Vec<PathBuf>, String> {
     if !input.is_dir() {
         return Err(format!("{} is not a file or directory", input.display()));
     }
-    let mut paths = fs::read_dir(input)
-        .map_err(|error| error.to_string())?
-        .map(|entry| {
-            entry
-                .map(|entry| entry.path())
-                .map_err(|error| error.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    paths.retain(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"));
+    let mut paths = Vec::new();
+    collect_trace_paths(input, &mut paths)?;
     paths.sort();
     if paths.is_empty() {
         return Err(format!("{} contains no .jsonl traces", input.display()));
@@ -171,5 +184,47 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn trace_paths_discovers_nested_cohorts_and_skips_hidden() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root =
+            env::temp_dir().join(format!("sts-verify-nested-{}-{unique}", std::process::id()));
+        let a0 = root.join("ironclad_a0");
+        let a20h = root.join("ironclad_a20h");
+        let hidden = root.join(".hidden");
+        fs::create_dir_all(&a0).expect("a0");
+        fs::create_dir_all(&a20h).expect("a20h");
+        fs::create_dir_all(&hidden).expect("hidden");
+
+        let root_trace = root.join("root.jsonl");
+        let a0_trace = a0.join("t1.jsonl");
+        let a20h_trace = a20h.join("t2.jsonl");
+        fs::write(&root_trace, "").expect("root trace");
+        fs::write(&a0_trace, "").expect("a0 trace");
+        fs::write(&a20h_trace, "").expect("a20h trace");
+        fs::write(a0.join("notes.txt"), "").expect("txt");
+        fs::write(hidden.join("ignored.jsonl"), "").expect("hidden trace");
+
+        let all = trace_paths(&root).expect("all traces");
+        assert_eq!(all, vec![a0_trace.clone(), a20h_trace.clone(), root_trace]);
+
+        let only_a0 = trace_paths(&a0).expect("a0 traces");
+        assert_eq!(only_a0, vec![a0_trace]);
+
+        let only_a20h = trace_paths(&a20h).expect("a20h traces");
+        assert_eq!(only_a20h, vec![a20h_trace]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

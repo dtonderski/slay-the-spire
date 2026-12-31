@@ -57,9 +57,9 @@ cargo test --workspace -- --test-threads=1
 cargo run -p sts_verify --bin sts_verify -- simulator/verification/corpus/permanent_traces
 ```
 
-`sts_verify` accepts exactly one file or directory and caps directory replay at
-24 workers. It reports divergence, incomplete traces, and invalid input as
-failures.
+`sts_verify` accepts exactly one file or directory (recursing into cohort
+subdirectories) and caps directory replay at 24 workers. It reports divergence,
+incomplete traces, and invalid input as failures.
 
 Use `simulator/README.md` for Python and collection-tool validation commands when
 changing those areas. Python and PyO3 commands go through `uv`; there is no
@@ -82,7 +82,8 @@ substitute for corpus replay.
 ## Corpus and collection
 
 `simulator/verification/corpus/permanent_traces/` holds the permanent corpus
-(schemas 6 and 7, backed by `dtonderski/sts-permanent-traces`). Schema 7 adds
+(schemas 6 and 7, backed by `dtonderski/sts-permanent-traces`), organized into
+cohort subdirectories such as `ironclad_a0/` and `ironclad_a20h/`. Schema 7 adds
 stronger command-settlement fences for new captures. Valid traces that fail
 due to real simulator bugs stay in the corpus until fixed; never rewrite old
 payloads.
