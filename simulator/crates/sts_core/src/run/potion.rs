@@ -93,6 +93,16 @@ pub fn validate_potion_action(run: &RunState, action: RunAction) -> SimResult<()
                         "Smoke Bomb cannot be used in boss combat",
                     ));
                 }
+                if potion == Potion::SmokeBomb
+                    && combat
+                        .monsters
+                        .iter()
+                        .any(|monster| monster.alive && monster.back_attack)
+                {
+                    return Err(SimError::IllegalAction(
+                        "Smoke Bomb cannot be used while surrounded",
+                    ));
+                }
             } else if target.is_some() {
                 return Err(SimError::IllegalAction("potion does not take a target"));
             }
@@ -1328,6 +1338,11 @@ pub(crate) fn apply_validated_potion_action_owned(
                 == Some(Potion::EntropicBrew)
                 && next.open_potion_slots() > 0;
             let potion = next.take_potion_slot(slot)?;
+            if let (Some(target_id), Some(combat)) = (target, next.combat.as_mut()) {
+                // PotionPopUp.updateTargetMode updates flipHorizontal for
+                // Surrounded before potion.use(target).
+                crate::combat::transition::update_surrounded_facing_for_target(combat, target_id);
+            }
             if potion == Potion::Cultist {
                 if let Some(CombatDecisionState::ExhaustSelect { state, .. }) = next
                     .combat
@@ -3026,6 +3041,70 @@ mod tests {
         let after_proceed =
             apply_run_action(&next, RunAction::Proceed).expect("proceed opens map after escape");
         assert_eq!(after_proceed.phase, RunPhase::Idle);
+    }
+
+    #[test]
+    fn targeted_potion_flips_surrounded_and_smoke_bomb_blocked_until_elite_dies() {
+        let mut run = RunState::combat_fixture();
+        run.current_room_override = Some(RoomKind::Elite);
+        run.potions = vec![Potion::Fear, Potion::SmokeBomb];
+        run.empty_potion_slots = vec![2];
+        let shield_id = MonsterId::new(1);
+        let spear_id = MonsterId::new(2);
+        let shield = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::SPIRE_SHIELD_A0,
+            shield_id,
+            0,
+        );
+        let spear = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::SPIRE_SPEAR_A0,
+            spear_id,
+            0,
+        );
+        run.combat.as_mut().expect("combat fixture").monsters = vec![shield, spear];
+
+        assert_eq!(
+            validate_potion_action(
+                &run,
+                RunAction::UsePotion {
+                    slot: 1,
+                    target: None,
+                },
+            ),
+            Err(SimError::IllegalAction(
+                "Smoke Bomb cannot be used while surrounded"
+            ))
+        );
+
+        let after_fear = apply_potion_action(
+            &run,
+            RunAction::UsePotion {
+                slot: 0,
+                target: Some(shield_id),
+            },
+        )
+        .expect("Fear Potion flips surrounded facing");
+        let monsters = &after_fear.combat.as_ref().expect("combat").monsters;
+        assert!(!monsters[0].back_attack);
+        assert!(monsters[1].back_attack);
+
+        // Once one elite dies and clears BackAttack, Smoke Bomb becomes legal.
+        let mut after_kill = after_fear;
+        {
+            let combat = after_kill.combat.as_mut().expect("combat");
+            combat.monsters[1].hp = 0;
+            combat.monsters[1].alive = false;
+            crate::combat::transition::apply_monster_death_hooks(combat, spear_id)
+                .expect("Spear death hooks resolve");
+        }
+        assert!(validate_potion_action(
+            &after_kill,
+            RunAction::UsePotion {
+                slot: 1,
+                target: None,
+            },
+        )
+        .is_ok());
     }
 
     #[test]

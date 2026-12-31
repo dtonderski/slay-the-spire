@@ -100,6 +100,26 @@ pub(crate) fn add_upgraded_burns_to_discard(
     Ok(())
 }
 
+pub(crate) fn add_cards_to_draw_top(
+    piles: &mut CardPiles,
+    content_id: ContentId,
+    count: i32,
+    allocated_card_id_through: u64,
+) -> SimResult<()> {
+    let (count, generated_ids) =
+        validate_card_generation(piles, content_id, count, allocated_card_id_through)?;
+    piles
+        .draw_pile
+        .try_reserve(count)
+        .map_err(|_| SimError::InvalidState("generated combat draw cards cannot be allocated"))?;
+    if let Some((first_id, last_id)) = generated_ids {
+        for id in first_id..=last_id {
+            piles.push_draw_top(generated_combat_card(CardId::new(id), content_id));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn add_cards_to_draw_random_spot(
     piles: &mut CardPiles,
     content_id: ContentId,
