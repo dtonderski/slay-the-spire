@@ -1741,6 +1741,7 @@ fn execute_generic_monster_intent(
     if damage > 0
         || has_queued_post_attack_player_debuffs(intent)
         || burn_to_discard_and_draw > 0
+        || dazed_to_discard > 0
         || weak > 0
         || deferred_burn_to_discard > 0
         || deferred_burn_to_draw_top > 0
@@ -1781,6 +1782,7 @@ fn execute_generic_monster_intent(
             queued_multi_hit_thorns,
             precomputed_thorns_owner_death,
             burn_to_discard_and_draw,
+            dazed_to_discard,
             weak,
             deferred_burn_to_discard,
             deferred_burn_to_draw_top,
@@ -1898,15 +1900,6 @@ fn execute_generic_monster_intent(
                 allocated_card_id_through,
             )?;
         }
-    }
-    if state.player.hp > 0 && dazed_to_discard > 0 {
-        let allocated_card_id_through = state.max_authoritative_card_instance_id();
-        add_cards_to_discard(
-            &mut state.piles,
-            DAZED_ID,
-            dazed_to_discard,
-            allocated_card_id_through,
-        )?;
     }
     if state.monsters[index].alive && state.monsters[index].content_id == NEMESIS_ID {
         if nemesis_had_intangible {
@@ -2208,6 +2201,7 @@ fn execute_spawning_or_targeted_special_intent(
                 0,
                 0,
                 false,
+                0,
                 0,
                 0,
                 0,
@@ -2581,6 +2575,7 @@ fn apply_monster_pending_effects(
     queued_multi_hit_thorns: i32,
     precomputed_thorns_owner_death: bool,
     burn_to_discard_and_draw: i32,
+    dazed_to_discard: i32,
     weak: i32,
     burn_to_discard: i32,
     burn_to_draw_top: i32,
@@ -2673,7 +2668,11 @@ fn apply_monster_pending_effects(
                 HpLossDrawPolicy::Immediate,
                 PlayerDamageType::Thorns,
             )?
-        } else if burn_to_discard > 0 || burn_to_draw_top > 0 || burn_to_discard_and_draw > 0 {
+        } else if burn_to_discard > 0
+            || burn_to_draw_top > 0
+            || burn_to_discard_and_draw > 0
+            || dazed_to_discard > 0
+        {
             deal_damage_to_player_with_draw_policy(state, damage, HpLossDrawPolicy::DeferDraws)?
         } else {
             deal_damage_to_player(state, damage)?
@@ -2764,6 +2763,15 @@ fn apply_monster_pending_effects(
         upgrade_burns_and_add_upgraded_to_discard(
             &mut state.piles,
             upgrade_burns,
+            allocated_card_id_through,
+        )?;
+    }
+    if dazed_to_discard > 0 {
+        let allocated_card_id_through = state.max_authoritative_card_instance_id();
+        add_cards_to_discard(
+            &mut state.piles,
+            DAZED_ID,
+            dazed_to_discard,
             allocated_card_id_through,
         )?;
     }
@@ -4321,6 +4329,7 @@ mod tests {
                 0,
                 0,
                 false,
+                0,
                 0,
                 1,
                 0,
@@ -6340,6 +6349,7 @@ mod tests {
             0,
             0,
             0,
+            0,
             false,
             0,
             None,
@@ -6380,6 +6390,7 @@ mod tests {
             0,
             0,
             false,
+            0,
             0,
             0,
             0,
@@ -6425,6 +6436,7 @@ mod tests {
             0,
             0,
             false,
+            0,
             0,
             0,
             0,
@@ -6485,6 +6497,7 @@ mod tests {
             0,
             0,
             0,
+            0,
             false,
             0,
             Some(0),
@@ -6531,6 +6544,7 @@ mod tests {
             0,
             3,
             false,
+            0,
             0,
             0,
             0,
@@ -8930,6 +8944,60 @@ mod tests {
                 .count(),
             0,
             "lethal A18 Spire Spear Burn Strike must not add Burns"
+        );
+    }
+
+    #[test]
+    fn deca_dazed_enters_discard_before_evolve_deferred_draw_reshuffle() {
+        let mut state = CombatState::initial_fixture();
+        state.player.hp = 80;
+        state.player.max_hp = 80;
+        state.player.block = 0;
+        state.player.powers.evolve = 1;
+        state.player.authority.relics = vec![Relic::RunicCube];
+        let mut deca = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::DECA_A0,
+            MonsterId::new(1),
+            0,
+        );
+        deca.intent = crate::MonsterIntent::AttackMultipleAddDazedToDiscard {
+            damage: 5,
+            hits: 2,
+            count: 2,
+        };
+        state.monsters = vec![deca];
+        state.piles.hand.clear();
+        // Top of draw pile is last index. Hit 1 Runic Cube draws Dazed
+        // (queuing Evolve draw 1 behind Deca's MakeTempCardInDiscard(Dazed, 2));
+        // Hit 2 Runic Cube draws Dazed (emptying draw pile and queuing another
+        // Evolve draw 1); Deca adds 2 Dazed to discard; then Evolve reshuffles
+        // the discard pile containing those 2 Dazed.
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(1), DAZED_ID),
+            CardInstance::new(CardId::new(2), DAZED_ID),
+        ];
+        state.piles.discard_pile = vec![CardInstance::new(CardId::new(3), WOUND_ID)];
+
+        let next = end_player_turn(&state).expect("Deca attack with Runic Cube + Evolve resolves");
+        // Discard must NOT still hold Deca's 2 Dazed — both must have been
+        // included in the reshuffle triggered by Evolve's deferred draws.
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .filter(|card| card.content_id == DAZED_ID)
+                .count(),
+            0,
+            "Deca's 2 Dazed must enter discard before Evolve's deferred draw reshuffles"
+        );
+        assert_eq!(
+            next.piles
+                .hand
+                .iter()
+                .chain(next.piles.draw_pile.iter())
+                .filter(|card| card.content_id == DAZED_ID)
+                .count(),
+            4
         );
     }
 }

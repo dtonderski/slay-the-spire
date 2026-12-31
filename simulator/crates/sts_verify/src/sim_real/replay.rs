@@ -78,10 +78,12 @@ fn compare_direct_run(
         )
     } else {
         match run.phase {
-            RunPhase::Combat => (
-                seed_start_combat_observed_subset(&post.message),
-                seed_start_simulated_combat_subset(run),
-            ),
+            RunPhase::Combat => {
+                let mut observed = seed_start_combat_observed_subset(&post.message);
+                let mut simulated = seed_start_simulated_combat_subset(run);
+                mask_gambling_chip_pre_show_intent_debug(run, &mut observed, &mut simulated);
+                (observed, simulated)
+            }
             RunPhase::Reward
                 if run
                     .reward
@@ -661,6 +663,62 @@ pub(super) fn verify_seed_start_transition(
     };
 
     boundary.or_else(|| seed_start_take_first_diff_boundary(report))
+}
+
+/// Vanilla `MonsterGroup.showIntent()` runs on `BattleStartEffect`'s real-time
+/// `deltaTime` timer, so Turn-1 Gambling Chip `HAND_SELECT` frames can observe
+/// `intent: "DEBUG"` even though `rollMove()` (`move_id`) has already run.
+/// Drop only the transient `intent` string in that exact case; `move_id`, HP,
+/// block, and powers remain strictly compared.
+fn mask_gambling_chip_pre_show_intent_debug(
+    run: &RunState,
+    observed: &mut Value,
+    simulated: &mut Value,
+) {
+    let is_turn1_gambling_chip = run.combat.as_ref().is_some_and(|combat| {
+        combat.relic_counters.player_turns_started <= 1
+            && combat
+                .exhaust_select()
+                .is_some_and(|es| es.purpose == ExhaustSelectPurpose::GamblingChip)
+    });
+    if !is_turn1_gambling_chip {
+        return;
+    }
+    let all_living_debug = observed
+        .get("monsters")
+        .and_then(Value::as_array)
+        .is_some_and(|monsters| {
+            !monsters.is_empty()
+                && monsters
+                    .iter()
+                    .filter(|monster| {
+                        monster
+                            .get("current_hp")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            > 0
+                    })
+                    .all(|monster| monster.get("intent").and_then(Value::as_str) == Some("DEBUG"))
+        });
+    if !all_living_debug {
+        return;
+    }
+    for subset in [observed, simulated] {
+        if let Some(monsters) = subset.get_mut("monsters").and_then(Value::as_array_mut) {
+            for monster in monsters {
+                if monster
+                    .get("current_hp")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    > 0
+                {
+                    if let Some(map) = monster.as_object_mut() {
+                        map.remove("intent");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1515,5 +1573,55 @@ mod tests {
         );
         assert!(!state.calling_bell_ftue_open);
         assert_eq!(state.seed_sim.as_ref().unwrap().phase, RunPhase::Idle);
+    }
+
+    #[test]
+    fn gambling_chip_turn1_debug_intent_masks_only_intent_and_keeps_move_id_strict() {
+        let mut run = RunState::combat_fixture();
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.relic_counters.player_turns_started = 1;
+            combat.decision = Some(
+                sts_core::adapter_internals::CombatDecisionState::ExhaustSelect {
+                    state: sts_core::adapter_internals::combat::ExhaustSelectState {
+                        purpose: ExhaustSelectPurpose::GamblingChip,
+                        source_card_id: None,
+                        source_card: None,
+                        source_card_force_exhaust: false,
+                        selected_hand_indices: Vec::new(),
+                        interrupted_by_cultist_potion: false,
+                        pending_actions: Default::default(),
+                    },
+                },
+            );
+        }
+        let mut observed = json!({
+            "monsters": [
+                { "name": "Centurion", "intent": "DEBUG", "move_id": 1, "current_hp": 76 }
+            ]
+        });
+        let mut simulated = json!({
+            "monsters": [
+                { "name": "Centurion", "intent": "ATTACK", "move_id": 1, "current_hp": 76 }
+            ]
+        });
+        mask_gambling_chip_pre_show_intent_debug(&run, &mut observed, &mut simulated);
+        assert_eq!(observed, simulated);
+        assert_eq!(observed["monsters"][0]["move_id"], 1);
+        assert!(observed["monsters"][0].get("intent").is_none());
+
+        // Mismatched move_id must still fail comparison.
+        let mut obs_bad = json!({
+            "monsters": [
+                { "name": "Centurion", "intent": "DEBUG", "move_id": 2, "current_hp": 76 }
+            ]
+        });
+        let mut sim_bad = json!({
+            "monsters": [
+                { "name": "Centurion", "intent": "ATTACK", "move_id": 1, "current_hp": 76 }
+            ]
+        });
+        mask_gambling_chip_pre_show_intent_debug(&run, &mut obs_bad, &mut sim_bad);
+        assert_ne!(obs_bad, sim_bad);
     }
 }

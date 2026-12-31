@@ -3059,6 +3059,7 @@ fn sword_boomerang_queue(
         queue.push_back(InternalAction::DealDamageRandomEnemy {
             source: card_id,
             amount: damage,
+            recalculates_damage: true,
         });
     }
 
@@ -3283,10 +3284,12 @@ fn rip_and_tear_queue(
         InternalAction::DealDamageRandomEnemy {
             source: card_id,
             amount,
+            recalculates_damage: false,
         },
         InternalAction::DealDamageRandomEnemy {
             source: card_id,
             amount,
+            recalculates_damage: false,
         },
         InternalAction::MoveCard {
             card_id,
@@ -3854,6 +3857,7 @@ fn just_lucky_queue(
             source_card_id: card_id,
             purpose: crate::combat::DrawSelectPurpose::Scry,
         },
+        InternalAction::GainBlock { amount: block },
         InternalAction::DealDamage {
             info: DamageInfo {
                 source: DamageSource::Card(card_id),
@@ -3861,7 +3865,6 @@ fn just_lucky_queue(
                 amount: damage,
             },
         },
-        InternalAction::GainBlock { amount: block },
     ]))
 }
 

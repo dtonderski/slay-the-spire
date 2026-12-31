@@ -109,6 +109,10 @@ pub enum InternalAction {
     DealDamageRandomEnemy {
         source: CardId,
         amount: i32,
+        /// True for `AttackDamageRandomEnemyAction` (`Sword Boomerang`, `Ragnarok`),
+        /// which recalculates card damage at execution time (so `Pain` + `Rupture`
+        /// Strength applies). False for `RipAndTearAction`.
+        recalculates_damage: bool,
     },
     DealFeedDamage {
         info: DamageInfo,
