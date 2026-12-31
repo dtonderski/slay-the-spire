@@ -18,7 +18,8 @@ public class DiscardAtEndOfTurnExternalRngPatch {
                 public void edit(MethodCall m) throws CannotCompileException {
                     if (m.getClassName().equals("java.util.Collections")
                             && m.getMethodName().equals("shuffle")
-                            && m.getSignature().equals("(Ljava/util/List;)V")) {
+                            && (m.getSignature().equals("(Ljava/util/List;)V")
+                                    || m.getSignature().equals("(Ljava/util/List;Ljava/util/Random;)V"))) {
                         m.replace(
                                 "{ java.util.ArrayList __cmBefore = new java.util.ArrayList($1); "
                                 + "$proceed($$); "
