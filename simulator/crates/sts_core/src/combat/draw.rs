@@ -81,7 +81,10 @@ pub fn draw_cards_with_combat_rng(state: &mut CombatState, count: usize) -> SimR
             }
         }
     }
-    crate::content::monsters::resolve_deferred_guardian_mode_shifts(&mut next.monsters);
+    crate::content::monsters::resolve_deferred_guardian_mode_shifts_for_ascension(
+        &mut next.monsters,
+        next.ascension,
+    );
     *state = next;
     Ok(())
 }
@@ -152,7 +155,10 @@ pub(crate) fn draw_cards_with_combat_rng_without_evolve(
             }
         }
     }
-    crate::content::monsters::resolve_deferred_guardian_mode_shifts(&mut next.monsters);
+    crate::content::monsters::resolve_deferred_guardian_mode_shifts_for_ascension(
+        &mut next.monsters,
+        next.ascension,
+    );
     *state = next;
     Ok(())
 }

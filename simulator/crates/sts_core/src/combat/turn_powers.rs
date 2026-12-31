@@ -601,7 +601,10 @@ mod tests {
         assert!(!guardian.in_defensive_mode);
         assert_eq!(guardian.block, 0);
 
-        crate::content::monsters::resolve_deferred_guardian_mode_shifts(&mut state.monsters);
+        crate::content::monsters::resolve_deferred_guardian_mode_shifts_for_ascension(
+            &mut state.monsters,
+            state.ascension,
+        );
         let guardian = &state.monsters[0];
         assert!(guardian.in_defensive_mode);
         assert_eq!(
