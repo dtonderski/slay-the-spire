@@ -70,6 +70,9 @@ pub(super) fn play_card_copy(
     card_id: CardId,
     content_id: ContentId,
 ) -> SimResult<Vec<InternalAction>> {
+    // PenNibPower.onUseCard removes itself via addToBot on the original play,
+    // before the copied cardQueue item is serviced.
+    state.pen_nib_double_active = false;
     let definition = copied_card_content_definition(state, card_id, content_id)?;
     apply_enrage_on_card_type(state, definition.card_type)?;
     let mut follow_ups = apply_rage_on_card_type(state, definition.card_type, definition.id)?;
