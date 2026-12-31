@@ -47,6 +47,28 @@ public final class SuperFastModeTimingTest {
         if (!smithRaw || !tokeRaw || campfireRaw) {
             throw new AssertionError("Smith/Toke need raw delta; shared UI hide timing must remain aligned with other options");
         }
+        boolean monsterDeathGameplay = false;
+        boolean monsterEscapeGameplay = false;
+        boolean playerEscapeGameplay = false;
+        for (com.evacipated.cardcrawl.modthespire.lib.SpirePatch patch :
+                skrelpoid.superfastmode.patches.GameplayDeltaPatches.DeterministicDirectGameplayDelta.class
+                        .getAnnotationsByType(com.evacipated.cardcrawl.modthespire.lib.SpirePatch.class)) {
+            if (patch.clz().getName().equals("com.megacrit.cardcrawl.monsters.AbstractMonster")
+                    && patch.method().equals("updateDeathAnimation")) {
+                monsterDeathGameplay = true;
+            }
+            if (patch.clz().getName().equals("com.megacrit.cardcrawl.monsters.AbstractMonster")
+                    && patch.method().equals("updateEscapeAnimation")) {
+                monsterEscapeGameplay = true;
+            }
+            if (patch.clz().getName().equals("com.megacrit.cardcrawl.characters.AbstractPlayer")
+                    && patch.method().equals("updateEscapeAnimation")) {
+                playerEscapeGameplay = true;
+            }
+        }
+        if (!monsterDeathGameplay || !monsterEscapeGameplay || !playerEscapeGameplay) {
+            throw new AssertionError("monster death/escape and player escape timers must run on fixed 1/60s gameplay delta");
+        }
         ProbeAction action = new ProbeAction(0.25F);
         SuperFastMode.tickGameplayDuration(action);
         if (action.isDone) {
