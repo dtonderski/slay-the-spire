@@ -655,6 +655,10 @@ impl PlayerState {
         self.cannot_draw = false;
         self.no_draw_precedes_combust = false;
         self.temp_dexterity = 0;
+        self.no_block_turns = 0;
+        self.vulnerable_just_applied = false;
+        self.weak_just_applied = false;
+        self.frail_just_applied = false;
         Ok(())
     }
 }
