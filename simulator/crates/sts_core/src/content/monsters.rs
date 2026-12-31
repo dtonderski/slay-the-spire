@@ -80,6 +80,16 @@ pub const SPIRE_SPEAR_ID: ContentId = ContentId::new(161);
 #[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) const RED_LOUSE_BITE_DAMAGE: i32 = 6;
 pub(crate) const LOUSE_CURL_STRENGTH: i32 = 3;
+pub(crate) const LOUSE_A17_CURL_STRENGTH: i32 = 4;
+
+#[must_use]
+pub(crate) const fn louse_curl_strength(ascension: u8) -> i32 {
+    if ascension >= 17 {
+        LOUSE_A17_CURL_STRENGTH
+    } else {
+        LOUSE_CURL_STRENGTH
+    }
+}
 
 pub const GREEN_LOUSE_WEAK: i32 = 2;
 const GREEN_LOUSE_SPIKES: i32 = 3;
@@ -655,7 +665,7 @@ pub const REPTOMANCER_A8_HP_RANGE: MonsterHpRange = MonsterHpRange::new(190, 200
 pub const TORCH_HEAD_A0_HP_RANGE: MonsterHpRange = MonsterHpRange::new(38, 40);
 pub const TORCH_HEAD_A9_HP_RANGE: MonsterHpRange = MonsterHpRange::new(40, 45);
 pub const ORB_WALKER_A0_HP_RANGE: MonsterHpRange = MonsterHpRange::new(90, 96);
-pub const ORB_WALKER_A7_HP_RANGE: MonsterHpRange = MonsterHpRange::new(92, 98);
+pub const ORB_WALKER_A7_HP_RANGE: MonsterHpRange = MonsterHpRange::new(92, 102);
 pub const SPIKER_A0_HP_RANGE: MonsterHpRange = MonsterHpRange::new(42, 56);
 pub const SPIKER_A7_HP_RANGE: MonsterHpRange = MonsterHpRange::new(44, 60);
 pub const REPULSOR_A0_HP_RANGE: MonsterHpRange = MonsterHpRange::new(29, 35);
@@ -2472,7 +2482,7 @@ fn target_city_member_spawn(
         }
         "Byrd" => spawn.powers.push(TargetSpawnPower {
             id: "Flight",
-            amount: BYRD_FLIGHT,
+            amount: byrd_flight(ascension),
         }),
         "SnakePlant" => spawn.powers.push(TargetSpawnPower {
             id: "Malleable",
@@ -4369,7 +4379,7 @@ fn prepare_monster_intent_for(
         CULTIST_ID => cultist_intent(moves_executed, 0),
         JAW_WORM_ID => jaw_worm_intent(moves_executed, 0),
         GREMLIN_NOB_ID => gremlin_nob_intent(moves_executed, 0),
-        RED_LOUSE_ID => red_louse_intent(moves_executed, rolled_attack_damage),
+        RED_LOUSE_ID => red_louse_intent(moves_executed, rolled_attack_damage, 0),
         GREEN_LOUSE_ID => green_louse_intent(moves_executed, rolled_attack_damage),
         LOOTER_ID => looter_intent(
             moves_executed,
@@ -4429,10 +4439,14 @@ const LOUSE_NON_ATTACK_MOVE: u8 = 4;
 
 /// Deterministic Red Louse move cycle: Curl ? Bite, keyed on `moves_executed`.
 #[must_use]
-fn red_louse_intent(moves_executed: u32, rolled_attack_damage: Option<i32>) -> MonsterIntent {
+fn red_louse_intent(
+    moves_executed: u32,
+    rolled_attack_damage: Option<i32>,
+    ascension: u8,
+) -> MonsterIntent {
     match moves_executed % 2 {
         0 => MonsterIntent::StrengthAndBlock {
-            strength: LOUSE_CURL_STRENGTH,
+            strength: louse_curl_strength(ascension),
             block: 0,
         },
         _ => rolled_attack_damage.map_or(MonsterIntent::PendingAiRoll, |damage| {
@@ -6840,7 +6854,7 @@ pub fn target_move_byte(content_id: ContentId, intent: MonsterIntent) -> Option<
         return match intent {
             MonsterIntent::AttackMultiple { .. }
             | MonsterIntent::AttackMultipleAddDazedToDiscard { .. } => Some(0),
-            MonsterIntent::Block { .. } => Some(2),
+            MonsterIntent::Block { .. } | MonsterIntent::StrengthAndBlock { .. } => Some(2),
             _ => None,
         };
     }
@@ -7658,6 +7672,10 @@ fn source_backed_complex_monster_intent(
                 damage: asc_damage(ascension, DECA_BEAM_DAMAGE, DECA_A4_BEAM_DAMAGE, 4),
                 hits: DECA_BEAM_HITS,
                 count: 2,
+            },
+            _ if ascension >= 19 => MonsterIntent::StrengthAndBlock {
+                strength: 3,
+                block: DECA_PROTECTION_BLOCK,
             },
             _ => MonsterIntent::Block {
                 block: DECA_PROTECTION_BLOCK,
@@ -9267,7 +9285,9 @@ pub fn target_acid_slime_entry_intent_from_roll_for_ascension(
         };
     }
 
-    if roll < 30 {
+    let corrosive_threshold = if ascension >= 17 { 40 } else { 30 };
+    let tackle_threshold = if ascension >= 17 { 80 } else { 70 };
+    if roll < corrosive_threshold {
         MonsterIntent::AttackAddSlimedToDiscard {
             damage: if ascension >= 2 {
                 8
@@ -9276,7 +9296,7 @@ pub fn target_acid_slime_entry_intent_from_roll_for_ascension(
             },
             count: 1,
         }
-    } else if roll < 70 {
+    } else if roll < tackle_threshold {
         MonsterIntent::Attack {
             damage: if ascension >= 2 {
                 12
@@ -14824,5 +14844,83 @@ mod tests {
             target_beyond_encounter_spawn_for_key(1, 35, "Nemesis", 8, false).unwrap()[0].max_hp,
             200
         );
+    }
+
+    #[test]
+    fn wave2_a20h_monster_fixes_match_vanilla_ascension_rules() {
+        // LouseNormal Grow: +3 Strength below A17, +4 Strength at A17+.
+        assert_eq!(
+            red_louse_intent(0, Some(6), 16),
+            MonsterIntent::StrengthAndBlock {
+                strength: 3,
+                block: 0,
+            }
+        );
+        assert_eq!(
+            red_louse_intent(0, Some(8), 17),
+            MonsterIntent::StrengthAndBlock {
+                strength: 4,
+                block: 0,
+            }
+        );
+
+        // AcidSlime_M entry getMove thresholds: A17+ uses 40/80 instead of 30/70.
+        assert_eq!(
+            target_acid_slime_entry_intent_from_roll_for_ascension(30, 35, 16),
+            MonsterIntent::Attack { damage: 12 }
+        );
+        assert_eq!(
+            target_acid_slime_entry_intent_from_roll_for_ascension(30, 35, 17),
+            MonsterIntent::AttackAddSlimedToDiscard {
+                damage: 8,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            target_acid_slime_entry_intent_from_roll_for_ascension(30, 75, 16),
+            MonsterIntent::ApplyPlayerWeak {
+                amount: ACID_SLIME_WEAK,
+            }
+        );
+        assert_eq!(
+            target_acid_slime_entry_intent_from_roll_for_ascension(30, 75, 17),
+            MonsterIntent::Attack { damage: 12 }
+        );
+
+        // OrbWalker A7+ HP range is 92..=102.
+        assert_eq!(ORB_WALKER_A7_HP_RANGE, MonsterHpRange::new(92, 102));
+
+        // Deca A19+ Square of Protection reports DEFEND_BUFF (StrengthAndBlock) with move byte 2.
+        let deca_a18 =
+            source_backed_complex_monster_intent(DECA_ID, 1, 18).expect("Deca A18 intent");
+        assert_eq!(
+            deca_a18,
+            MonsterIntent::Block {
+                block: DECA_PROTECTION_BLOCK,
+            }
+        );
+        assert_eq!(target_move_byte(DECA_ID, deca_a18), Some(2));
+        let deca_a19 =
+            source_backed_complex_monster_intent(DECA_ID, 1, 19).expect("Deca A19 intent");
+        assert_eq!(
+            deca_a19,
+            MonsterIntent::StrengthAndBlock {
+                strength: 3,
+                block: DECA_PROTECTION_BLOCK,
+            }
+        );
+        assert_eq!(target_move_byte(DECA_ID, deca_a19), Some(2));
+
+        // Byrd A17+ city spawn starts with Flight 4 (3 below A17).
+        let mut hp_rng = StsRng::new(3);
+        let mut misc_rng = StsRng::new(5);
+        let byrd_a16 =
+            target_city_member_spawn("Byrd", &mut hp_rng, &mut misc_rng, 16, false).expect("byrd");
+        assert_eq!(byrd_a16.powers[0].id, "Flight");
+        assert_eq!(byrd_a16.powers[0].amount, 3);
+        let byrd_a17 =
+            target_city_member_spawn("Byrd", &mut hp_rng, &mut misc_rng, 17, false).expect("byrd");
+        assert_eq!(byrd_a17.powers[0].id, "Flight");
+        assert_eq!(byrd_a17.powers[0].amount, 4);
     }
 }

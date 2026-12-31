@@ -2930,7 +2930,7 @@ fn woman_in_blue_choices(run: &RunState) -> Vec<EventChoice> {
     choices.push(EventChoice {
         label: if run.ascension >= 15 {
             format!(
-                "Get punched ({} HP)",
+                "Leave (take {} damage)",
                 woman_in_blue_punch_hp_loss(run.max_hp)
             )
         } else {

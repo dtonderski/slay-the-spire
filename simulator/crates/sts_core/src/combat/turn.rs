@@ -38,7 +38,7 @@ use crate::{
         awaken_one_after_first_death, awakened_one_is_half_dead, champ_strength_amount,
         check_slime_boss_split, clear_lagavulin_metallicize_if_awake,
         has_queued_post_attack_player_debuffs, heal_monster_to_stored_cap,
-        living_monster_missing_hp, prepare_monster_intent_for_ascension,
+        living_monster_missing_hp, louse_curl_strength, prepare_monster_intent_for_ascension,
         prepare_monster_intent_with_card_rng_and_revival, record_target_move,
         source_backed_gremlin_leader_minion_intent, target_bandit_leader_next_intent,
         target_book_of_stabbing_next_intent_from_roll_with_stab_count,
@@ -72,9 +72,9 @@ use crate::{
         DARKLING_ID, DECA_ID, EXPLODER_ID, FUNGI_BEAST_ID, GIANT_HEAD_ID, GREEN_LOUSE_ID,
         GREEN_LOUSE_WEAK, GREMLIN_LEADER_ID, GREMLIN_NOB_ID, GREMLIN_THIEF_ID, GREMLIN_TSUNDERE_ID,
         GREMLIN_WARRIOR_ID, GREMLIN_WIZARD_ID, HEALER_ID, HEXAGHOST_ID, JAW_WORM_ID, LAGAVULIN_ID,
-        LOOTER_ID, LOUSE_CURL_STRENGTH, MAW_ID, MUGGER_ID, NEMESIS_ID, ORB_WALKER_ID, RED_LOUSE_ID,
-        REPTOMANCER_ID, REPULSOR_ID, SENTRY_ID, SHELLED_PARASITE_ID, SLAVER_BLUE_ID, SLAVER_RED_ID,
-        SLIME_BOSS_ID, SNAKE_PLANT_ID, SNECKO_ID, SPHERIC_GUARDIAN_ID, SPIKER_ID, SPIKE_SLIME_ID,
+        LOOTER_ID, MAW_ID, MUGGER_ID, NEMESIS_ID, ORB_WALKER_ID, RED_LOUSE_ID, REPTOMANCER_ID,
+        REPULSOR_ID, SENTRY_ID, SHELLED_PARASITE_ID, SLAVER_BLUE_ID, SLAVER_RED_ID, SLIME_BOSS_ID,
+        SNAKE_PLANT_ID, SNECKO_ID, SPHERIC_GUARDIAN_ID, SPIKER_ID, SPIKE_SLIME_ID,
         SPIKE_SLIME_L_SPIT_DAMAGE, SPIKE_SLIME_S_A7_HP_RANGE, SPIRE_GROWTH_ID, SPIRE_SHIELD_ID,
         SPIRE_SPEAR_ID, THE_COLLECTOR_ID, TORCH_HEAD_ID, TRANSIENT_ID, WRITHING_MASS_ID,
     },
@@ -2150,6 +2150,20 @@ fn execute_state_oriented_special_intent(
             prepare_next_intent_for_actor(state, actor_id)?;
             Ok(true)
         }
+        crate::MonsterIntent::StrengthAndBlock { block, .. }
+            if state.monsters[index].content_id == DECA_ID =>
+        {
+            apply_deca_square(&mut state.monsters, block, ascension)?;
+            if let Some(monster) = state
+                .monsters
+                .iter_mut()
+                .find(|monster| monster.id == actor_id)
+            {
+                checked_turn_increment(&mut monster.moves_executed)?;
+            }
+            prepare_next_intent_for_actor(state, actor_id)?;
+            Ok(true)
+        }
         crate::MonsterIntent::EncourageGremlins { strength, block } => {
             let leader_id = state.monsters[index].id;
             if state.monsters[index].content_id == GREMLIN_LEADER_ID {
@@ -3341,7 +3355,7 @@ fn prepare_rolled_next_intent(
             roll,
             attack_damage,
             crate::MonsterIntent::StrengthAndBlock {
-                strength: LOUSE_CURL_STRENGTH,
+                strength: louse_curl_strength(ascension),
                 block: 0,
             },
             ascension,

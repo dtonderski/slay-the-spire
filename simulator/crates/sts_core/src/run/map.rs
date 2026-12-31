@@ -6,8 +6,9 @@ use crate::{
     content::monsters::{
         advance_reptomancer_monster_hp_rng_for_entry, content_id_from_game_monster_id,
         donu_deca_boss_monsters_for_ascension, get_monster_definition, living_monster_missing_hp,
-        monster_state_for_ascension, prepare_monster_intent_for_ascension, record_target_move,
-        requires_rolled_attack_damage, target_acid_slime_entry_intent_from_roll_for_ascension,
+        louse_curl_strength, monster_state_for_ascension, prepare_monster_intent_for_ascension,
+        record_target_move, requires_rolled_attack_damage,
+        target_acid_slime_entry_intent_from_roll_for_ascension,
         target_beyond_encounter_spawn_for_key_with_misc_rng,
         target_book_of_stabbing_next_intent_from_roll_with_stab_count,
         target_bronze_orb_next_intent_from_roll, target_byrd_next_intent_from_roll,
@@ -32,10 +33,10 @@ use crate::{
         CORRUPT_HEART_A0, CORRUPT_HEART_ID, CULTIST_A0, CULTIST_ID, DAGGER_ID, DARKLING_ID,
         EXPLODER_ID, FUNGI_BEAST_ID, GIANT_HEAD_ID, GREEN_LOUSE_ID, GREEN_LOUSE_WEAK,
         GREMLIN_LEADER_ID, GUARDIAN_ID, HEALER_ID, HEXAGHOST_ID, JAW_WORM_ID, LAGAVULIN_ID,
-        LOUSE_CURL_STRENGTH, ORB_WALKER_ID, RED_LOUSE_ID, REPTOMANCER_ID, REPULSOR_ID, SENTRY_ID,
-        SHELLED_PARASITE_ID, SLAVER_BLUE_ID, SLAVER_RED_ID, SLIME_BOSS_ID, SNAKE_PLANT_ID,
-        SNECKO_ID, SPIKER_ID, SPIKE_SLIME_ID, SPIRE_GROWTH_ID, SPIRE_SHIELD_A0, SPIRE_SHIELD_ID,
-        SPIRE_SPEAR_A0, SPIRE_SPEAR_ID, TASKMASTER_ID, WRITHING_MASS_ID,
+        ORB_WALKER_ID, RED_LOUSE_ID, REPTOMANCER_ID, REPULSOR_ID, SENTRY_ID, SHELLED_PARASITE_ID,
+        SLAVER_BLUE_ID, SLAVER_RED_ID, SLIME_BOSS_ID, SNAKE_PLANT_ID, SNECKO_ID, SPIKER_ID,
+        SPIKE_SLIME_ID, SPIRE_GROWTH_ID, SPIRE_SHIELD_A0, SPIRE_SHIELD_ID, SPIRE_SPEAR_A0,
+        SPIRE_SPEAR_ID, TASKMASTER_ID, WRITHING_MASS_ID,
     },
     map::{
         apply_map_action, legal_map_actions, reachable_nodes, validate_map_action,
@@ -579,7 +580,7 @@ pub fn apply_initial_monster_ai_rolls(combat: &mut CombatState, rng: &mut StsRng
                 roll,
                 attack_damage,
                 crate::MonsterIntent::StrengthAndBlock {
-                    strength: LOUSE_CURL_STRENGTH,
+                    strength: louse_curl_strength(combat.ascension),
                     block: 0,
                 },
             );
