@@ -633,11 +633,15 @@ pub(super) fn await_exhaust_select(
     // when Exhume.use() is queued. Start-of-turn draws (Offering plus Dark
     // Embrace behind Mayhem, for example) can fill the hand in between. A full
     // hand makes ExhumeAction finish without opening GRID; UseCardAction still
-    // exhausts the source and runs its on-exhaust callbacks.
+    // settles the source after older onUseCard follow-ups (Hex, Ink Bottle).
     if purpose == ExhaustSelectPurpose::ExhumeReturnToHand
         && state.piles.hand.len() >= MAX_HAND_SIZE
     {
-        return immediate_exhume_source_exhaust_actions(state, exhaust_select, source_card_id);
+        return Ok(stage_source_card_settlement(
+            state,
+            exhaust_select.source_card,
+            exhaust_select.source_card_force_exhaust,
+        ));
     }
     if purpose == ExhaustSelectPurpose::ExhumeReturnToHand {
         // ExhumeAction's singleton branch uses the physical pile size before
@@ -651,7 +655,11 @@ pub(super) fn await_exhaust_select(
             if let Some(card) = eligible {
                 super::pile_actions::return_exhaust_card_to_hand(state, card.id)?;
             }
-            return immediate_exhume_source_exhaust_actions(state, exhaust_select, source_card_id);
+            return Ok(stage_source_card_settlement(
+                state,
+                exhaust_select.source_card,
+                exhaust_select.source_card_force_exhaust,
+            ));
         }
     }
     if matches!(
@@ -659,25 +667,55 @@ pub(super) fn await_exhaust_select(
         ExhaustSelectPurpose::RecycleExhaustOne | ExhaustSelectPurpose::TrueGritExhaustOne
     ) {
         // RecycleAction.update and ExhaustAction.update never open a screen for
-        // zero/one live hand cards. Check after removing the source into limbo.
+        // zero/one live hand cards. Check after removing the source into limbo,
+        // and settle the source at its UseCardAction slot behind older
+        // onUseCard follow-ups (Hex, Ink Bottle).
         if state.piles.hand.is_empty() {
-            super::close_discovery_source_card_with_force_exhaust(
+            return Ok(stage_source_card_settlement(
                 state,
                 exhaust_select.source_card,
                 exhaust_select.source_card_force_exhaust,
-            )?;
-            return Ok(Vec::new());
+            ));
         }
         if state.piles.hand.len() == 1 {
-            let mut exhaust_select = exhaust_select;
-            exhaust_select.selected_hand_indices.push(0);
-            state.decision = Some(CombatDecisionState::ExhaustSelect {
-                state: exhaust_select,
-            });
-            // Use the normal confirm wrapper: held-source identity reservation,
-            // exhaust callbacks, pending actions, and combat-end settlement.
-            super::confirm_exhaust_select_with_dead_branch_count(state, true)?;
-            return Ok(Vec::new());
+            let target_card = state.piles.hand.remove(0);
+            if purpose == ExhaustSelectPurpose::RecycleExhaustOne {
+                // RecycleAction.update addToTop's GainEnergyAction ahead of
+                // older onUseCard/UseCardAction queue items.
+                let energy_gain = super::recycle_energy_gain(state, &target_card)?;
+                state.player.energy = state
+                    .player
+                    .energy
+                    .checked_add(energy_gain)
+                    .ok_or(SimError::InvalidState("Recycle energy gain overflows i32"))?;
+            }
+            state.piles.exhaust_pile.push(target_card);
+            // Park the played source in limbo before onExhaust hooks allocate
+            // card IDs, then queue source UseCardAction settlement ahead of
+            // the exhausted card's addToBot callbacks.
+            let mut follow_ups = stage_source_card_settlement(
+                state,
+                exhaust_select.source_card,
+                exhaust_select.source_card_force_exhaust,
+            );
+            super::apply_on_exhaust_effects_except_bot_queued_powers(state, target_card.id)?;
+            follow_ups.extend(super::feel_no_pain_block_follow_up(state));
+            follow_ups.extend(super::dead_branch_follow_up(state));
+            follow_ups.extend(super::queued_dark_embrace_then_necronomicurse_follow_ups(
+                state,
+                target_card.id,
+            ));
+            if exhaust_select.source_card.is_none()
+                && state.piles.hand.is_empty()
+                && state
+                    .player
+                    .authority
+                    .relics
+                    .contains(&crate::relic::Relic::UnceasingTop)
+            {
+                follow_ups.push(crate::action::InternalAction::UnceasingTopDraw);
+            }
+            return Ok(follow_ups);
         }
     }
     state.decision = Some(CombatDecisionState::ExhaustSelect {
@@ -686,22 +724,20 @@ pub(super) fn await_exhaust_select(
     Ok(Vec::new())
 }
 
-fn immediate_exhume_source_exhaust_actions(
+fn stage_source_card_settlement(
     state: &mut CombatState,
-    exhaust_select: crate::combat::ExhaustSelectState,
-    source_card_id: CardId,
-) -> SimResult<Vec<crate::action::InternalAction>> {
-    // Nonmodal Exhume still finishes through UseCardAction's exhaust path.
-    // Dispatch the normal callback event: it reserves Dead Branch's card and
-    // queues generation before Dark Embrace, rather than drawing inline and
-    // omitting the relic. The source may already be settled by a copied use.
-    let exhausted = super::move_exhume_source_to_exhaust(state, exhaust_select, source_card_id)?;
-    Ok(exhausted
-        .then_some(crate::action::InternalAction::CardExhausted {
-            card_id: source_card_id,
-        })
-        .into_iter()
-        .collect())
+    source_card: Option<crate::card::CardInstance>,
+    force_exhaust: bool,
+) -> Vec<crate::action::InternalAction> {
+    let Some(source) = source_card else {
+        return Vec::new();
+    };
+    let card_id = source.id;
+    state.piles.limbo.push(source);
+    vec![crate::action::InternalAction::SettleStagedSourceCard {
+        card_id,
+        force_exhaust,
+    }]
 }
 
 pub(super) fn open_potion_card_reward(
