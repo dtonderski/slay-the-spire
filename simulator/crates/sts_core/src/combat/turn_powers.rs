@@ -74,6 +74,17 @@ fn apply_end_of_player_turn_powers_before_hand_inner(
     if state.player.hp <= 0 {
         return Ok(false);
     }
+    // Pre-card end-turn powers (Metallicize / Plated Armor / Like Water) run in
+    // callEndOfTurnActions before EndTurnAction. If Juggernaut kills the last
+    // monster here, clearPostCombatActions removes EndTurnAction so Constricted,
+    // Combust, and The Bomb are never queued (FIDL00287, FIDL02206).
+    if state
+        .monsters
+        .iter()
+        .all(|monster| !monster.alive && !awakened_one_is_half_dead(monster))
+    {
+        return Ok(false);
+    }
     // When Combust will run, Constricted resolves first (power-list order:
     // older Constricted before later Combust). Orichalcum block is already on
     // the player, so Constricted THORNS can consume it before Combust LoseHP
@@ -94,6 +105,51 @@ fn apply_end_of_player_turn_powers_before_hand_inner(
         }
     }
     apply_end_of_turn_bomb_timers(state, deferred)
+}
+
+/// Combust's `LoseHPAction` (`ActionType.DAMAGE`) is queued by
+/// `CombustPower.atEndOfTurn` while monsters are still alive and survives
+/// `clearPostCombatActions` even if an earlier `TheBombPower` explosion kills
+/// the last monster (QLFG00020).
+pub(crate) fn apply_end_of_turn_combust_hp_loss_only(state: &mut CombatState) -> SimResult<()> {
+    let combust_stacks = state.player.powers.combust.max(0);
+    if combust_stacks <= 0 || state.player.hp <= 0 {
+        return Ok(());
+    }
+    let hp_loss = lose_player_hp(state, combust_stacks * COMBUST_HP_LOSS);
+    crate::combat::hp_loss::apply_player_card_hp_loss_hooks_deferred_draw_followups(
+        state, hp_loss,
+    )?;
+    crate::combat::turn::revive_player_if_available(state)
+}
+
+/// Apply pre-card end-turn block powers (`atEndOfTurnPreEndTurnCards`: Like
+/// Water, Metallicize, Plated Armor). Their `GainBlockAction`s survive
+/// `clearPostCombatActions` after a lethal `StoneCalendar` trigger and block
+/// subsequent end-turn card damage such as `Decay` or `Burn` (FIDL00344).
+pub(crate) fn apply_pre_card_end_turn_block_powers(state: &mut CombatState) -> SimResult<()> {
+    if state.player.powers.like_water > 0
+        && state.player.powers.calm > 0
+        && !state.time_warp_end_powers_applied
+    {
+        crate::combat::transition::apply_player_end_turn_automatic_block_gain(
+            state,
+            state.player.powers.like_water,
+        )?;
+    }
+    if state.player.powers.metallicize > 0 && !state.time_warp_end_powers_applied {
+        crate::combat::transition::apply_player_end_turn_automatic_block_gain(
+            state,
+            state.player.powers.metallicize,
+        )?;
+    }
+    if state.player.powers.plated_armor > 0 && !state.time_warp_end_powers_applied {
+        crate::combat::transition::apply_player_end_turn_automatic_block_gain(
+            state,
+            state.player.powers.plated_armor,
+        )?;
+    }
+    Ok(())
 }
 
 /// Combust `atEndOfTurn` is `addToBot` from `AbstractRoom.endTurn`, after
@@ -133,27 +189,7 @@ fn apply_player_end_of_turn_powers_for_combat_state(
         let amount = state.player.powers.ritual;
         crate::combat::transition::gain_strength_power(state, amount)?;
     }
-    if state.player.powers.like_water > 0
-        && state.player.powers.calm > 0
-        && !state.time_warp_end_powers_applied
-    {
-        crate::combat::transition::apply_player_end_turn_automatic_block_gain(
-            state,
-            state.player.powers.like_water,
-        )?
-    }
-    if state.player.powers.metallicize > 0 && !state.time_warp_end_powers_applied {
-        crate::combat::transition::apply_player_end_turn_automatic_block_gain(
-            state,
-            state.player.powers.metallicize,
-        )?
-    }
-    if state.player.powers.plated_armor > 0 && !state.time_warp_end_powers_applied {
-        crate::combat::transition::apply_player_end_turn_automatic_block_gain(
-            state,
-            state.player.powers.plated_armor,
-        )?
-    }
+    apply_pre_card_end_turn_block_powers(state)?;
     if apply_regeneration {
         apply_end_of_player_turn_regeneration(state)?;
     }
@@ -164,7 +200,7 @@ fn apply_player_end_of_turn_powers_for_combat_state(
 }
 
 pub(crate) fn apply_end_of_turn_constricted(state: &mut CombatState) -> SimResult<()> {
-    if state.player.powers.constricted <= 0 {
+    if state.player.powers.constricted <= 0 || state.player.hp <= 0 {
         return Ok(());
     }
     // Constricted queues a DamageAction with DamageType.THORNS in the target
@@ -191,22 +227,9 @@ fn apply_end_of_turn_combust(
     {
         return Ok(());
     }
-    let combust_stacks = state.player.powers.combust.max(0);
-    if combust_stacks > 0 {
-        // Stacked Combust is one LoseHPAction whose hpLoss field is increased by
-        // one per stack. Card-loss hooks such as Rupture therefore fire once,
-        // not once for every point of HP lost.
-        let hp_loss = lose_player_hp(state, combust_stacks * COMBUST_HP_LOSS);
-        // RunicCube.wasHPLost addToTop(DrawCardAction) so the trigger card
-        // arrives before DiscardAtEndOfTurnAction. Evolve / Fire Breathing
-        // callbacks are addToBot behind that discard (FIDL01335 / FIDL01565).
-        crate::combat::hp_loss::apply_player_card_hp_loss_hooks_deferred_draw_followups(
-            state, hp_loss,
-        )?;
-        crate::combat::turn::revive_player_if_available(state)?;
-        if state.player.hp <= 0 {
-            return Ok(());
-        }
+    apply_end_of_turn_combust_hp_loss_only(state)?;
+    if state.player.hp <= 0 {
+        return Ok(());
     }
     deal_combust_damage_to_living_monsters(state, deferred)
 }

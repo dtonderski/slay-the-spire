@@ -230,23 +230,41 @@ pub(crate) fn end_player_turn_owned(mut next: CombatState) -> SimResult<CombatSt
             .contains(&crate::relic::Relic::StoneCalendar)
             && next.relic_counters.player_turns_started == crate::relic::STONE_CALENDAR_TURN
             && next.monsters.iter().any(|monster| monster.alive)
+            && !next.monsters.iter().any(awakened_one_is_half_dead)
             && next
                 .monsters
                 .iter()
                 .filter(|monster| monster.alive)
                 .all(|monster| {
+                    if monster.content_id == crate::content::monsters::AWAKENED_ONE_ID
+                        && monster.mode_shift == 0
+                    {
+                        return false;
+                    }
                     let block = monster.block.max(0);
                     let hp = monster.hp.max(0);
-                    match hp.checked_add(block) {
-                        Some(total) => total <= crate::relic::STONE_CALENDAR_DAMAGE,
-                        None => false,
-                    }
+                    let incoming = if monster.powers.intangible > 0 {
+                        1
+                    } else {
+                        crate::relic::STONE_CALENDAR_DAMAGE
+                    };
+                    let unblocked = incoming.saturating_sub(block);
+                    let effective_hp_loss = if monster.powers.invincible_max > 0 {
+                        unblocked.min(monster.powers.invincible.max(0))
+                    } else {
+                        unblocked
+                    };
+                    hp <= effective_hp_loss
                 });
         if stone_calendar_would_finish {
             crate::relic::apply_end_of_player_turn_relics(&mut next)?;
-            // Calendar is a pre-hand relic trigger. End-turn curses already
-            // triggered by their powers still settle before the victory screen;
-            // Burn and later power hooks such as Combust remain canceled.
+            // StoneCalendar's lethal DamageAllEnemiesAction invokes
+            // clearPostCombatActions(), which removes EndTurnAction (canceling
+            // Combust/Constricted/The Bomb) while preserving GainBlockAction
+            // (Orichalcum, Metallicize, Plated Armor, Like Water) ahead of
+            // end-turn curses such as Decay (FIDL00344).
+            crate::relic::apply_orichalcum_end_of_player_turn(&mut next)?;
+            crate::combat::turn_powers::apply_pre_card_end_turn_block_powers(&mut next)?;
             crate::combat::hand::apply_end_of_turn_curses_for_calendar_victory(&mut next)?;
             if finish_combat_if_over(&mut next, started_with_living_monster)? {
                 return Ok(next);
@@ -332,10 +350,18 @@ pub(crate) fn end_player_turn_owned(mut next: CombatState) -> SimResult<CombatSt
                 .all(|monster| !monster.alive && !awakened_one_is_half_dead(monster))
         {
             // Constricted may already have run in before_hand when Combust was
-            // also active (FIDL00440 ordering).
+            // also active and not deferred (FIDL00440 ordering).
             crate::combat::hand::apply_end_of_turn_autoplay_for_bomb_victory(&mut next)?;
-            if !crate::combat::turn_powers::constricted_resolved_before_hand_with_combust(&next) {
+            let constricted_ran_before_hand = !defer_combust_until_after_autoplay
+                && crate::combat::turn_powers::constricted_resolved_before_hand_with_combust(&next);
+            if !constricted_ran_before_hand {
                 crate::combat::turn_powers::apply_end_of_turn_constricted(&mut next)?;
+            }
+            // CombustPower.atEndOfTurn queued LoseHPAction (ActionType.DAMAGE)
+            // alongside The Bomb while monsters were alive; clearPostCombatActions
+            // preserves ActionType.DAMAGE (QLFG00020).
+            if defer_combust_until_after_autoplay {
+                crate::combat::turn_powers::apply_end_of_turn_combust_hp_loss_only(&mut next)?;
             }
             if finish_combat_if_over(&mut next, started_with_living_monster)? {
                 return Ok(next);
@@ -8616,5 +8642,135 @@ mod tests {
         let next = end_player_turn(&state).expect("END with truly dead Awakened One");
         assert!(!next.resume_end_turn_after_nilrys_codex);
         assert!(next.decision.is_none());
+    }
+
+    #[test]
+    fn metallicize_juggernaut_lethal_skips_constricted_and_combust() {
+        // FIDL00287: Metallicize (atEndOfTurnPreEndTurnCards) triggers
+        // Juggernaut and kills Spire Growth (2 HP) before EndTurnAction queues
+        // Constricted or Combust.
+        let mut state = CombatState::initial_fixture();
+        state.player.authority.hp = 50;
+        state.player.authority.max_hp = 80;
+        state.player.authority.relics = vec![Relic::BurningBlood];
+        state.player.block = 0;
+        state.player.powers.metallicize = 4;
+        state.player.powers.juggernaut = 5;
+        state.player.powers.combust = 1;
+        state.player.powers.combust_damage = 5;
+        state.player.powers.constricted = 10;
+        state.monsters[0].hp = 2;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand.clear();
+
+        let next = end_player_turn(&state).expect("end turn wins via Metallicize+Juggernaut");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert_eq!(
+            next.player.hp, 56,
+            "neither Constricted nor Combust may deal HP loss after Metallicize+Juggernaut lethal"
+        );
+    }
+
+    #[test]
+    fn stone_calendar_lethal_applies_metallicize_block_before_decay() {
+        // FIDL00344: Stone Calendar lethal keeps Metallicize's GainBlockAction
+        // across clearPostCombatActions(), blocking Decay's 2 end-turn damage.
+        let mut state = CombatState::initial_fixture();
+        state.player.authority.hp = 50;
+        state.player.authority.max_hp = 80;
+        state.player.authority.relics = vec![Relic::StoneCalendar];
+        state.relic_counters.player_turns_started = crate::relic::STONE_CALENDAR_TURN;
+        state.player.block = 0;
+        state.player.powers.metallicize = 3;
+        state.monsters[0].hp = 20;
+        state.monsters[0].max_hp = 50;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), DECAY_ID)];
+
+        let next = end_player_turn(&state).expect("end turn wins via Stone Calendar");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert_eq!(
+            next.player.hp, 50,
+            "Metallicize 3 block must absorb Decay's 2 damage"
+        );
+    }
+
+    #[test]
+    fn the_bomb_lethal_with_burns_still_applies_combust_hp_loss() {
+        // QLFG00020: Burns autoplay first (-4 HP), The Bomb kills Orb Walker
+        // (9 HP), and Combust's already-queued LoseHPAction (ActionType.DAMAGE)
+        // survives clearPostCombatActions() (-1 HP), then Burning Blood (+6 HP).
+        let mut state = CombatState::initial_fixture();
+        state.player.authority.hp = 50;
+        state.player.authority.max_hp = 80;
+        state.player.authority.relics = vec![Relic::BurningBlood];
+        state.player.block = 0;
+        state.player.powers.combust = 1;
+        state.player.powers.combust_damage = 5;
+        state.bomb_timers = vec![crate::combat::BombTimer {
+            turns_remaining: 1,
+            damage: 40,
+        }];
+        state.monsters[0].hp = 9;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), BURN_ID),
+            CardInstance::new(CardId::new(2), BURN_ID),
+        ];
+
+        let next = end_player_turn(&state).expect("end turn wins via The Bomb");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert_eq!(
+            next.player.hp, 51,
+            "50 - 2 (Burn) - 2 (Burn) - 1 (Combust LoseHPAction) + 6 (Burning Blood) = 51"
+        );
+    }
+
+    #[test]
+    fn the_bomb_lethal_with_burn_constricted_and_combust_applies_each_once_and_skips_if_dead() {
+        // Deferred case (Burn in hand): Burn (-2), Constricted (-10), Combust
+        // (-1), Burning Blood (+6) => 50 - 13 + 6 = 43.
+        let mut deferred = CombatState::initial_fixture();
+        deferred.player.authority.hp = 50;
+        deferred.player.authority.max_hp = 80;
+        deferred.player.authority.relics = vec![Relic::BurningBlood];
+        deferred.player.block = 0;
+        deferred.player.powers.combust = 1;
+        deferred.player.powers.combust_damage = 5;
+        deferred.player.powers.constricted = 10;
+        deferred.bomb_timers = vec![crate::combat::BombTimer {
+            turns_remaining: 1,
+            damage: 40,
+        }];
+        deferred.monsters[0].hp = 9;
+        deferred.monsters[0].max_hp = 100;
+        deferred.piles.hand = vec![CardInstance::new(CardId::new(1), BURN_ID)];
+
+        let next_deferred = end_player_turn(&deferred).expect("deferred Bomb victory");
+        assert_eq!(next_deferred.phase, CombatPhase::Won);
+        assert_eq!(
+            next_deferred.player.hp, 43,
+            "deferred Bomb victory must apply Burn (-2), Constricted (-10), Combust (-1), BB (+6)"
+        );
+
+        // Non-deferred case (no autoplay cards in hand): Constricted (-10) and
+        // Combust (-1) already ran in before_hand and must NOT double-apply.
+        let mut non_deferred = deferred.clone();
+        non_deferred.piles.hand.clear();
+        let next_non_deferred = end_player_turn(&non_deferred).expect("non-deferred Bomb victory");
+        assert_eq!(next_non_deferred.phase, CombatPhase::Won);
+        assert_eq!(
+            next_non_deferred.player.hp, 45,
+            "non-deferred Bomb victory must apply Constricted (-10) and Combust (-1) once, then BB (+6)"
+        );
+
+        // Lethal Burn with Constricted > 0 must stay dead (0 HP, Lost) and not
+        // spuriously run Constricted or trigger Lizard Tail after death.
+        let mut fatal_burn = deferred;
+        fatal_burn.player.authority.hp = 2;
+        fatal_burn.player.authority.relics = vec![Relic::LizardTail];
+        let next_fatal = end_player_turn(&fatal_burn).expect("fatal Burn before Constricted");
+        assert_eq!(next_fatal.phase, CombatPhase::Lost);
+        assert_eq!(next_fatal.player.hp, 0);
+        assert!(!next_fatal.lizard_tail_used);
     }
 }
