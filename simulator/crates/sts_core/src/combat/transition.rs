@@ -399,6 +399,18 @@ fn process_internal_queue_owned(
     let mut event_log = record_events.then(Vec::new);
 
     while let Some(internal_action) = queue.pop_front() {
+        if matches!(internal_action, InternalAction::UnceasingTopDraw) && !queue.is_empty() {
+            // GameActionManager.update() only calls player.hand.refreshHandLayout()
+            // (which triggers UnceasingTop.onRefreshHand()) after actions,
+            // preTurnActions, and cardQueue have all drained into WAITING_ON_USER.
+            if !queue
+                .iter()
+                .any(|action| matches!(action, InternalAction::UnceasingTopDraw))
+            {
+                queue.push_back(internal_action);
+            }
+            continue;
+        }
         if matches!(internal_action, InternalAction::ResolveTopDrawCard { .. }) {
             // ChangeStateAction("GROUNDED") drains from the action queue before
             // GameActionManager pops the next top-draw CardQueueItem.
@@ -1147,7 +1159,14 @@ fn push_follow_up(
     // exhaust callbacks—before servicing that card queue. Keep this as a lane
     // rule rather than enumerating individual Feel No Pain, Dead Branch, or
     // draw follow-ups.
-    if !matches!(follow_up, InternalAction::ResolveTopDrawCard { .. }) {
+    //
+    // UnceasingTopDraw is excluded because GameActionManager.update() only
+    // invokes refreshHandLayout() / UnceasingTop.onRefreshHand() after both
+    // actions and cardQueue are empty (FIDL00850 Havoc+ playing Offering).
+    if !matches!(
+        follow_up,
+        InternalAction::ResolveTopDrawCard { .. } | InternalAction::UnceasingTopDraw
+    ) {
         if let Some(index) = queue
             .iter()
             .position(|action| matches!(action, InternalAction::ResolveTopDrawCard { .. }))
@@ -2429,7 +2448,13 @@ fn apply_internal_action_with_defer(
             player_actions::upgrade_all_combat_cards(state, excluded_card_id)
         }
         InternalAction::UnceasingTopDraw => {
+            // CardGroup.refreshHandLayout() skips when all monsters are dead
+            // (areMonstersBasicallyDead), and UnceasingTop.onRefreshHand()
+            // skips when isScreenUp. On Time Warp's 12th card, turnHasEnded is
+            // still false until end-of-turn runs, so Unceasing Top still draws
+            // before the forced turn end discards it (QLFQ00007, FIDL00605).
             if state.piles.hand.is_empty()
+                && state.decision.is_none()
                 && state.player.hp > 0
                 && state
                     .monsters
@@ -21260,5 +21285,202 @@ mod tests {
         // AFTER Beat of Death.
         assert_eq!(next.player.hp, 49);
         assert_eq!(next.player.block, 3);
+    }
+
+    #[test]
+    fn havoc_last_card_playing_offering_does_not_trigger_unceasing_top() {
+        // FIDL00850: Havoc+ as the only card in hand plays Offering from top of
+        // draw. Unceasing Top must not fire before Offering's cardQueue entry
+        // resolves and refills the hand.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 0;
+        state.player.authority.hp = 50;
+        state.player.authority.max_hp = 80;
+        state.player.authority.relics.push(Relic::UnceasingTop);
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HAVOC_PLUS_ID)];
+        // draw_pile top is the back of the Vec.
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), FLEX_ID),
+            CardInstance::new(CardId::new(3), GHOSTLY_ARMOR_ID),
+            CardInstance::new(CardId::new(4), WOUND_ID),
+            CardInstance::new(CardId::new(5), DUAL_WIELD_ID),
+            CardInstance::new(CardId::new(6), OFFERING_ID),
+        ];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Havoc+ playing Offering with Unceasing Top");
+
+        let hand_ids: Vec<_> = next.piles.hand.iter().map(|c| c.content_id).collect();
+        assert_eq!(hand_ids, vec![DUAL_WIELD_ID, WOUND_ID, GHOSTLY_ARMOR_ID]);
+        assert_eq!(next.piles.draw_pile.len(), 1);
+        assert_eq!(next.piles.draw_pile[0].content_id, FLEX_ID);
+        assert_eq!(next.player.energy, 2);
+    }
+
+    #[test]
+    fn havoc_last_card_playing_non_drawing_card_triggers_unceasing_top_after_play() {
+        // When the top-draw card queued by Havoc+ does not add cards to hand,
+        // Unceasing Top fires once all actions and cardQueue entries finish.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 0;
+        state.player.authority.relics.push(Relic::UnceasingTop);
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HAVOC_PLUS_ID)];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+        ];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Havoc+ playing Strike with Unceasing Top");
+
+        assert_eq!(next.monsters[0].hp, 94);
+        assert_eq!(next.piles.hand.len(), 1);
+        assert_eq!(next.piles.hand[0].content_id, DEFEND_R_ID);
+        assert_eq!(next.piles.exhaust_pile.len(), 1);
+        assert_eq!(next.piles.exhaust_pile[0].content_id, STRIKE_R_ID);
+    }
+
+    #[test]
+    fn double_tap_last_card_defers_unceasing_top_until_copy_resolves() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 1;
+        state.double_tap_pending = 1;
+        state.player.authority.relics.push(Relic::UnceasingTop);
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), STRIKE_R_ID)];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(2), DEFEND_R_ID)];
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("Double Tap Strike with Unceasing Top");
+
+        assert_eq!(next.monsters[0].hp, 88);
+        assert_eq!(next.piles.hand.len(), 1);
+        assert_eq!(next.piles.hand[0].content_id, DEFEND_R_ID);
+    }
+
+    #[test]
+    fn unceasing_top_skips_when_last_card_kills_all_monsters() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 1;
+        state.player.authority.relics.push(Relic::UnceasingTop);
+        state.monsters[0].hp = 5;
+        state.monsters[0].max_hp = 5;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), STRIKE_R_ID)];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(2), DEFEND_R_ID)];
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("Lethal last card with Unceasing Top");
+
+        assert!(!next.monsters[0].alive);
+        assert!(next.piles.hand.is_empty());
+        assert_eq!(next.piles.draw_pile.len(), 1);
+    }
+
+    #[test]
+    fn dark_embrace_on_exhausting_last_card_suppresses_unceasing_top_draw() {
+        // QLFD00052: Playing Shockwave as the only card in hand with Dark
+        // Embrace + Unceasing Top must resolve Dark Embrace's draw before
+        // Unceasing Top checks for an empty hand.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics.push(Relic::UnceasingTop);
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), SHOCKWAVE_ID)];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), FLEX_ID),
+            CardInstance::new(CardId::new(3), ARMAMENTS_ID),
+        ];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Shockwave with Dark Embrace and Unceasing Top");
+
+        assert_eq!(next.piles.hand.len(), 1);
+        assert_eq!(next.piles.hand[0].content_id, ARMAMENTS_ID);
+        assert_eq!(next.piles.draw_pile.len(), 1);
+        assert_eq!(next.piles.draw_pile[0].content_id, FLEX_ID);
+    }
+
+    #[test]
+    fn time_warp_twelfth_card_emptying_hand_still_triggers_unceasing_top() {
+        // QLFQ00007 / FIDL00605: On Time Warp's 12th card, Unceasing Top still
+        // draws before the forced end-turn discards the drawn card.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 1;
+        state.player.authority.hp = 80;
+        state.player.authority.max_hp = 80;
+        state.player.authority.relics.push(Relic::UnceasingTop);
+        state.monsters[0].content_id = crate::content::monsters::TIME_EATER_ID;
+        state.monsters[0].hp = 400;
+        state.monsters[0].max_hp = 400;
+        state.monsters[0].powers.time_warp = 11;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), STRIKE_R_ID)];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            CardInstance::new(CardId::new(4), DEFEND_R_ID),
+            CardInstance::new(CardId::new(5), DEFEND_R_ID),
+            CardInstance::new(CardId::new(6), DEFEND_R_ID),
+            CardInstance::new(CardId::new(7), FLEX_ID),
+        ];
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("12th card vs Time Eater with Unceasing Top");
+
+        let discard_ids: Vec<_> = next
+            .piles
+            .discard_pile
+            .iter()
+            .map(|c| c.content_id)
+            .collect();
+        assert_eq!(discard_ids, vec![STRIKE_R_ID, FLEX_ID]);
+        assert_eq!(next.piles.hand.len(), 5);
     }
 }
