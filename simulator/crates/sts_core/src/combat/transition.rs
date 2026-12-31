@@ -1091,6 +1091,29 @@ fn push_follow_up(
         return;
     }
 
+    if matches!(follow_up, InternalAction::ApplyVulnerable { .. }) {
+        // Hand Drill's onBlockBroken ApplyPowerAction is addToBot from the
+        // original DamageAction / DamageAllEnemiesAction. The action queue
+        // drains it before the card queue services a Double Tap/Necronomicon
+        // copy or a later Mayhem/PlayTop card, and before forced end-of-turn
+        // settlement (Conclude), so later cards and the enemy turn see it.
+        // Hits already queued by one multi-hit card remain ahead of this
+        // follow-up and do not see it.
+        if let Some(index) = queue.iter().position(|action| {
+            matches!(
+                action,
+                InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
+                    | InternalAction::SkipCopiedCardEffectsIfCombatDone
+                    | InternalAction::PlayCardCopy { .. }
+                    | InternalAction::ResolveTopDrawCard { .. }
+                    | InternalAction::SettleForcedEndTurn
+            )
+        }) {
+            queue.insert(index, follow_up);
+            return;
+        }
+    }
+
     // ResolveTopDrawCard represents a parked card-queue item. The target action
     // manager drains every action already queued by the outer card—including
     // exhaust callbacks—before servicing that card queue. Keep this as a lane
@@ -1194,18 +1217,6 @@ fn push_follow_up(
             .iter()
             .position(|action| matches!(action, InternalAction::MoveCard { .. }))
         {
-            queue.insert(index, follow_up);
-            return;
-        }
-    }
-
-    if matches!(follow_up, InternalAction::ApplyVulnerable { .. }) {
-        // Hand Drill's onBlockBroken ApplyPowerAction is addToBot from the
-        // original DamageAction. The action queue drains it before the card
-        // queue services a Double Tap/Necronomicon copy, so that later card
-        // sees Vulnerable. Hits already queued by one multi-hit card remain
-        // ahead of this follow-up and do not see it.
-        if let Some(index) = queue.iter().position(is_copied_card_boundary) {
             queue.insert(index, follow_up);
             return;
         }
@@ -2814,12 +2825,15 @@ fn deal_attack_damage_to_all_living(
             malleable_block,
         );
         if still_alive && hand_drill_applies {
-            follow_ups.extend(apply_player_vulnerable_debuff(
-                state,
+            // Hand Drill's ApplyPowerAction is addToBot from
+            // DamageAllEnemiesAction. Queue it behind any remaining hits
+            // already on the queue (e.g. Whirlwind) so later hits of the same
+            // card do not consume the newly applied Vulnerable (FIDL00462,
+            // QLFK00053).
+            follow_ups.push(InternalAction::ApplyVulnerable {
                 target,
-                crate::relic::HAND_DRILL_VULNERABLE,
-                true,
-            )?);
+                amount: crate::relic::HAND_DRILL_VULNERABLE,
+            });
         }
         total_hp_damage += hp_damage;
         check_slime_boss_split(state, target);
@@ -20157,5 +20171,241 @@ mod tests {
         // ClearCardQueueAction cleared the Double Tap Cleave copy before it ran,
         // so Cultist takes only the original Cleave hit (8 dmg: 50 -> 42).
         assert_eq!(next.monsters[1].hp, 42);
+    }
+
+    #[test]
+    fn whirlwind_hand_drill_queues_vulnerable_after_remaining_hits() {
+        // FIDL00462: Whirlwind+ (8 base + 4 Str = 12) for 3 energy against two
+        // enemies with 16 block. Hit 2 breaks block and addToBots Hand Drill's
+        // Vulnerable (+ Champion Belt Weak); Hit 3 is already queued ahead of
+        // it and must still deal 12, not 18.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.strength = 4;
+        state.player.authority.relics = vec![Relic::HandDrill, Relic::ChampionBelt];
+        let m1 = MonsterId::new(1);
+        let m2 = MonsterId::new(2);
+        state.monsters = vec![
+            monster_state(&JAW_WORM_A0, m1),
+            monster_state(&JAW_WORM_A0, m2),
+        ];
+        state.monsters[0].hp = 89;
+        state.monsters[0].max_hp = 89;
+        state.monsters[0].block = 16;
+        state.monsters[1].hp = 103;
+        state.monsters[1].max_hp = 103;
+        state.monsters[1].block = 16;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_PLUS_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Whirlwind+ with Hand Drill and Champion Belt");
+
+        assert_eq!(next.monsters[0].block, 0);
+        assert_eq!(next.monsters[0].hp, 69);
+        assert_eq!(next.monsters[0].powers.vulnerable, 2);
+        assert_eq!(next.monsters[0].powers.weak, 1);
+        assert_eq!(next.monsters[1].block, 0);
+        assert_eq!(next.monsters[1].hp, 83);
+        assert_eq!(next.monsters[1].powers.vulnerable, 2);
+        assert_eq!(next.monsters[1].powers.weak, 1);
+    }
+
+    #[test]
+    fn double_tap_whirlwind_hand_drill_applies_vulnerable_before_copy() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.double_tap_pending = 1;
+        state.player.authority.relics = vec![Relic::HandDrill];
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.monsters[0].block = 5;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_PLUS_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap Whirlwind+ with Hand Drill");
+
+        // Original 2 hits of 8: Hit 1 breaks 5 block (3 HP dmg), Hit 2 still
+        // deals 8 (not 12). Hand Drill Vulnerable then drains before the Double
+        // Tap copy, whose 2 hits deal 12 + 12 = 24. Total HP dmg = 3+8+24 = 35.
+        assert_eq!(next.monsters[0].hp, 65);
+        assert_eq!(next.monsters[0].powers.vulnerable, 2);
+    }
+
+    #[test]
+    fn mayhem_whirlwind_hand_drill_queues_vulnerable_before_next_mayhem_card() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.player.authority.relics = vec![Relic::HandDrill];
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.monsters[0].block = 5;
+        state.piles.hand.clear();
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+        state.piles.limbo = vec![
+            CardInstance::new(CardId::new(10), WHIRLWIND_PLUS_ID),
+            CardInstance::new(CardId::new(11), STRIKE_R_ID),
+        ];
+
+        let next = process_internal_queue(
+            &state,
+            VecDeque::from([
+                InternalAction::ResolveTopDrawCard {
+                    card_id: CardId::new(10),
+                    target: None,
+                    exhaust_played_card: false,
+                    energy_on_use: Some(2),
+                },
+                InternalAction::ResolveTopDrawCard {
+                    card_id: CardId::new(11),
+                    target: Some(state.monsters[0].id),
+                    exhaust_played_card: false,
+                    energy_on_use: Some(2),
+                },
+            ]),
+        )
+        .expect("two Mayhem cards: Whirlwind+ then Strike")
+        .state;
+
+        // Whirlwind+ (DealDamageAllRepeated 2x8): Hit 1 breaks 5 block (3 HP
+        // dmg), Hit 2 still deals 8 (total 11 HP dmg). Hand Drill Vulnerable
+        // drains before the second Mayhem Strike, which deals floor(6*1.5)=9.
+        assert_eq!(next.monsters[0].hp, 80);
+        assert_eq!(next.monsters[0].powers.vulnerable, 2);
+    }
+
+    #[test]
+    fn thunderclap_hand_drill_strips_artifact_with_thunderclap_then_applies_hand_drill() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 1;
+        state.player.authority.relics = vec![Relic::HandDrill];
+        state.monsters[0].hp = 50;
+        state.monsters[0].max_hp = 50;
+        state.monsters[0].block = 4;
+        state.monsters[0].powers.artifact = 1;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), THUNDERCLAP_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Thunderclap breaking block against Artifact with Hand Drill");
+
+        // Thunderclap queues DamageAllEnemiesAction then ApplyPowerAction(Vuln 1).
+        // DamageAllEnemiesAction breaks 4 block and addToBots Hand Drill (Vuln 2)
+        // behind Thunderclap's Vuln 1, so Thunderclap strips Artifact and Hand
+        // Drill applies 2 Vulnerable.
+        assert_eq!(next.monsters[0].block, 0);
+        assert_eq!(next.monsters[0].powers.artifact, 0);
+        assert_eq!(next.monsters[0].powers.vulnerable, 2);
+    }
+
+    #[test]
+    fn conclude_hand_drill_champion_belt_applies_before_forced_end_turn() {
+        // Conclude queues DamageAllEnemiesAction then PressEndTurnButtonAction.
+        // Hand Drill's addToBot Vulnerable (+ Champion Belt Weak) must drain
+        // before SettleForcedEndTurn so the enemy's attack is Weakened and both
+        // debuffs tick at end of round.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 1;
+        state.player.hp = 50;
+        state.player.max_hp = 50;
+        state.player.block = 0;
+        state.player.authority.relics = vec![Relic::HandDrill, Relic::ChampionBelt];
+        state.monsters[0].hp = 50;
+        state.monsters[0].max_hp = 50;
+        state.monsters[0].block = 6;
+        state.monsters[0].intent = crate::MonsterIntent::Attack { damage: 12 };
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), CONCLUDE_ANY_COLOR_ID)];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), STRIKE_R_ID),
+            CardInstance::new(CardId::new(5), STRIKE_R_ID),
+            CardInstance::new(CardId::new(6), STRIKE_R_ID),
+        ];
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Conclude breaking block with Hand Drill + Champion Belt");
+
+        // Weakened 12-damage attack deals floor(12 * 0.75) = 9 -> 50 - 9 = 41 HP.
+        // End-of-round decay ticks Vulnerable 2 -> 1 and Weak 1 -> 0.
+        assert_eq!(next.player.hp, 41);
+        assert_eq!(next.monsters[0].powers.vulnerable, 1);
+        assert_eq!(next.monsters[0].powers.weak, 0);
+    }
+
+    #[test]
+    fn mayhem_double_tap_whirlwind_hand_drill_applies_vulnerable_before_copy_with_second_mayhem() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.double_tap_pending = 1;
+        state.player.authority.relics = vec![Relic::HandDrill];
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.monsters[0].block = 5;
+        state.piles.hand.clear();
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+        state.piles.limbo = vec![
+            CardInstance::new(CardId::new(10), WHIRLWIND_PLUS_ID),
+            CardInstance::new(CardId::new(11), STRIKE_R_ID),
+        ];
+
+        let next = process_internal_queue(
+            &state,
+            VecDeque::from([
+                InternalAction::ResolveTopDrawCard {
+                    card_id: CardId::new(10),
+                    target: None,
+                    exhaust_played_card: false,
+                    energy_on_use: Some(2),
+                },
+                InternalAction::ResolveTopDrawCard {
+                    card_id: CardId::new(11),
+                    target: Some(state.monsters[0].id),
+                    exhaust_played_card: false,
+                    energy_on_use: Some(2),
+                },
+            ]),
+        )
+        .expect("Mayhem Double Tap Whirlwind+ followed by second Mayhem Strike")
+        .state;
+
+        // Original Whirlwind+ (2x8): Hit 1 breaks 5 block (3 HP dmg), Hit 2
+        // still deals 8 (11 HP dmg total). Hand Drill Vulnerable must insert
+        // ahead of PlayCardCopy (not after it at the trailing ResolveTopDrawCard),
+        // so the Double Tap copy deals 12 + 12 = 24 and the second Mayhem Strike
+        // deals 9. Total HP dmg = 11 + 24 + 9 = 44 -> 56 HP.
+        assert_eq!(next.monsters[0].hp, 56);
+        assert_eq!(next.monsters[0].powers.vulnerable, 2);
     }
 }
