@@ -1416,10 +1416,7 @@ fn reset_turn_only_temp_costs(state: &mut CombatState) {
         &mut state.piles.exhaust_pile,
     ] {
         for card in pile {
-            if card.temp_cost_turn_only {
-                card.temp_cost = card.combat_cost_under_turn_override.take();
-                card.temp_cost_turn_only = false;
-            }
+            crate::combat::cost::reset_turn_only_card_cost(card);
         }
     }
 }

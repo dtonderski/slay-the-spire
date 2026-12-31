@@ -7059,7 +7059,30 @@ mod tests {
             .iter()
             .find(|card| card.content_id == EVISCERATE_ANY_COLOR_ID)
             .expect("Eviscerate was manually discarded");
-        assert_eq!(crate::combat::cost::effective_card_cost(eviscerate), Ok(1));
+        // Soul.discard finishes with clearPowers() -> resetAttributes() on the
+        // discarded Eviscerate (restoring base cost 3 in discard); redrawing it
+        // in the same turn invokes triggerWhenDrawn() -> cost - totalDiscarded = 1.
+        assert_eq!(crate::combat::cost::effective_card_cost(eviscerate), Ok(3));
+        let mut redraw_state = transition.state.clone();
+        let eviscerate_id = eviscerate.id;
+        let eviscerate_card = redraw_state.piles.discard_pile.remove(
+            redraw_state
+                .piles
+                .discard_pile
+                .iter()
+                .position(|card| card.id == eviscerate_id)
+                .expect("Eviscerate in discard"),
+        );
+        redraw_state.piles.draw_pile = vec![eviscerate_card];
+        crate::combat::draw::draw_cards_with_combat_rng(&mut redraw_state, 1)
+            .expect("redraw Eviscerate same turn");
+        let redrawn = redraw_state
+            .piles
+            .hand
+            .iter()
+            .find(|card| card.id == eviscerate_id)
+            .expect("redrawn Eviscerate in hand");
+        assert_eq!(crate::combat::cost::effective_card_cost(redrawn), Ok(1));
 
         let shiv_id = shivs[0].id;
         let target = transition.state.monsters[0].id;
@@ -7095,10 +7118,13 @@ mod tests {
             .iter()
             .find(|card| card.content_id == STREAMLINE_ANY_COLOR_ID)
             .expect("Streamline discarded");
-        assert_eq!(crate::combat::cost::effective_card_cost(streamline), Ok(0));
+        // ReduceCostAction reduced combat cost 2 -> 1 while preserving the zero
+        // turn override in flight; UseCardAction's moveToDiscardPile -> Soul.discard
+        // -> clearPowers() -> resetAttributes() then resets costForTurn to cost (1).
+        assert_eq!(crate::combat::cost::effective_card_cost(streamline), Ok(1));
         assert_eq!(crate::combat::cost::printed_card_cost(streamline), Ok(1));
-        assert!(streamline.temp_cost_turn_only);
-        assert_eq!(streamline.combat_cost_under_turn_override, Some(1));
+        assert!(!streamline.temp_cost_turn_only);
+        assert_eq!(streamline.combat_cost_under_turn_override, None);
     }
 
     #[test]

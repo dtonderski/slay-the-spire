@@ -155,6 +155,16 @@ pub(super) fn manual_discard_card(
             crate::combat::cost::set_card_cost_for_turn(card, reduced)?;
         }
     }
+    // Soul.discard completes after DiscardAction's updateCardsOnDiscard loop
+    // and calls card.clearPowers() -> resetAttributes() on the discarded card.
+    if let Some(discarded) = state
+        .piles
+        .discard_pile
+        .iter_mut()
+        .find(|card| card.id == card_id)
+    {
+        crate::combat::cost::reset_turn_only_card_cost(discarded);
+    }
     Ok(follow_ups)
 }
 
@@ -328,7 +338,7 @@ pub(super) fn add_card_instance_to_hand_or_discard(
     if state.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
         state.piles.hand.push(card);
     } else {
-        state.piles.discard_pile.push(card);
+        state.piles.push_discard(card);
     }
     Ok(Vec::new())
 }

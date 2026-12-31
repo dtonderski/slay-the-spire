@@ -24,7 +24,7 @@ use crate::{
     card::{CardType, TargetRequirement},
     combat::{
         apply_burning_blood,
-        cost::{effective_card_cost, printed_card_cost},
+        cost::{effective_card_cost, printed_card_cost, reset_turn_only_card_cost},
         damage::{
             deal_damage_info_to_monster_with_result, deal_unmodified_damage_to_monster,
             reflect_spikes_to_player, DamageInfo, DamageSource,
@@ -2016,7 +2016,7 @@ fn apply_internal_action_with_defer(
             state.pending_hidden_hand_card_exhausts_with_fiend_fire = false;
             for card in pending_hidden {
                 let card_id = card.id;
-                state.piles.exhaust_pile.push(card);
+                state.piles.push_exhaust(card);
                 apply_on_exhaust_effects_except_bot_queued_powers(state, card_id)?;
                 follow_ups.extend(feel_no_pain_block_follow_up(state));
                 follow_ups.extend(dead_branch_follow_up(state));
@@ -2465,8 +2465,9 @@ fn apply_internal_action_with_defer(
             previous_force_exhaust,
         ),
         InternalAction::PutHandCardOnTopOfDraw { card_id } => {
-            let card = remove_card_from_pile(state, card_id, CardPile::Hand)?;
+            let mut card = remove_card_from_pile(state, card_id, CardPile::Hand)?;
             // Geometry is insert(0) = bottom of the bottom-first vec, despite the name.
+            reset_turn_only_card_cost(&mut card);
             state.piles.insert_draw_bottom(card);
             clear_card_in_use_if_matches(state, card_id);
             Ok(Vec::new())
@@ -3076,7 +3077,7 @@ fn release_deferred_stasis_card(state: &mut CombatState, card: CardInstance) {
     if state.piles.hand.len() < MAX_HAND_SIZE {
         state.piles.hand.push(card);
     } else {
-        state.piles.discard_pile.push(card);
+        state.piles.push_discard(card);
     }
 }
 
@@ -3635,7 +3636,7 @@ fn apply_on_exhaust_effects_inner(
         if state.piles.hand.len() < MAX_HAND_SIZE {
             state.piles.hand.push(replacement);
         } else {
-            state.piles.discard_pile.push(replacement);
+            state.piles.push_discard(replacement);
         }
     }
     if state.player.authority.relics.contains(&Relic::CharonsAshes) {
@@ -3856,7 +3857,7 @@ fn draw_random_attacks_from_draw_pile(state: &mut CombatState, count: usize) {
         };
         let card = state.piles.remove_draw_unknown_index(draw_index);
         if state.piles.hand.len() >= 10 {
-            state.piles.discard_pile.push(card);
+            state.piles.push_discard(card);
         } else {
             state.piles.hand.push(card);
         }
@@ -4080,10 +4081,10 @@ fn random_colorless_card(state: &mut CombatState, upgrade: bool) -> SimResult<Co
 
 fn push_card_to_pile(state: &mut CombatState, card: CardInstance, to: CardPile) {
     match to {
-        CardPile::DiscardPile => state.piles.discard_pile.push(card),
+        CardPile::DiscardPile => state.piles.push_discard(card),
         CardPile::DrawPile => state.piles.push_draw_top(card),
         CardPile::Hand => state.piles.hand.push(card),
-        CardPile::ExhaustPile => state.piles.exhaust_pile.push(card),
+        CardPile::ExhaustPile => state.piles.push_exhaust(card),
     }
 }
 
@@ -4497,10 +4498,10 @@ fn resolve_top_draw_card(
     if state.time_warp_end_turn {
         let mut follow_ups = Vec::new();
         if exhaust_played_card || definition.keywords.exhaust {
-            state.piles.exhaust_pile.push(card);
+            state.piles.push_exhaust(card);
             follow_ups.push(InternalAction::CardExhausted { card_id });
         } else if !card.combat_only {
-            state.piles.discard_pile.push(card);
+            state.piles.push_discard(card);
         }
         return Ok(follow_ups);
     }
@@ -4622,16 +4623,16 @@ fn resolve_top_draw_card(
             let spoon_saves = state.player.authority.relics.contains(&Relic::StrangeSpoon)
                 && state.rng.card_random_rng.random_bool();
             if spoon_saves {
-                state.piles.discard_pile.push(card);
+                state.piles.push_discard(card);
             } else {
-                state.piles.exhaust_pile.push(card);
+                state.piles.push_exhaust(card);
                 follow_ups.push(InternalAction::CardExhausted { card_id });
             }
         } else {
             // PlayTop already removed this card from the draw pile. A failed
             // autoplay still settles it into discard; temporary statuses such
             // as Hex Dazed are not dropped merely because they are combat-only.
-            state.piles.discard_pile.push(card);
+            state.piles.push_discard(card);
         }
         return Ok(follow_ups);
     }
@@ -5503,10 +5504,10 @@ pub(super) fn confirm_prepared_discard(
         clear_card_in_use_if_matches(state, source_card_id);
         match forced_source_card_destination(state, source_definition) {
             CardPile::ExhaustPile => {
-                state.piles.exhaust_pile.push(source);
+                state.piles.push_exhaust(source);
                 apply_purity_card_exhausted(state, source_card_id)?;
             }
-            CardPile::DiscardPile => state.piles.discard_pile.push(source),
+            CardPile::DiscardPile => state.piles.push_discard(source),
             CardPile::Hand | CardPile::DrawPile => {
                 return Err(SimError::InvalidState(
                     "unexpected forced Prepared source destination",
@@ -5690,7 +5691,7 @@ fn confirm_scry_select(
                 "scry card is no longer in draw pile",
             ))?;
         let selected = state.piles.remove_draw_unknown_index(position);
-        state.piles.discard_pile.push(selected);
+        state.piles.push_discard(selected);
     }
     // The target's Prismatic Just Lucky is colorless and is discarded even
     // while Corruption is active; Charge Battery remains subject to the
@@ -5706,7 +5707,7 @@ fn confirm_scry_select(
             .position(|card| card.id == source_card_id)
             .map(|index| state.piles.limbo.remove(index))
             .ok_or(SimError::IllegalAction("scry source card missing"))?;
-        state.piles.discard_pile.push(source);
+        state.piles.push_discard(source);
         clear_card_in_use_if_matches(state, source_card_id);
     } else {
         move_draw_select_source_card(state, source_card_id, source_definition)?;
@@ -5748,7 +5749,7 @@ fn move_draw_select_source_card(
         let destination = delayed_source_card_destination(state, source_definition);
         match destination {
             CardPile::ExhaustPile => {
-                state.piles.exhaust_pile.push(card);
+                state.piles.push_exhaust(card);
                 let count = apply_purity_card_exhausted(state, source_card_id)?;
                 if state.piles.hand.is_empty() {
                     apply_unceasing_top_after_hand_emptied(state)?;
@@ -5756,7 +5757,7 @@ fn move_draw_select_source_card(
                 Ok(count)
             }
             CardPile::DiscardPile => {
-                state.piles.discard_pile.push(card);
+                state.piles.push_discard(card);
                 if state.piles.hand.is_empty() {
                     apply_unceasing_top_after_hand_emptied(state)?;
                 }
@@ -5785,7 +5786,7 @@ fn move_draw_select_source_card(
 fn move_selected_draw_card_to_hand_or_discard(state: &mut CombatState, index: usize) {
     let card = state.piles.remove_draw_unknown_index(index);
     if state.piles.hand.len() >= 10 {
-        state.piles.discard_pile.push(card);
+        state.piles.push_discard(card);
     } else {
         state.piles.hand.push(card);
     }
@@ -6040,29 +6041,17 @@ pub fn close_discovery_source_card_with_force_exhaust(
     } else {
         delayed_source_card_destination(state, definition)
     };
-    match destination {
-        CardPile::ExhaustPile => {
-            state.piles.exhaust_pile.push(source);
-            let transition = process_internal_queue(
-                state,
-                VecDeque::from([InternalAction::CardExhausted {
-                    card_id: source_card_id,
-                }]),
-            )?;
-            *state = transition.state;
-        }
-        CardPile::DiscardPile => {
-            state.piles.discard_pile.push(source);
-            clear_card_in_use_if_matches(state, source_card_id);
-        }
-        CardPile::Hand => {
-            state.piles.hand.push(source);
-            clear_card_in_use_if_matches(state, source_card_id);
-        }
-        CardPile::DrawPile => {
-            state.piles.push_draw_top(source);
-            clear_card_in_use_if_matches(state, source_card_id);
-        }
+    push_card_to_pile(state, source, destination);
+    if destination == CardPile::ExhaustPile {
+        let transition = process_internal_queue(
+            state,
+            VecDeque::from([InternalAction::CardExhausted {
+                card_id: source_card_id,
+            }]),
+        )?;
+        *state = transition.state;
+    } else {
+        clear_card_in_use_if_matches(state, source_card_id);
     }
     Ok(())
 }
@@ -6368,7 +6357,7 @@ pub(super) fn confirm_dual_wield_select(
         if state.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
             state.piles.hand.push(copy);
         } else {
-            state.piles.discard_pile.push(copy);
+            state.piles.push_discard(copy);
         }
         next_id += 1;
     }
@@ -6389,7 +6378,7 @@ pub(super) fn confirm_dual_wield_select(
             .position(|card| card.id == source_card_id)
         {
             let source = state.piles.limbo.remove(position);
-            state.piles.exhaust_pile.push(source);
+            state.piles.push_exhaust(source);
             if state.card_in_use == Some(source_card_id) {
                 state.card_in_use = None;
             }
@@ -6491,7 +6480,7 @@ fn confirm_dual_wield_select_skipped_retrieval_with_restore(
             .position(|card| card.id == hand_select.source_card_id)
         {
             let source = state.piles.hand.remove(position);
-            state.piles.exhaust_pile.push(source);
+            state.piles.push_exhaust(source);
             clear_card_in_use_if_matches(state, hand_select.source_card_id);
             apply_on_exhaust_effects(state, hand_select.source_card_id)?;
         } else if !state
@@ -6716,7 +6705,7 @@ fn confirm_hologram_select(state: &mut CombatState) -> SimResult<usize> {
     if state.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
         state.piles.hand.push(selected);
     } else {
-        state.piles.discard_pile.push(selected);
+        state.piles.push_discard(selected);
     }
     let source = discard_select.source_card.ok_or(SimError::IllegalAction(
         "Hologram discard select is missing its source card",
@@ -6830,27 +6819,16 @@ pub(super) fn settle_headbutt_source_after_discard_select(
     if force_exhaust {
         let definition = get_card_definition(source.content_id)
             .ok_or(SimError::UnknownContent(source.content_id))?;
-        let dead_branch_count = match forced_source_card_destination(state, definition) {
-            CardPile::ExhaustPile => {
-                state.piles.exhaust_pile.push(source);
-                // Relic onExhaust (Dead Branch) before power onExhaust (Dark
-                // Embrace), same as Purity / Secret Technique. Headbutt's
-                // UseCardAction is paused while the discard grid is open, so
-                // CardExhausted never runs for this source (FIDL01410).
-                apply_purity_card_exhausted(state, source_id)?
-            }
-            CardPile::DiscardPile => {
-                state.piles.discard_pile.push(source);
-                0
-            }
-            CardPile::Hand => {
-                state.piles.hand.push(source);
-                0
-            }
-            CardPile::DrawPile => {
-                state.piles.push_draw_top(source);
-                0
-            }
+        let destination = forced_source_card_destination(state, definition);
+        push_card_to_pile(state, source, destination);
+        let dead_branch_count = if destination == CardPile::ExhaustPile {
+            // Relic onExhaust (Dead Branch) before power onExhaust (Dark
+            // Embrace), same as Purity / Secret Technique. Headbutt's
+            // UseCardAction is paused while the discard grid is open, so
+            // CardExhausted never runs for this source (FIDL01410).
+            apply_purity_card_exhausted(state, source_id)?
+        } else {
+            0
         };
         state.play_top_force_exhaust_active = false;
         if state.piles.hand.is_empty() {
@@ -6858,7 +6836,7 @@ pub(super) fn settle_headbutt_source_after_discard_select(
         }
         return Ok(dead_branch_count);
     }
-    state.piles.discard_pile.push(source);
+    state.piles.push_discard(source);
     if state.piles.hand.is_empty() {
         apply_unceasing_top_after_hand_emptied(state)?;
     }
@@ -7173,7 +7151,7 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
             let mut bot_follow_ups = Vec::new();
             for card in exhausted {
                 let card_id = card.id;
-                state.piles.exhaust_pile.push(card);
+                state.piles.push_exhaust(card);
                 queue_bot_exhaust_callbacks(
                     state,
                     card_id,
@@ -7332,7 +7310,7 @@ fn confirm_true_grit_select(
     let mut selected_feel_no_pain = Vec::new();
     let mut bot_follow_ups = Vec::new();
     let mut dead_branch_count = 0;
-    state.piles.exhaust_pile.push(target_card);
+    state.piles.push_exhaust(target_card);
     apply_on_exhaust_effects_except_bot_queued_powers(state, target_card_id)?;
     selected_feel_no_pain.extend(feel_no_pain_block_follow_up(state));
     if combat_continues_after_monster_death(state) {
@@ -7355,7 +7333,7 @@ fn confirm_true_grit_select(
     state.pending_hidden_hand_card_exhausts_with_fiend_fire = false;
     for card in pending_hidden {
         let card_id = card.id;
-        state.piles.exhaust_pile.push(card);
+        state.piles.push_exhaust(card);
         apply_on_exhaust_effects_except_bot_queued_powers(state, card_id)?;
         selected_feel_no_pain.extend(feel_no_pain_block_follow_up(state));
         if !combat_continues_after_monster_death(state) {
@@ -7424,19 +7402,14 @@ fn confirm_true_grit_select(
             // delayed source move to exhaust after the selection closes.
             delayed_source_card_destination(state, definition)
         };
-        match destination {
-            CardPile::ExhaustPile => {
-                state.piles.exhaust_pile.push(source_card);
-                queue_bot_exhaust_callbacks(
-                    state,
-                    source_id,
-                    &mut bot_follow_ups,
-                    &mut dead_branch_count,
-                )?;
-            }
-            CardPile::DiscardPile => state.piles.discard_pile.push(source_card),
-            CardPile::Hand => state.piles.hand.push(source_card),
-            CardPile::DrawPile => state.piles.push_draw_top(source_card),
+        push_card_to_pile(state, source_card, destination);
+        if destination == CardPile::ExhaustPile {
+            queue_bot_exhaust_callbacks(
+                state,
+                source_id,
+                &mut bot_follow_ups,
+                &mut dead_branch_count,
+            )?;
         }
     } else if let Some(source_card_id) = source_card_id {
         if !state
@@ -7544,10 +7517,11 @@ fn confirm_recycle_select(
     }
     let target_card = state.piles.hand.remove(target_index);
     let energy_gain = recycle_energy_gain(state, &target_card)?;
-    state.piles.exhaust_pile.push(target_card);
+    let target_card_id = target_card.id;
+    state.piles.push_exhaust(target_card);
     // Settle Dead Branch here for both automatic and selected Recycle. Report
     // its count so the run-level selection fallback cannot generate it twice.
-    let mut dead_branch_count = apply_purity_card_exhausted(state, target_card.id)?;
+    let mut dead_branch_count = apply_purity_card_exhausted(state, target_card_id)?;
     state.player.energy = state
         .player
         .energy
@@ -7616,7 +7590,7 @@ fn confirm_true_grit_select_skipped_retrieval(state: &mut CombatState) -> SimRes
     let mut follow_ups = exhaust_select.pending_actions;
     if let Some(source_card) = exhaust_select.source_card {
         let source_id = source_card.id;
-        state.piles.exhaust_pile.push(source_card);
+        state.piles.push_exhaust(source_card);
         // Use CardExhausted so Feel No Pain / Dark Embrace / Dead Branch all
         // resolve as addToBot follow-ups (FIDL00253 Evolve from Dead Branch).
         follow_ups.push_front(InternalAction::CardExhausted { card_id: source_id });
@@ -7700,7 +7674,7 @@ fn confirm_burning_pact_select(
         state.pending_hidden_hand_card_until_end_turn = vec![card];
     } else {
         state.piles.hand.remove(index);
-        state.piles.exhaust_pile.push(card);
+        state.piles.push_exhaust(card);
         // Dark Embrace uses addToBot after ExhaustAction. Burning Pact still
         // has DrawCardAction on the queue, so DE must not draw until those
         // resolve (9bf0204173fb2a7f step 459). Selected-card FNP must resolve
@@ -7779,22 +7753,17 @@ fn confirm_burning_pact_select(
         if state.card_in_use == Some(source_id) {
             state.card_in_use = None;
         }
-        match destination {
-            CardPile::ExhaustPile => {
-                state.piles.exhaust_pile.push(source_card);
-                apply_on_exhaust_effects_except_bot_queued_powers(state, source_id)?;
-                source_bot_on_exhaust.extend(feel_no_pain_block_follow_up(state));
-                if let Some(dead_branch) = dead_branch_follow_up(state) {
-                    source_bot_on_exhaust.push(dead_branch);
-                    dead_branch_count += 1;
-                }
-                source_bot_on_exhaust.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
-                    state, source_id,
-                ));
+        push_card_to_pile(state, source_card, destination);
+        if destination == CardPile::ExhaustPile {
+            apply_on_exhaust_effects_except_bot_queued_powers(state, source_id)?;
+            source_bot_on_exhaust.extend(feel_no_pain_block_follow_up(state));
+            if let Some(dead_branch) = dead_branch_follow_up(state) {
+                source_bot_on_exhaust.push(dead_branch);
+                dead_branch_count += 1;
             }
-            CardPile::DiscardPile => state.piles.discard_pile.push(source_card),
-            CardPile::Hand => state.piles.hand.push(source_card),
-            CardPile::DrawPile => state.piles.push_draw_top(source_card),
+            source_bot_on_exhaust.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
+                state, source_id,
+            ));
         }
     } else {
         move_delayed_played_source_with_strange_spoon(state, source_card_id)?;
@@ -7926,26 +7895,22 @@ fn confirm_burning_pact_select_skipped_retrieval_with_time_warp_policy(
     let mut deferred_bot_on_exhaust = Vec::new();
     if !force_exhausted_source {
         if let Some(source_card) = source_card {
-            match if exhaust_select.source_card_force_exhaust {
+            let destination = if exhaust_select.source_card_force_exhaust {
                 forced_source_card_destination(state, source_definition)
             } else {
                 delayed_source_card_destination(state, source_definition)
-            } {
-                CardPile::ExhaustPile => {
-                    state.piles.exhaust_pile.push(source_card);
-                    apply_on_exhaust_effects_except_bot_queued_powers(state, source_card_id)?;
-                    deferred_bot_on_exhaust.extend(feel_no_pain_block_follow_up(state));
-                    if let Some(dead_branch) = dead_branch_follow_up(state) {
-                        deferred_bot_on_exhaust.push(dead_branch);
-                    }
-                    deferred_bot_on_exhaust.extend(dark_embrace_then_necronomicurse_follow_ups(
-                        state,
-                        source_card_id,
-                    )?);
+            };
+            push_card_to_pile(state, source_card, destination);
+            if destination == CardPile::ExhaustPile {
+                apply_on_exhaust_effects_except_bot_queued_powers(state, source_card_id)?;
+                deferred_bot_on_exhaust.extend(feel_no_pain_block_follow_up(state));
+                if let Some(dead_branch) = dead_branch_follow_up(state) {
+                    deferred_bot_on_exhaust.push(dead_branch);
                 }
-                CardPile::DiscardPile => state.piles.discard_pile.push(source_card),
-                CardPile::Hand => state.piles.hand.push(source_card),
-                CardPile::DrawPile => state.piles.push_draw_top(source_card),
+                deferred_bot_on_exhaust.extend(dark_embrace_then_necronomicurse_follow_ups(
+                    state,
+                    source_card_id,
+                )?);
             }
         }
     }
@@ -8051,8 +8016,9 @@ fn confirm_purity_select(
             .position(|held| held.id == card.id)
             .ok_or(SimError::UnknownCard(card.id))?;
         let card = state.piles.limbo.remove(index);
-        state.piles.exhaust_pile.push(card);
-        dead_branch_count += apply_purity_card_exhausted(state, card.id)?;
+        let card_id = card.id;
+        state.piles.push_exhaust(card);
+        dead_branch_count += apply_purity_card_exhausted(state, card_id)?;
     }
     if !older_thorns.is_empty() {
         let transition = process_internal_queue(state, older_thorns)?;
@@ -8346,7 +8312,7 @@ fn move_exhume_source_to_exhaust(
     source_card_id: CardId,
 ) -> SimResult<bool> {
     if let Some(source_card) = exhaust_select.source_card {
-        state.piles.exhaust_pile.push(source_card);
+        state.piles.push_exhaust(source_card);
         clear_card_in_use_if_matches(state, source_card_id);
     } else if state
         .piles
@@ -8383,7 +8349,9 @@ fn confirm_gambling_chip_select(state: &mut CombatState, selected: Vec<usize>) -
     for index in removal_order.into_iter().rev() {
         state.piles.hand.remove(index);
     }
-    state.piles.discard_pile.extend(discarded);
+    for card in discarded {
+        state.piles.push_discard(card);
+    }
     player_draw_cards(state, count)?;
     if state.relic_counters.deferred_warped_tongs {
         state.relic_counters.deferred_warped_tongs = false;
@@ -8556,7 +8524,10 @@ fn move_card(
                 && get_card_definition(card.content_id)
                     .is_some_and(|definition| definition.card_type == CardType::Power);
             if !is_played_power {
-                state.piles.discard_pile.push(card);
+                // CardGroup.moveToDiscardPile -> Soul.discard -> clearPowers()
+                // -> AbstractCard.resetAttributes() clears costForTurn overrides
+                // (QLFE00024: Infernal Blade Searing Blow redrawn same turn).
+                state.piles.push_discard(card);
             }
             // UseCardAction.update clears AbstractPlayer.cardInUse as soon as
             // the played card settles out of play so later draws in the same
@@ -8567,12 +8538,13 @@ fn move_card(
             Ok(())
         }
         CardPile::ExhaustPile => {
-            state.piles.exhaust_pile.push(card);
+            // CardGroup.moveToExhaustPile -> ExhaustCardEffect -> resetAttributes().
+            state.piles.push_exhaust(card);
             Ok(())
         }
         CardPile::Hand => {
             if state.piles.hand.len() >= 10 {
-                state.piles.discard_pile.push(card);
+                state.piles.push_discard(card);
             } else {
                 state.piles.hand.push(card);
             }
@@ -20407,5 +20379,314 @@ mod tests {
         // deals 9. Total HP dmg = 11 + 24 + 9 = 44 -> 56 HP.
         assert_eq!(next.monsters[0].hp, 56);
         assert_eq!(next.monsters[0].powers.vulnerable, 2);
+    }
+
+    #[test]
+    fn infernal_blade_zero_cost_card_resets_when_played_and_redrawn_same_turn() {
+        // QLFE00024: Searing Blow generated with setCostForTurn(0) costs 0 on
+        // its first play. Moving it to discard invokes Soul.clearPowers() ->
+        // resetAttributes(), so redrawing it with Pommel Strike+ in the same
+        // turn restores its printed cost of 2.
+        let target = MonsterId::new(1);
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        let mut searing = CardInstance::new(CardId::new(1), SEARING_BLOW_ID);
+        crate::combat::cost::set_card_cost_for_turn(&mut searing, 0)
+            .expect("set Searing Blow cost for turn to 0");
+        state.piles.hand = vec![searing, CardInstance::new(CardId::new(2), POMMEL_STRIKE_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let after_first_play = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(target),
+            },
+        )
+        .expect("first 0-cost Searing Blow play");
+        assert_eq!(after_first_play.player.energy, 3);
+        assert_eq!(after_first_play.piles.discard_pile.len(), 1);
+        assert_eq!(
+            effective_card_cost(&after_first_play.piles.discard_pile[0]),
+            Ok(2)
+        );
+        assert!(!after_first_play.piles.discard_pile[0].temp_cost_turn_only);
+
+        let after_pommel = apply_combat_action(
+            &after_first_play,
+            CombatAction::PlayCard {
+                card_id: CardId::new(2),
+                target: Some(target),
+            },
+        )
+        .expect("Pommel Strike shuffles and redraws Searing Blow same turn");
+        assert_eq!(after_pommel.player.energy, 2);
+        assert_eq!(after_pommel.piles.hand.len(), 1);
+        assert_eq!(after_pommel.piles.hand[0].id, CardId::new(1));
+        assert_eq!(effective_card_cost(&after_pommel.piles.hand[0]), Ok(2));
+
+        let after_second_play = apply_combat_action(
+            &after_pommel,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(target),
+            },
+        )
+        .expect("second Searing Blow play spends 2 energy");
+        assert_eq!(after_second_play.player.energy, 0);
+    }
+
+    #[test]
+    fn warcry_and_exhume_same_turn_reset_turn_only_cost_while_preserving_combat_cost() {
+        // Warcry (Soul.onToDeck) clears temp_cost_turn_only while keeping any
+        // underlying combat-long cost (e.g. Madness / Confusion).
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        let mut bash = CardInstance::new(CardId::new(2), BASH_ID);
+        bash.temp_cost = Some(1);
+        bash.temp_cost_turn_only = true;
+        bash.combat_cost_under_turn_override = Some(3);
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), WARCRY_ID),
+            bash,
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+        ];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(4), DEFEND_R_ID)];
+        state.piles.discard_pile.clear();
+
+        let mut after_warcry = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Warcry opens hand select");
+        let bash_idx = after_warcry
+            .piles
+            .hand
+            .iter()
+            .position(|c| c.id == CardId::new(2))
+            .expect("Bash in hand");
+        choose_hand_select(&mut after_warcry, bash_idx).expect("choose Bash");
+        confirm_hand_select(&mut after_warcry).expect("confirm Warcry");
+
+        let top = after_warcry
+            .piles
+            .draw_pile
+            .last()
+            .expect("Bash placed on top of draw pile");
+        assert_eq!(top.id, CardId::new(2));
+        assert!(!top.temp_cost_turn_only);
+        assert_eq!(top.temp_cost, Some(3));
+        assert_eq!(top.combat_cost_under_turn_override, None);
+
+        // True Grit+ exhaust (ExhaustCardEffect -> resetAttributes) resets
+        // costForTurn so same-turn Exhume restores the card's base cost.
+        let mut exhaust_state = CombatState::initial_fixture();
+        exhaust_state.player.energy = 3;
+        let mut heavy = CardInstance::new(CardId::new(10), HEAVY_BLADE_ID);
+        crate::combat::cost::set_card_cost_for_turn(&mut heavy, 0)
+            .expect("set Heavy Blade costForTurn to 0");
+        exhaust_state.piles.hand = vec![
+            CardInstance::new(CardId::new(11), TRUE_GRIT_PLUS_ID),
+            heavy,
+            CardInstance::new(CardId::new(12), EXHUME_ID),
+        ];
+        exhaust_state.piles.draw_pile.clear();
+        exhaust_state.piles.discard_pile.clear();
+        exhaust_state.piles.exhaust_pile.clear();
+
+        let mut after_grit = apply_combat_action(
+            &exhaust_state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(11),
+                target: None,
+            },
+        )
+        .expect("True Grit+ opens exhaust select");
+        let heavy_idx = after_grit
+            .piles
+            .hand
+            .iter()
+            .position(|c| c.id == CardId::new(10))
+            .expect("Heavy Blade in hand");
+        choose_exhaust_select(&mut after_grit, heavy_idx).expect("choose Heavy Blade");
+        confirm_exhaust_select(&mut after_grit).expect("confirm True Grit+");
+
+        let exhausted = after_grit
+            .piles
+            .exhaust_pile
+            .iter()
+            .find(|c| c.id == CardId::new(10))
+            .expect("Heavy Blade exhausted");
+        assert!(!exhausted.temp_cost_turn_only);
+        assert_eq!(effective_card_cost(exhausted), Ok(2));
+
+        // Play Exhume in the same turn and confirm Heavy Blade returns at cost 2.
+        let mut after_exhume = apply_combat_action(
+            &after_grit,
+            CombatAction::PlayCard {
+                card_id: CardId::new(12),
+                target: None,
+            },
+        )
+        .expect("Exhume returns singleton exhausted Heavy Blade");
+        if after_exhume.exhaust_select().is_some() {
+            choose_exhaust_select(&mut after_exhume, 0).expect("choose Heavy Blade");
+            confirm_exhaust_select(&mut after_exhume).expect("confirm Exhume");
+        }
+        let returned = after_exhume
+            .piles
+            .hand
+            .iter()
+            .find(|c| c.id == CardId::new(10))
+            .expect("Heavy Blade returned to hand by Exhume");
+        assert!(!returned.temp_cost_turn_only);
+        assert_eq!(effective_card_cost(returned), Ok(2));
+    }
+
+    #[test]
+    fn purity_recycle_gambling_chip_and_full_hand_overflow_reset_turn_only_cost() {
+        // 1. Purity exhausts a 0-cost-for-turn card -> Exhume same turn sees base cost.
+        let mut purity_state = CombatState::initial_fixture();
+        purity_state.player.energy = 3;
+        let mut bludgeon = CardInstance::new(CardId::new(2), BLUDGEON_ID);
+        crate::combat::cost::set_card_cost_for_turn(&mut bludgeon, 0).expect("zero Bludgeon");
+        purity_state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), PURITY_ID),
+            bludgeon,
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+        ];
+        purity_state.piles.draw_pile.clear();
+        purity_state.piles.discard_pile.clear();
+        purity_state.piles.exhaust_pile.clear();
+        let mut after_purity = apply_combat_action(
+            &purity_state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Purity opens exhaust select");
+        let bludgeon_idx = after_purity
+            .piles
+            .hand
+            .iter()
+            .position(|c| c.id == CardId::new(2))
+            .expect("Bludgeon in hand");
+        choose_exhaust_select(&mut after_purity, bludgeon_idx).expect("choose Bludgeon");
+        confirm_exhaust_select(&mut after_purity).expect("confirm Purity");
+        let exhausted_bludgeon = after_purity
+            .piles
+            .exhaust_pile
+            .iter()
+            .find(|c| c.id == CardId::new(2))
+            .expect("Bludgeon exhausted by Purity");
+        assert!(!exhausted_bludgeon.temp_cost_turn_only);
+        assert_eq!(effective_card_cost(exhausted_bludgeon), Ok(3));
+
+        // 2. Recycle reads costForTurn (0) for energy gain, then resets on exhaust.
+        let mut recycle_state = CombatState::initial_fixture();
+        recycle_state.player.energy = 2;
+        let mut heavy = CardInstance::new(CardId::new(12), HEAVY_BLADE_ID);
+        crate::combat::cost::set_card_cost_for_turn(&mut heavy, 0).expect("zero Heavy Blade");
+        recycle_state.piles.hand = vec![
+            CardInstance::new(CardId::new(11), crate::content::cards::RECYCLE_ANY_COLOR_ID),
+            heavy,
+            CardInstance::new(CardId::new(13), STRIKE_R_ID),
+        ];
+        recycle_state.piles.draw_pile.clear();
+        recycle_state.piles.discard_pile.clear();
+        recycle_state.piles.exhaust_pile.clear();
+        let mut after_recycle = apply_combat_action(
+            &recycle_state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(11),
+                target: None,
+            },
+        )
+        .expect("Recycle opens exhaust select");
+        let heavy_idx = after_recycle
+            .piles
+            .hand
+            .iter()
+            .position(|c| c.id == CardId::new(12))
+            .expect("Heavy Blade in hand");
+        choose_exhaust_select(&mut after_recycle, heavy_idx).expect("choose Heavy Blade");
+        confirm_exhaust_select(&mut after_recycle).expect("confirm Recycle");
+        // Recycle cost 1 (2 -> 1), gained 0 energy from 0-cost-for-turn Heavy Blade,
+        // and Heavy Blade in exhaust pile is reset back to base cost 2.
+        assert_eq!(after_recycle.player.energy, 1);
+        let exhausted_heavy = after_recycle
+            .piles
+            .exhaust_pile
+            .iter()
+            .find(|c| c.id == CardId::new(12))
+            .expect("Heavy Blade exhausted by Recycle");
+        assert!(!exhausted_heavy.temp_cost_turn_only);
+        assert_eq!(effective_card_cost(exhausted_heavy), Ok(2));
+
+        // 3. Gambling Chip / Gambler's Brew discard resets turn-only cost.
+        let mut gc_state = CombatState::initial_fixture();
+        let mut bash = CardInstance::new(CardId::new(20), BASH_ID);
+        crate::combat::cost::set_card_cost_for_turn(&mut bash, 0).expect("zero Bash");
+        gc_state.piles.hand = vec![bash];
+        gc_state.piles.draw_pile = vec![CardInstance::new(CardId::new(21), STRIKE_R_ID)];
+        gc_state.piles.discard_pile.clear();
+        confirm_gambling_chip_select(&mut gc_state, vec![0]).expect("Gambling Chip discard");
+        assert_eq!(gc_state.piles.discard_pile.len(), 1);
+        assert!(!gc_state.piles.discard_pile[0].temp_cost_turn_only);
+        assert_eq!(effective_card_cost(&gc_state.piles.discard_pile[0]), Ok(2));
+
+        // 4. Full-hand generated card overflow (ShowCardAndAddToDiscardEffect ->
+        // Soul.discard -> resetAttributes) resets turn-only cost on discard.
+        let mut overflow_state = CombatState::initial_fixture();
+        overflow_state.piles.hand = (1..=10)
+            .map(|id| CardInstance::new(CardId::new(id), STRIKE_R_ID))
+            .collect();
+        overflow_state.piles.discard_pile.clear();
+        let after_overflow = process_internal_queue(
+            &overflow_state,
+            VecDeque::from([InternalAction::AddGeneratedCardToPile {
+                content_id: SEARING_BLOW_ID,
+                to: CardPile::Hand,
+                temp_cost: Some(0),
+                temp_cost_turn_only: true,
+            }]),
+        )
+        .expect("full-hand generated card overflows to discard")
+        .state;
+        assert_eq!(after_overflow.piles.discard_pile.len(), 1);
+        assert!(!after_overflow.piles.discard_pile[0].temp_cost_turn_only);
+        assert_eq!(
+            effective_card_cost(&after_overflow.piles.discard_pile[0]),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn shuffle_discard_into_draw_resets_turn_only_cost() {
+        let mut state = CombatState::initial_fixture();
+        let mut card = CardInstance::new(CardId::new(1), SEARING_BLOW_ID);
+        card.temp_cost = Some(0);
+        card.temp_cost_turn_only = true;
+        card.combat_cost_under_turn_override = Some(3);
+        state.piles.discard_pile = vec![card];
+        state.piles.draw_pile.clear();
+
+        crate::combat::draw::shuffle_discard_into_draw_with_combat_rng(&mut state)
+            .expect("shuffle succeeds");
+
+        assert_eq!(state.piles.draw_pile.len(), 1);
+        assert!(!state.piles.draw_pile[0].temp_cost_turn_only);
+        assert_eq!(state.piles.draw_pile[0].temp_cost, Some(3));
+        assert_eq!(
+            state.piles.draw_pile[0].combat_cost_under_turn_override,
+            None
+        );
     }
 }
