@@ -1938,13 +1938,18 @@ pub(crate) fn apply_validated_combat_action_on_owned_run(
     // Settlement compares combat-local deltas against the pre-transition
     // combat. This clone is deliberately scoped below RunState ownership.
     let before = combat_for_action.clone();
+    combat_for_action
+        .pending_external_rng
+        .append(&mut next.pending_external_rng);
     let next_combat = apply_validated_combat_action_owned(combat_for_action, action, false)?.state;
-    let next_combat = settle_run_after_combat_transition(
+    let mut next_combat = settle_run_after_combat_transition(
         &mut next,
         &before,
         next_combat,
         matches!(action, CombatAction::EndTurn),
     )?;
+    next.pending_external_rng
+        .append(&mut next_combat.pending_external_rng);
     let combat_won = next_combat.phase == CombatPhase::Won;
     let colosseum_first_fight = next_combat.monsters.len() == 2
         && next_combat.monsters[0].content_id == SLAVER_BLUE_ID
@@ -2331,6 +2336,7 @@ pub(crate) fn apply_validated_run_action_owned(
     action: RunAction,
 ) -> SimResult<RunState> {
     next.provision_combat_card_rng();
+    next.move_pending_external_rng_to_combat();
     let selection_action = matches!(
         action,
         RunAction::ChooseCombatCardReward { .. }
@@ -2415,6 +2421,7 @@ pub(crate) fn apply_validated_run_action_owned(
             }
         }
     }
+    next.reclaim_pending_external_rng_from_combat();
     Ok(next)
 }
 

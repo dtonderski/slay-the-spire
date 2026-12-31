@@ -269,15 +269,35 @@ pub struct MathUtilsRngState {
 #[serde(rename_all = "snake_case")]
 pub enum ExternalRngKind {
     CardGroupGetRandomCardByType,
+    DiscardAtEndOfTurnShuffle,
 }
 
 /// One ordered, call-time external RNG input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExternalRngInput {
-    pub kind: ExternalRngKind,
-    pub state: MathUtilsRngState,
-    /// Inclusive range passed to `MathUtils.random(int)`.
-    pub range_inclusive: u32,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExternalRngInput {
+    CardGroupGetRandomCardByType {
+        state: MathUtilsRngState,
+        /// Inclusive range passed to `MathUtils.random(int)`.
+        range_inclusive: u32,
+    },
+    /// Call-time permutation produced by `DiscardAtEndOfTurnAction.update()`'s
+    /// unseeded `Collections.shuffle(c)` on the non-retained hand when at least
+    /// two ethereal cards are present. Each `order[k]` is the pre-shuffle index
+    /// in the non-retained hand of the card at shuffled position `k`.
+    DiscardAtEndOfTurnShuffle { order: Vec<usize> },
+}
+
+impl ExternalRngInput {
+    #[must_use]
+    pub const fn kind(&self) -> ExternalRngKind {
+        match self {
+            Self::CardGroupGetRandomCardByType { .. } => {
+                ExternalRngKind::CardGroupGetRandomCardByType
+            }
+            Self::DiscardAtEndOfTurnShuffle { .. } => ExternalRngKind::DiscardAtEndOfTurnShuffle,
+        }
+    }
 }
 
 /// Explicit, private simulation-only provider for typed environmental inputs.
@@ -328,10 +348,18 @@ impl TrainingExternalRng {
                 "training environmental RNG counter exhausted",
             ));
         }
-        let input = ExternalRngInput {
-            kind,
-            state: self.state,
-            range_inclusive,
+        let input = match kind {
+            ExternalRngKind::CardGroupGetRandomCardByType => {
+                ExternalRngInput::CardGroupGetRandomCardByType {
+                    state: self.state,
+                    range_inclusive,
+                }
+            }
+            ExternalRngKind::DiscardAtEndOfTurnShuffle => {
+                return Err(crate::SimError::ExternalRngMismatch(
+                    "training environmental RNG does not draw discard_at_end_of_turn_shuffle",
+                ));
+            }
         };
         let result = self.state.random_int(range_inclusive);
         let before = self.counter;
@@ -904,19 +932,21 @@ mod tests {
         assert_eq!(events[0].counter_before, 0);
         assert_eq!(events[0].counter_after, 1);
         assert_eq!(events[0].source_line, source_line);
-        let input = ExternalRngInput {
-            kind: ExternalRngKind::CardGroupGetRandomCardByType,
+        let input = ExternalRngInput::CardGroupGetRandomCardByType {
             state: before.state,
             range_inclusive: 13,
         };
         assert_eq!(
             events[0].operation,
-            RngTraceOperation::ExternalRandomInt { input, result }
+            RngTraceOperation::ExternalRandomInt {
+                input: input.clone(),
+                result
+            }
         );
         let restored: TrainingExternalRng =
             serde_json::from_str(&serde_json::to_string(&rng).expect("snapshot")).expect("restore");
         let mut restored = restored;
-        assert_eq!(rng.draw(input.kind, 5), restored.draw(input.kind, 5));
+        assert_eq!(rng.draw(input.kind(), 5), restored.draw(input.kind(), 5));
         assert_eq!(rng, restored);
     }
 
@@ -947,8 +977,7 @@ mod tests {
 
     #[test]
     fn math_utils_state_serializes_losslessly_as_hex_strings() {
-        let input = ExternalRngInput {
-            kind: ExternalRngKind::CardGroupGetRandomCardByType,
+        let input = ExternalRngInput::CardGroupGetRandomCardByType {
             state: MathUtilsRngState {
                 state0: u64::MAX,
                 state1: 0x8000_0000_0000_0001,
@@ -957,11 +986,28 @@ mod tests {
         };
 
         let json = serde_json::to_string(&input).expect("external RNG input serializes");
+        assert!(json.contains(r#""kind":"card_group_get_random_card_by_type""#));
         assert!(json.contains(r#""state0":"ffffffffffffffff""#));
         assert!(json.contains(r#""state1":"8000000000000001""#));
         assert_eq!(
             serde_json::from_str::<ExternalRngInput>(&json)
                 .expect("external RNG input deserializes"),
+            input
+        );
+    }
+
+    #[test]
+    fn discard_at_end_of_turn_shuffle_external_rng_round_trips_json() {
+        let input = ExternalRngInput::DiscardAtEndOfTurnShuffle {
+            order: vec![2, 0, 1],
+        };
+        let json = serde_json::to_string(&input).expect("shuffle input serializes");
+        assert_eq!(
+            json,
+            r#"{"kind":"discard_at_end_of_turn_shuffle","order":[2,0,1]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ExternalRngInput>(&json).expect("shuffle input deserializes"),
             input
         );
     }

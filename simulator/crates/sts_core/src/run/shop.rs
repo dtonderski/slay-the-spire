@@ -1086,11 +1086,11 @@ mod tests {
         };
         let mut expected_rng = state;
         let expected = pool[expected_rng.random_int(range_inclusive) as usize];
-        run.pending_external_rng.push(crate::rng::ExternalRngInput {
-            kind: ExternalRngKind::CardGroupGetRandomCardByType,
-            state,
-            range_inclusive,
-        });
+        run.pending_external_rng
+            .push(crate::rng::ExternalRngInput::CardGroupGetRandomCardByType {
+                state,
+                range_inclusive,
+            });
 
         let next = apply_shop_action(&run, RunAction::BuyShopCard { slot: 0 })
             .expect("instrumented Courier restock succeeds");

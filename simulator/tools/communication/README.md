@@ -71,6 +71,10 @@ Keep the [upstream license](../../mods/superfastmode-collection/LICENSE).
   Codex, Retain and combat selection screens can accept input with pending
   work, while still waiting for active monsters to finish intent initialization
   (`Intent.DEBUG` -> public intent). Preserve queued actions and timers.
+  `ExternalRngCapture` records typed call-time external inputs for process-global
+  gameplay RNG: `CardGroup.getRandomCard(type, false)` (`MathUtils.random`) and
+  `DiscardAtEndOfTurnAction.update()`'s unseeded `Collections.shuffle(c)` when
+  two or more ethereal cards remain in hand.
   Require fresh diagnostics-off Dig coverage and same-command exhaust/retrieval
   evidence to qualify the build.
 - For isolated observation set JVM property `communicationmod.diagnostics.path`

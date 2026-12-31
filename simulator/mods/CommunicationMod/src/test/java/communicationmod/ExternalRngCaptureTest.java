@@ -2,17 +2,24 @@ package communicationmod;
 
 import com.badlogic.gdx.math.MathUtils;
 import com.badlogic.gdx.math.RandomXS128;
+import com.megacrit.cardcrawl.cards.AbstractCard;
+import com.megacrit.cardcrawl.characters.AbstractPlayer;
+import com.megacrit.cardcrawl.monsters.AbstractMonster;
 import com.megacrit.cardcrawl.rooms.AbstractRoom;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import sun.misc.Unsafe;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class ExternalRngCaptureTest {
     private TestStateSnapshot statics;
@@ -27,8 +34,10 @@ public class ExternalRngCaptureTest {
         statics.restore();
     }
 
-    public static void main(String[] args) {
-        new ExternalRngCaptureTest().capturesExternalRngAndChecksBoundaryHelpers();
+    public static void main(String[] args) throws Exception {
+        ExternalRngCaptureTest test = new ExternalRngCaptureTest();
+        test.capturesExternalRngAndChecksBoundaryHelpers();
+        test.capturesDiscardAtEndOfTurnShuffleOnlyWhenMultipleEtherealsPresent();
     }
 
     @Test
@@ -119,6 +128,83 @@ public class ExternalRngCaptureTest {
         } finally {
             MathUtils.random = original;
             ExternalRngCapture.clearPending();
+        }
+    }
+
+    @Test
+    public void capturesDiscardAtEndOfTurnShuffleOnlyWhenMultipleEtherealsPresent() throws Exception {
+        ExternalRngCapture.clearPending();
+        try {
+            AbstractCard strike = testCard("Strike_R", false);
+            AbstractCard dazedA = testCard("Dazed", true);
+            AbstractCard dazedB = testCard("Dazed", true);
+
+            // 0 or 1 ethereal card cannot produce shuffle-dependent exhaust order.
+            ExternalRngCapture.recordDiscardAtEndOfTurnShuffle(
+                    Arrays.asList(strike),
+                    Arrays.asList(strike)
+            );
+            ExternalRngCapture.recordDiscardAtEndOfTurnShuffle(
+                    Arrays.asList(strike, dazedA),
+                    Arrays.asList(dazedA, strike)
+            );
+            assertTrue(ExternalRngCapture.drainPending().isEmpty());
+
+            // 2+ ethereal cards (including identical cardIDs) record exact
+            // pre-shuffle indices matched by object identity.
+            ExternalRngCapture.recordDiscardAtEndOfTurnShuffle(
+                    Arrays.asList(dazedA, strike, dazedB),
+                    Arrays.asList(dazedB, dazedA, strike)
+            );
+            ArrayList<HashMap<String, Object>> draws = ExternalRngCapture.drainPending();
+            assertEquals(1, draws.size());
+            HashMap<String, Object> draw = draws.get(0);
+            assertEquals("discard_at_end_of_turn_shuffle", draw.get("kind"));
+            assertEquals(Arrays.asList(2, 0, 1), draw.get("order"));
+            assertTrue(ExternalRngCapture.drainPending().isEmpty());
+
+            // Non-permutation output fails closed without polluting pending.
+            try {
+                ExternalRngCapture.recordDiscardAtEndOfTurnShuffle(
+                        Arrays.asList(dazedA, dazedB),
+                        Arrays.asList(dazedA, dazedA)
+                );
+                fail("expected IllegalStateException for non-permutation shuffle output");
+            } catch (IllegalStateException expected) {
+                assertTrue(ExternalRngCapture.drainPending().isEmpty());
+            }
+        } finally {
+            ExternalRngCapture.clearPending();
+        }
+    }
+
+    private static AbstractCard testCard(String id, boolean isEthereal) throws Exception {
+        TestCard card = (TestCard) unsafe().allocateInstance(TestCard.class);
+        card.cardID = id;
+        card.isEthereal = isEthereal;
+        return card;
+    }
+
+    private static Unsafe unsafe() throws Exception {
+        Field field = Unsafe.class.getDeclaredField("theUnsafe");
+        field.setAccessible(true);
+        return (Unsafe) field.get(null);
+    }
+
+    private static final class TestCard extends AbstractCard {
+        TestCard() {
+            super("test", "test", "test", 0, "", CardType.SKILL, CardColor.COLORLESS, CardRarity.SPECIAL, CardTarget.NONE);
+        }
+
+        @Override
+        public void use(AbstractPlayer p, AbstractMonster m) {}
+
+        @Override
+        public void upgrade() {}
+
+        @Override
+        public AbstractCard makeCopy() {
+            return this;
         }
     }
 }
