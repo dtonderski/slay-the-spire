@@ -5,31 +5,69 @@ use sts_core::adapter_internals::{
     content::cards::{ASCENDERS_BANE_ID, STRIKE_R_ID},
     content::deck::ironclad_starter_deck_for_ascension,
     content::monsters::{
-        boss_monsters_for_ascension, monster_state_for_ascension, CULTIST_A0, SLIME_BOSS_A0,
+        boss_monsters_for_ascension, monster_state_for_ascension, AWAKENED_ONE_A0,
+        BRONZE_AUTOMATON_A0, CHAMP_A0, CORRUPT_HEART_A0, CULTIST_A0, DECA_A0, DONU_A0, GUARDIAN_A0,
+        HEXAGHOST_A0, SLIME_BOSS_A0, SPIRE_SHIELD_A0, SPIRE_SPEAR_A0, THE_COLLECTOR_A0,
+        TIME_EATER_A0,
     },
     end_player_turn, CombatAction, CombatState, MonsterId, RoomKind, RunState,
 };
 use support::generate_placeholder_map;
 
 #[test]
-fn a2_increases_cultist_attack_damage() {
-    let mut combat = CombatState::cultist_fixture();
-    combat.ascension = 2;
-    combat.monsters[0].moves_executed = 1;
-    combat.monsters[0].intent = sts_core::adapter_internals::MonsterIntent::Attack { damage: 6 };
-    combat.player.hp = 80;
-    combat.piles.draw_pile.clear();
+fn cultist_attack_damage_does_not_receive_legacy_flat_ascension_bonus() {
+    for ascension in [0, 2, 17, 20] {
+        let mut combat = CombatState::cultist_fixture();
+        combat.ascension = ascension;
+        combat.monsters[0].moves_executed = 1;
+        combat.monsters[0].intent =
+            sts_core::adapter_internals::MonsterIntent::Attack { damage: 6 };
+        combat.player.hp = 80;
+        combat.piles.draw_pile.clear();
 
-    let next = end_player_turn(&combat).expect("supported monster intent");
-
-    assert_eq!(next.player.hp, 80 - 8);
+        let next = end_player_turn(&combat).expect("supported monster intent");
+        assert_eq!(next.player.hp, 80 - 6, "ascension {ascension}");
+    }
 }
 
 #[test]
-fn a7_increases_cultist_starting_hp() {
-    let monster = monster_state_for_ascension(&CULTIST_A0, MonsterId::new(1), 7);
-
-    assert_eq!(monster.hp, 57);
+fn boss_max_hp_uses_exact_vanilla_ascension_values() {
+    let cases = [
+        (&HEXAGHOST_A0, 8, 250),
+        (&HEXAGHOST_A0, 9, 264),
+        (&SLIME_BOSS_A0, 8, 140),
+        (&SLIME_BOSS_A0, 9, 150),
+        (&GUARDIAN_A0, 8, 240),
+        (&GUARDIAN_A0, 9, 250),
+        (&BRONZE_AUTOMATON_A0, 8, 300),
+        (&BRONZE_AUTOMATON_A0, 9, 320),
+        (&CHAMP_A0, 8, 420),
+        (&CHAMP_A0, 9, 440),
+        (&THE_COLLECTOR_A0, 8, 282),
+        (&THE_COLLECTOR_A0, 9, 300),
+        (&AWAKENED_ONE_A0, 8, 300),
+        (&AWAKENED_ONE_A0, 9, 320),
+        (&TIME_EATER_A0, 8, 456),
+        (&TIME_EATER_A0, 9, 480),
+        (&DONU_A0, 8, 250),
+        (&DONU_A0, 9, 265),
+        (&DECA_A0, 8, 250),
+        (&DECA_A0, 9, 265),
+        (&CORRUPT_HEART_A0, 8, 750),
+        (&CORRUPT_HEART_A0, 9, 800),
+        (&SPIRE_SHIELD_A0, 7, 110),
+        (&SPIRE_SHIELD_A0, 8, 125),
+        (&SPIRE_SPEAR_A0, 7, 160),
+        (&SPIRE_SPEAR_A0, 8, 180),
+    ];
+    for (def, ascension, expected_hp) in cases {
+        let monster = monster_state_for_ascension(def, MonsterId::new(1), ascension);
+        assert_eq!(monster.max_hp, expected_hp, "{} A{ascension}", def.name);
+        assert_eq!(monster.hp, expected_hp, "{} A{ascension}", def.name);
+    }
+    // Non-boss Cultist base HP is no longer inflated by legacy +15% fallback.
+    let cultist = monster_state_for_ascension(&CULTIST_A0, MonsterId::new(1), 7);
+    assert_eq!(cultist.max_hp, CULTIST_A0.hp);
 }
 
 #[test]
@@ -43,20 +81,6 @@ fn a10_starter_deck_includes_ascenders_bane() {
             .count(),
         1
     );
-}
-
-#[test]
-fn a17_adds_deadly_damage_on_top_of_a2() {
-    let mut combat = CombatState::cultist_fixture();
-    combat.ascension = 17;
-    combat.monsters[0].moves_executed = 1;
-    combat.monsters[0].intent = sts_core::adapter_internals::MonsterIntent::Attack { damage: 6 };
-    combat.player.hp = 80;
-    combat.piles.draw_pile.clear();
-
-    let next = end_player_turn(&combat).expect("supported monster intent");
-
-    assert_eq!(next.player.hp, 80 - 9);
 }
 
 #[test]

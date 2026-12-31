@@ -1837,8 +1837,8 @@ mod tests {
 
         assert_eq!(combat.monsters.len(), 1);
         assert_eq!(combat.monsters[0].content_id, HEXAGHOST_ID);
-        assert_eq!(combat.monsters[0].max_hp, 287);
-        assert_eq!(combat.monsters[0].hp, 287);
+        assert_eq!(combat.monsters[0].max_hp, 264);
+        assert_eq!(combat.monsters[0].hp, 264);
         combat.validate().expect("published combat is valid");
     }
 
