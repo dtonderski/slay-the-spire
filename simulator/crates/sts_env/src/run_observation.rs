@@ -898,6 +898,48 @@ mod tests {
     }
 
     #[test]
+    fn a20_act3_second_boss_is_hidden_until_boss1_proceed() {
+        let mut run = RunState::seeded_ironclad(7, 20);
+        let first_boss = run.act3_boss;
+        let second_boss = run
+            .act3_second_boss
+            .expect("A20 seeded run has second Act 3 boss");
+        assert_ne!(first_boss, second_boss);
+
+        run.current_act = 3;
+        run.current_floor = 50;
+        run.current_room_override = Some(sts_core::map::RoomKind::Boss);
+        run.phase = RunPhase::Victory;
+
+        let before = fair_run_observation(&run).expect("Victory before PROCEED");
+        let before_json = serde_json::to_string(&before).expect("serialize before");
+        assert_eq!(
+            before.context.act_boss.as_deref(),
+            Some(first_boss.trace_name())
+        );
+        assert!(
+            !before_json.contains(second_boss.trace_name()),
+            "second Act 3 boss must not leak in fair observation before Boss #1 PROCEED: {before_json}"
+        );
+        assert!(
+            !before_json.contains("act3_second_boss"),
+            "act3_second_boss field must never appear in fair observation: {before_json}"
+        );
+
+        let after_run = sts_core::apply_run_decision_action(
+            &run,
+            sts_core::RunDecisionAction::Run(sts_core::adapter_internals::RunAction::Proceed),
+        )
+        .expect("Boss #1 PROCEED enters Boss #2");
+        assert_eq!(after_run.phase, RunPhase::Combat);
+        let after = fair_run_observation(&after_run).expect("Boss #2 observation");
+        assert_eq!(
+            after.context.act_boss.as_deref(),
+            Some(second_boss.trace_name())
+        );
+    }
+
+    #[test]
     fn city_boss_cache_matches_existing_encounter_lookup_and_preserves_snapshots() {
         use sts_core::adapter_internals::content::encounters::try_target_city_act_two_boss;
 

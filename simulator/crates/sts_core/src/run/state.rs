@@ -1360,6 +1360,11 @@ pub struct RunState {
     pub act2_boss: Option<String>,
     #[serde(default, skip_serializing_if = "Act3Boss::is_default")]
     pub act3_boss: Act3Boss,
+    /// Pending second Act 3 boss on A20 (when all three Beyond bosses are seen).
+    /// Hidden from `sts_env` fair observations until Boss #1 `PROCEED` swaps it
+    /// into `act3_boss`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act3_second_boss: Option<Act3Boss>,
     #[serde(default)]
     pub shop_remove_count: u32,
     #[serde(default)]
@@ -3209,6 +3214,7 @@ impl RunState {
             emerald_key_reward_available: false,
             act1_boss: Act1Boss::default(),
             act3_boss: Act3Boss::default(),
+            act3_second_boss: None,
             shop_remove_count: 0,
             act1_event_list: Vec::new(),
             act1_shrine_list: Vec::new(),
@@ -3338,6 +3344,7 @@ impl RunState {
             emerald_key_reward_available: false,
             act1_boss: Act1Boss::default(),
             act3_boss: Act3Boss::default(),
+            act3_second_boss: None,
             shop_remove_count: 0,
             act1_event_list: Vec::new(),
             act1_shrine_list: Vec::new(),
@@ -3436,10 +3443,17 @@ impl RunState {
         run.act2_boss = Some(crate::content::encounters::try_target_city_act_two_boss(
             seed as i64,
         )?);
-        run.act3_boss = crate::content::encounters::target_beyond_act_three_boss_kind_with_unlocks(
-            seed as i64,
-            boss_unlocks,
-        )?;
+        let (act3_boss, act3_second_boss) =
+            crate::content::encounters::target_beyond_act_three_bosses_with_unlocks(
+                seed as i64,
+                boss_unlocks,
+            )?;
+        run.act3_boss = act3_boss;
+        run.act3_second_boss = if ascension >= 20 {
+            act3_second_boss
+        } else {
+            None
+        };
         run.relics = vec![Relic::BurningBlood];
         run.phase = RunPhase::Event;
         run.event = Some(super::event::neow_talk_screen());
