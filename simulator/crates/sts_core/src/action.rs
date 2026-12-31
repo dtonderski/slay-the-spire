@@ -750,6 +750,15 @@ pub enum InternalAction {
         source_card_id: CardId,
         purpose: ExhaustSelectPurpose,
     },
+    /// Settle a source card parked in `limbo` by a non-modal exhaust-select
+    /// shortcut (`Exhume`, `True Grit+`, `Recycle`) at its vanilla
+    /// `UseCardAction` slot — after `onUseCard` follow-ups (`Hex`, `Ink Bottle`)
+    /// and before `onAfterUseCard` (`Beat of Death`) and later card-queue
+    /// boundaries.
+    SettleStagedSourceCard {
+        card_id: CardId,
+        force_exhaust: bool,
+    },
     /// Private UseCardAction boundary in a Foreign Influence continuation.
     SettleForeignInfluenceSource,
     OpenForeignInfluenceCardReward {

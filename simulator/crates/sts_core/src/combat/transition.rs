@@ -321,6 +321,7 @@ fn is_post_lethal_cancelled_action(action: &InternalAction) -> bool {
             | InternalAction::DrawCardsWhilePlayedCardIsInLimbo { .. }
             | InternalAction::DrawCardsWhilePlayedCardIsInLimboWithoutEvolve { .. }
             | InternalAction::DrawCardsFromInkBottle { .. }
+            | InternalAction::UnceasingTopDraw
             | InternalAction::ResolveExpertise { .. }
             | InternalAction::RandomizeHandCostsForSneckoOil
             | InternalAction::GainEnergy { .. }
@@ -643,6 +644,36 @@ fn process_internal_queue_owned(
             }
             continue;
         }
+        if matches!(internal_action, InternalAction::AwaitExhaustSelect { .. })
+            && !follow_ups.is_empty()
+        {
+            // Non-modal Exhume / True Grit+ / Recycle shortcuts finish their
+            // card action before older onUseCard follow-ups (Hex, Ink Bottle),
+            // while UseCardAction source settlement and selected-card addToBot
+            // exhaust callbacks drain after those older onUseCard actions and
+            // before onAfterUseCard Beat of Death or any later card-queue
+            // boundary / forced end-turn settlement.
+            let index = queue
+                .iter()
+                .position(|action| {
+                    matches!(
+                        action,
+                        InternalAction::DealThornsDamageToPlayer { .. }
+                            | InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
+                            | InternalAction::SkipCopiedCardEffectsIfCombatDone
+                            | InternalAction::PlayCardCopy { .. }
+                            | InternalAction::EndCopiedCardEffects
+                            | InternalAction::ResolveTopDrawCard { .. }
+                            | InternalAction::EndPlayTopCardResolution { .. }
+                            | InternalAction::SettleForcedEndTurn
+                    )
+                })
+                .unwrap_or(queue.len());
+            for (offset, action) in follow_ups.into_iter().enumerate() {
+                queue.insert(index + offset, action);
+            }
+            continue;
+        }
         if matches!(internal_action, InternalAction::DealPreparedDamage { .. }) {
             if let Some(index) = queue.iter().position(|action| {
                 matches!(
@@ -727,9 +758,13 @@ fn process_internal_queue_owned(
                 // The target's onExhaust callbacks are addToBot actions on the
                 // original UseCardAction. A Double Tap/Necronomicon copy is a
                 // later card-use boundary, so these callbacks must drain before
-                // the copy-skip window; otherwise a lethal original skips its
-                // own Feel No Pain / Dead Branch / Dark Embrace callbacks.
-                if let Some(index) = queue.iter().position(is_copied_card_boundary) {
+                // the copy-skip window; and Unceasing Top only draws once the
+                // action queue is otherwise empty (after Dead Branch / Dark
+                // Embrace have had a chance to refill the hand).
+                if let Some(index) = queue.iter().position(|action| {
+                    is_copied_card_boundary(action)
+                        || matches!(action, InternalAction::UnceasingTopDraw)
+                }) {
                     queue.insert(index, follow_up);
                 } else {
                     push_follow_up(&mut queue, follow_up, whirlwind_in_use);
@@ -1206,6 +1241,17 @@ fn push_follow_up(
             .rposition(|action| matches!(action, InternalAction::MoveCard { .. }))
         {
             queue.insert(index, follow_up);
+            return;
+        }
+        // Deferred exhaust-select cards (Exhume, True Grit+, Recycle) have no
+        // MoveCard in their queue; keep Ink Bottle immediately after the
+        // card's AwaitExhaustSelect so it stays ahead of EndPlayTopCardResolution
+        // and any later card-queue boundary.
+        if let Some(index) = queue
+            .iter()
+            .position(|action| matches!(action, InternalAction::AwaitExhaustSelect { .. }))
+        {
+            queue.insert(index + 1, follow_up);
             return;
         }
     }
@@ -2250,7 +2296,13 @@ fn apply_internal_action_with_defer(
             player_actions::upgrade_all_combat_cards(state, excluded_card_id)
         }
         InternalAction::UnceasingTopDraw => {
-            if state.piles.hand.is_empty() {
+            if state.piles.hand.is_empty()
+                && state.player.hp > 0
+                && state
+                    .monsters
+                    .iter()
+                    .any(|monster| monster.alive || awakened_one_is_half_dead(monster))
+            {
                 player_draw_cards(state, crate::relic::UNCEASING_TOP_DRAW)?;
             }
             Ok(Vec::new())
@@ -2344,6 +2396,10 @@ fn apply_internal_action_with_defer(
             source_card_id,
             purpose,
         } => decision_actions::await_exhaust_select(state, source_card_id, purpose),
+        InternalAction::SettleStagedSourceCard {
+            card_id,
+            force_exhaust,
+        } => settle_staged_source_card(state, card_id, force_exhaust),
         InternalAction::OpenPotionCardReward { reward_kind } => {
             decision_actions::open_potion_card_reward(state, reward_kind)
         }
@@ -7280,6 +7336,69 @@ fn confirm_true_grit_select(
     Ok(dead_branch_count)
 }
 
+fn settle_staged_source_card(
+    state: &mut CombatState,
+    card_id: CardId,
+    force_exhaust: bool,
+) -> SimResult<Vec<InternalAction>> {
+    let limbo_index = state
+        .piles
+        .limbo
+        .iter()
+        .position(|card| card.id == card_id)
+        .ok_or(SimError::UnknownCard(card_id))?;
+    let card = state.piles.limbo.remove(limbo_index);
+    let definition =
+        get_card_definition(card.content_id).ok_or(SimError::UnknownContent(card.content_id))?;
+    state
+        .defer_strange_spoon_until_source_move
+        .retain(|pending| *pending != card_id);
+    let destination = if force_exhaust {
+        forced_source_card_destination(state, definition)
+    } else {
+        delayed_source_card_destination(state, definition)
+    };
+    let mut follow_ups = Vec::new();
+    match destination {
+        CardPile::ExhaustPile => {
+            state.piles.exhaust_pile.push(card);
+            follow_ups.push(InternalAction::CardExhausted { card_id });
+        }
+        CardPile::DiscardPile => state.piles.discard_pile.push(card),
+        CardPile::Hand => state.piles.hand.push(card),
+        CardPile::DrawPile => state.piles.push_draw_top(card),
+    }
+    if state.piles.hand.is_empty()
+        && state
+            .player
+            .authority
+            .relics
+            .contains(&crate::relic::Relic::UnceasingTop)
+    {
+        follow_ups.push(InternalAction::UnceasingTopDraw);
+    }
+    Ok(follow_ups)
+}
+
+fn recycle_energy_gain(state: &CombatState, target_card: &CardInstance) -> SimResult<i32> {
+    // RecycleAction.update queues current energy for costForTurn == -1,
+    // positive costForTurn otherwise, and nothing for unplayable/zero costs.
+    // Capture before exhaust callbacks, which may themselves alter energy.
+    Ok(match effective_card_cost(target_card)? {
+        -1 => state.player.energy,
+        // CorruptionPower.onCardDraw sets nonnegative Skill costForTurn to
+        // zero. AbstractCard.setCostForTurn leaves X/unplayable sentinels alone.
+        cost if cost > 0
+            && state.player.powers.corruption > 0
+            && get_card_definition(target_card.content_id)
+                .is_some_and(|definition| definition.card_type == CardType::Skill) =>
+        {
+            0
+        }
+        cost => cost.max(0),
+    })
+}
+
 fn confirm_recycle_select(
     state: &mut CombatState,
     exhaust_select: crate::combat::ExhaustSelectState,
@@ -7293,22 +7412,7 @@ fn confirm_recycle_select(
         return Err(SimError::IllegalAction("exhaust select index out of range"));
     }
     let target_card = state.piles.hand.remove(target_index);
-    // RecycleAction.update queues current energy for costForTurn == -1,
-    // positive costForTurn otherwise, and nothing for unplayable/zero costs.
-    // Capture before exhaust callbacks, which may themselves alter energy.
-    let energy_gain = match effective_card_cost(&target_card)? {
-        -1 => state.player.energy,
-        // CorruptionPower.onCardDraw sets nonnegative Skill costForTurn to
-        // zero. AbstractCard.setCostForTurn leaves X/unplayable sentinels alone.
-        cost if cost > 0
-            && state.player.powers.corruption > 0
-            && get_card_definition(target_card.content_id)
-                .is_some_and(|definition| definition.card_type == CardType::Skill) =>
-        {
-            0
-        }
-        cost => cost.max(0),
-    };
+    let energy_gain = recycle_energy_gain(state, &target_card)?;
     state.piles.exhaust_pile.push(target_card);
     // Settle Dead Branch here for both automatic and selected Recycle. Report
     // its count so the run-level selection fallback cannot generate it twice.
@@ -18903,5 +19007,417 @@ mod tests {
             "Feel No Pain block from both exhausted cards still resolves"
         );
         state.validate().expect("combat state remains valid");
+    }
+
+    #[test]
+    fn singleton_exhume_with_hex_and_dead_branch_runs_hex_before_source_exhaust() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.hex = 1;
+        state.player.authority.relics.push(Relic::DeadBranch);
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), EXHUME_ID)];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            CardInstance::new(CardId::new(4), BASH_ID),
+        ];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile = vec![CardInstance::new(CardId::new(5), DAZED_ID)];
+
+        // Expected cardRandomRng consumption:
+        // 1) Hex MakeTempCardInDrawPileAction(Dazed) inserts into 3-card draw pile: random_int(2)
+        // 2) UseCardAction(Exhume) exhausts Exhume -> Dead Branch picks from combat pool
+        let mut expected_rng = state.rng.card_random_rng.clone();
+        let expected_dazed_index = expected_rng.random_int(2) as usize;
+        let pool = dead_branch_card_pool();
+        let expected_branch_card = pool[expected_rng.random_int((pool.len() - 1) as i32) as usize];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("singleton Exhume with Hex and Dead Branch");
+
+        assert!(next.decision.is_none());
+        assert!(next.piles.limbo.is_empty());
+        assert_eq!(
+            next.piles.draw_pile[expected_dazed_index].content_id,
+            DAZED_ID
+        );
+        assert_eq!(
+            next.piles
+                .hand
+                .iter()
+                .map(|c| c.content_id)
+                .collect::<Vec<_>>(),
+            vec![DAZED_ID, expected_branch_card]
+        );
+        assert_eq!(
+            next.piles
+                .exhaust_pile
+                .iter()
+                .map(|c| c.content_id)
+                .collect::<Vec<_>>(),
+            vec![EXHUME_ID]
+        );
+        assert_eq!(next.rng.card_random_rng, expected_rng);
+    }
+
+    #[test]
+    fn empty_hand_true_grit_plus_with_ink_bottle_draws_before_source_discard() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.authority.relics.push(Relic::InkBottle);
+        state.ink_bottle_cards_played = 9;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), TRUE_GRIT_PLUS_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(2), IRON_WAVE_ID),
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+        ];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("empty-hand True Grit+ with Ink Bottle at 9");
+
+        assert!(next.decision.is_none());
+        assert!(next.piles.limbo.is_empty());
+        assert_eq!(next.ink_bottle_cards_played, 0);
+        // Ink Bottle must shuffle only the pre-settlement discard pile
+        // (Iron Wave + Strike), leaving True Grit+ as the sole discard card.
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(1)]
+        );
+        assert_eq!(next.piles.hand.len(), 1);
+        assert_eq!(next.piles.draw_pile.len(), 1);
+        assert_ne!(next.piles.hand[0].id, CardId::new(1));
+        assert_ne!(next.piles.draw_pile[0].id, CardId::new(1));
+    }
+
+    #[test]
+    fn singleton_true_grit_plus_with_ink_bottle_and_corruption_orders_callbacks() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.corruption = 1;
+        state.player.powers.dark_embrace = 1;
+        state.player.authority.relics.push(Relic::InkBottle);
+        state.player.authority.relics.push(Relic::DeadBranch);
+        state.ink_bottle_cards_played = 9;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), TRUE_GRIT_PLUS_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+        ];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            CardInstance::new(CardId::new(4), BASH_ID),
+            CardInstance::new(CardId::new(5), POMMEL_STRIKE_ID),
+        ];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let mut expected_rng = state.rng.card_random_rng.clone();
+        let pool = dead_branch_card_pool();
+        let first_branch = pool[expected_rng.random_int((pool.len() - 1) as i32) as usize];
+        let second_branch = pool[expected_rng.random_int((pool.len() - 1) as i32) as usize];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("singleton True Grit+ with Ink Bottle, Corruption, Dead Branch, Dark Embrace");
+
+        assert!(next.decision.is_none());
+        assert!(next.piles.limbo.is_empty());
+        // Order: Ink Bottle draws Pommel Strike, then UseCardAction exhausts
+        // True Grit+, then target Strike's Dead Branch + Dark Embrace (Bash),
+        // then True Grit+'s Dead Branch + Dark Embrace (Defend).
+        assert_eq!(
+            next.piles
+                .hand
+                .iter()
+                .map(|c| c.content_id)
+                .collect::<Vec<_>>(),
+            vec![
+                POMMEL_STRIKE_ID,
+                first_branch,
+                BASH_ID,
+                second_branch,
+                DEFEND_R_ID,
+            ]
+        );
+        assert_eq!(
+            next.piles
+                .exhaust_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(2), CardId::new(1)]
+        );
+    }
+
+    #[test]
+    fn singleton_recycle_with_ink_bottle_gains_energy_then_draws_before_source_discard() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.player.authority.relics.push(Relic::InkBottle);
+        state.ink_bottle_cards_played = 9;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), crate::content::cards::RECYCLE_ANY_COLOR_ID),
+            CardInstance::new(CardId::new(2), BASH_ID),
+        ];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile = vec![CardInstance::new(CardId::new(3), STRIKE_R_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("singleton Recycle with Ink Bottle at 9");
+
+        assert!(next.decision.is_none());
+        assert!(next.piles.limbo.is_empty());
+        // Spend 1 for Recycle, gain 2 from exhausting Bash -> 3 energy.
+        assert_eq!(next.player.energy, 3);
+        // Ink Bottle drew Strike before Recycle settled into discard.
+        assert_eq!(
+            next.piles.hand.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![CardId::new(3)]
+        );
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(1)]
+        );
+        assert_eq!(
+            next.piles
+                .exhaust_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(2)]
+        );
+    }
+
+    #[test]
+    fn singleton_recycle_feel_no_pain_blocks_beat_of_death() {
+        let mut state = CombatState::initial_fixture();
+        state.player.hp = 50;
+        state.player.block = 0;
+        state.player.energy = 2;
+        state.player.powers.feel_no_pain = 4;
+        state.monsters[0].content_id = crate::content::monsters::CORRUPT_HEART_ID;
+        state.monsters[0].powers.beat_of_death = 2;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), crate::content::cards::RECYCLE_ANY_COLOR_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+        ];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("singleton Recycle with Feel No Pain vs Beat of Death");
+
+        // Target Strike's Feel No Pain (+4 block) resolves ahead of
+        // onAfterUseCard Beat of Death (2 dmg), leaving 2 block and full HP.
+        assert_eq!(next.player.hp, 50);
+        assert_eq!(next.player.block, 2);
+    }
+
+    #[test]
+    fn empty_exhume_lethal_charons_ashes_does_not_trigger_unceasing_top() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.authority.relics.push(Relic::UnceasingTop);
+        state.player.authority.relics.push(Relic::CharonsAshes);
+        state.monsters[0].hp = 3;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), EXHUME_ID)];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(2), STRIKE_R_ID)];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("empty Exhume with lethal Charon's Ashes and Unceasing Top");
+
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert!(next.piles.hand.is_empty());
+        assert_eq!(
+            next.piles
+                .draw_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(2)]
+        );
+    }
+
+    #[test]
+    fn empty_exhume_with_unceasing_top_and_dead_branch_does_not_double_refill() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.authority.relics.push(Relic::UnceasingTop);
+        state.player.authority.relics.push(Relic::DeadBranch);
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), EXHUME_ID)];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(2), STRIKE_R_ID)];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("empty Exhume with Unceasing Top and Dead Branch");
+
+        // Dead Branch puts its generated card into hand before UnceasingTopDraw
+        // runs, so Unceasing Top sees a non-empty hand and must not draw Strike.
+        assert_eq!(next.piles.hand.len(), 1);
+        assert_ne!(next.piles.hand[0].id, CardId::new(2));
+        assert_eq!(
+            next.piles
+                .draw_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(2)]
+        );
+    }
+
+    #[test]
+    fn singleton_true_grit_plus_with_necronomicurse_and_ink_bottle_keeps_bot_order() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.authority.relics.push(Relic::InkBottle);
+        state.player.authority.relics.push(Relic::DeadBranch);
+        state.ink_bottle_cards_played = 9;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), TRUE_GRIT_PLUS_ID),
+            CardInstance::new(CardId::new(2), NECRONOMICURSE_ID),
+        ];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(3), STRIKE_R_ID)];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let mut expected_rng = state.rng.card_random_rng.clone();
+        let pool = dead_branch_card_pool();
+        let expected_branch_card = pool[expected_rng.random_int((pool.len() - 1) as i32) as usize];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("singleton True Grit+ exhausting Necronomicurse with Ink Bottle and Dead Branch");
+
+        // Order: Ink Bottle draw (Strike) -> Dead Branch -> Necronomicurse replacement.
+        assert_eq!(
+            next.piles
+                .hand
+                .iter()
+                .map(|c| c.content_id)
+                .collect::<Vec<_>>(),
+            vec![STRIKE_R_ID, expected_branch_card, NECRONOMICURSE_ID]
+        );
+    }
+
+    #[test]
+    fn havoc_non_modal_true_grit_plus_clears_deferred_strange_spoon_tracking() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.authority.relics.push(Relic::StrangeSpoon);
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HAVOC_ID)];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(2), TRUE_GRIT_PLUS_ID)];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Havoc top-playing empty-hand True Grit+ with Strange Spoon");
+
+        assert!(
+            next.defer_strange_spoon_until_source_move.is_empty(),
+            "settled source card must be removed from defer_strange_spoon_until_source_move"
+        );
+        assert!(next.piles.limbo.is_empty());
+    }
+
+    #[test]
+    fn mayhem_empty_true_grit_plus_with_ink_bottle_draws_before_source_discard() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.authority.relics.push(Relic::InkBottle);
+        state.ink_bottle_cards_played = 9;
+        state.piles.hand.clear();
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(1), TRUE_GRIT_PLUS_ID)];
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+
+        let transition = process_internal_queue(
+            &state,
+            VecDeque::from([InternalAction::PlayTopDrawCard {
+                target: None,
+                exhaust_played_card: false,
+                random_living_target: false,
+            }]),
+        )
+        .expect("Mayhem top-playing empty-hand True Grit+ with Ink Bottle at 9");
+        let next = transition.state;
+
+        // Ink Bottle must shuffle only Strike + Defend before True Grit+
+        // settles into discard.
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(1)]
+        );
+        assert_eq!(next.piles.hand.len(), 1);
+        assert_ne!(next.piles.hand[0].id, CardId::new(1));
     }
 }
