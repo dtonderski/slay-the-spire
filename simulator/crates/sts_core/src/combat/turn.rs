@@ -19,8 +19,8 @@ use crate::{
             exhaust_unplayed_ethereal_cards, resolve_end_of_turn_autoplay_with_queued,
         },
         piles::{
-            add_cards_to_discard, add_cards_to_draw_random_spot, add_upgraded_burns_to_discard,
-            upgrade_burns_and_add_upgraded_to_discard,
+            add_cards_to_discard, add_cards_to_draw_random_spot, add_cards_to_draw_top,
+            add_upgraded_burns_to_discard, upgrade_burns_and_add_upgraded_to_discard,
         },
         transition::resolve_deferred_draw_follow_ups,
     },
@@ -1602,7 +1602,15 @@ fn execute_generic_monster_intent(
     let deferred_burn_to_discard = match intent {
         crate::MonsterIntent::AddBurnToDiscard { count, .. } => count,
         crate::MonsterIntent::AttackMultipleApplyPlayerWeak { .. }
-            if state.monsters[index].content_id == SPIRE_SPEAR_ID =>
+            if state.monsters[index].content_id == SPIRE_SPEAR_ID && ascension < 18 =>
+        {
+            2
+        }
+        _ => 0,
+    };
+    let deferred_burn_to_draw_top = match intent {
+        crate::MonsterIntent::AttackMultipleApplyPlayerWeak { .. }
+            if state.monsters[index].content_id == SPIRE_SPEAR_ID && ascension >= 18 =>
         {
             2
         }
@@ -1625,8 +1633,10 @@ fn execute_generic_monster_intent(
         }
         _ => 0,
     };
-    let piles_before_post_damage_effects =
-        (deferred_burn_to_discard > 0 || deferred_upgrade_burns > 0).then(|| state.piles.clone());
+    let piles_before_post_damage_effects = (deferred_burn_to_discard > 0
+        || deferred_burn_to_draw_top > 0
+        || deferred_upgrade_burns > 0)
+        .then(|| state.piles.clone());
     let allocated_card_id_through = state.max_authoritative_card_instance_id();
     let player_can_revive = player_can_revive_after_monster_hit(state);
     // Same-frame Time Warp queues DamageInfo before the +2 Strength action.
@@ -1733,6 +1743,7 @@ fn execute_generic_monster_intent(
         || burn_to_discard_and_draw > 0
         || weak > 0
         || deferred_burn_to_discard > 0
+        || deferred_burn_to_draw_top > 0
         || deferred_upgrade_burns > 0
     {
         let total_player_thorns =
@@ -1772,6 +1783,7 @@ fn execute_generic_monster_intent(
             burn_to_discard_and_draw,
             weak,
             deferred_burn_to_discard,
+            deferred_burn_to_draw_top,
             deferred_burn_is_upgraded,
             deferred_upgrade_burns,
             Some(index),
@@ -2199,6 +2211,7 @@ fn execute_spawning_or_targeted_special_intent(
                 0,
                 0,
                 0,
+                0,
                 false,
                 0,
                 Some(index),
@@ -2570,6 +2583,7 @@ fn apply_monster_pending_effects(
     burn_to_discard_and_draw: i32,
     weak: i32,
     burn_to_discard: i32,
+    burn_to_draw_top: i32,
     burn_to_discard_upgraded: bool,
     upgrade_burns: i32,
     attacker_index: Option<usize>,
@@ -2659,7 +2673,7 @@ fn apply_monster_pending_effects(
                 HpLossDrawPolicy::Immediate,
                 PlayerDamageType::Thorns,
             )?
-        } else if burn_to_discard > 0 || burn_to_discard_and_draw > 0 {
+        } else if burn_to_discard > 0 || burn_to_draw_top > 0 || burn_to_discard_and_draw > 0 {
             deal_damage_to_player_with_draw_policy(state, damage, HpLossDrawPolicy::DeferDraws)?
         } else {
             deal_damage_to_player(state, damage)?
@@ -2735,6 +2749,15 @@ fn apply_monster_pending_effects(
                 allocated_card_id_through,
             )?;
         }
+    }
+    if burn_to_draw_top > 0 {
+        let allocated_card_id_through = state.max_authoritative_card_instance_id();
+        add_cards_to_draw_top(
+            &mut state.piles,
+            BURN_ID,
+            burn_to_draw_top,
+            allocated_card_id_through,
+        )?;
     }
     if upgrade_burns > 0 {
         let allocated_card_id_through = state.max_authoritative_card_instance_id();
@@ -4300,6 +4323,7 @@ mod tests {
                 false,
                 0,
                 1,
+                0,
                 0,
                 false,
                 0,
@@ -6315,6 +6339,7 @@ mod tests {
             0,
             0,
             0,
+            0,
             false,
             0,
             None,
@@ -6355,6 +6380,7 @@ mod tests {
             0,
             0,
             false,
+            0,
             0,
             0,
             0,
@@ -6399,6 +6425,7 @@ mod tests {
             0,
             0,
             false,
+            0,
             0,
             0,
             0,
@@ -6457,6 +6484,7 @@ mod tests {
             0,
             0,
             0,
+            0,
             false,
             0,
             Some(0),
@@ -6503,6 +6531,7 @@ mod tests {
             0,
             3,
             false,
+            0,
             0,
             0,
             0,
@@ -8811,5 +8840,96 @@ mod tests {
         assert_eq!(next_fatal.phase, CombatPhase::Lost);
         assert_eq!(next_fatal.player.hp, 0);
         assert!(!next_fatal.lizard_tail_used);
+    }
+
+    #[test]
+    fn spire_spear_burn_strike_goes_to_discard_on_a17_and_draw_top_on_a18() {
+        let spear_intent = crate::MonsterIntent::AttackMultipleApplyPlayerWeak {
+            damage: 6,
+            hits: 2,
+            weak: 0,
+        };
+        let make_state = |ascension: u8, player_hp: i32| {
+            let mut state = CombatState::initial_fixture();
+            state.ascension = ascension;
+            state.player.hp = player_hp;
+            state.player.max_hp = 80;
+            state.player.block = 0;
+            let mut spear = crate::content::monsters::monster_state_for_ascension(
+                &crate::content::monsters::SPIRE_SPEAR_A0,
+                MonsterId::new(1),
+                ascension,
+            );
+            spear.intent = spear_intent;
+            state.monsters = vec![spear];
+            state.piles.hand.clear();
+            state.piles.discard_pile.clear();
+            state.piles.draw_pile = vec![
+                CardInstance::new(CardId::new(1), WOUND_ID),
+                CardInstance::new(CardId::new(2), WOUND_ID),
+                CardInstance::new(CardId::new(3), WOUND_ID),
+                CardInstance::new(CardId::new(4), WOUND_ID),
+                CardInstance::new(CardId::new(5), WOUND_ID),
+                CardInstance::new(CardId::new(6), WOUND_ID),
+            ];
+            state
+        };
+
+        let a17 = end_player_turn(&make_state(17, 50)).expect("A17 Spear Burn Strike resolves");
+        assert_eq!(
+            a17.piles
+                .discard_pile
+                .iter()
+                .filter(|card| card.content_id == BURN_ID)
+                .count(),
+            2,
+            "A17 Spire Spear adds 2 Burns to discard"
+        );
+        assert_eq!(
+            a17.piles
+                .hand
+                .iter()
+                .chain(a17.piles.draw_pile.iter())
+                .filter(|card| card.content_id == BURN_ID)
+                .count(),
+            0,
+            "A17 Spire Spear must not put Burns on top of draw pile"
+        );
+
+        let a18 = end_player_turn(&make_state(18, 50)).expect("A18 Spear Burn Strike resolves");
+        assert_eq!(
+            a18.piles
+                .discard_pile
+                .iter()
+                .filter(|card| card.content_id == BURN_ID)
+                .count(),
+            0,
+            "A18 Spire Spear must not put Burns in discard"
+        );
+        assert_eq!(
+            a18.piles
+                .hand
+                .iter()
+                .filter(|card| card.content_id == BURN_ID)
+                .count(),
+            2,
+            "A18 Spire Spear puts 2 Burns on top of draw pile, drawn first next turn"
+        );
+
+        let a18_lethal =
+            end_player_turn(&make_state(18, 10)).expect("lethal A18 Spear Burn Strike resolves");
+        assert_eq!(a18_lethal.phase, CombatPhase::Lost);
+        assert_eq!(
+            a18_lethal
+                .piles
+                .draw_pile
+                .iter()
+                .chain(a18_lethal.piles.discard_pile.iter())
+                .chain(a18_lethal.piles.hand.iter())
+                .filter(|card| card.content_id == BURN_ID)
+                .count(),
+            0,
+            "lethal A18 Spire Spear Burn Strike must not add Burns"
+        );
     }
 }

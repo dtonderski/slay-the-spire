@@ -275,6 +275,41 @@ pub(crate) fn pop_mayhem_play_top_cards(
     Ok(resolves)
 }
 
+pub(crate) fn update_surrounded_facing_for_target(state: &mut CombatState, target: MonsterId) {
+    let shield_alive = state.monsters.iter().any(|monster| {
+        monster.alive && monster.content_id == crate::content::monsters::SPIRE_SHIELD_ID
+    });
+    let spear_alive = state.monsters.iter().any(|monster| {
+        monster.alive && monster.content_id == crate::content::monsters::SPIRE_SPEAR_ID
+    });
+    if !(shield_alive && spear_alive) {
+        return;
+    }
+    let targets_surrounding_elite = state.monsters.iter().any(|monster| {
+        monster.alive
+            && monster.id == target
+            && matches!(
+                monster.content_id,
+                crate::content::monsters::SPIRE_SHIELD_ID
+                    | crate::content::monsters::SPIRE_SPEAR_ID
+            )
+    });
+    if !targets_surrounding_elite {
+        return;
+    }
+    for monster in &mut state.monsters {
+        if monster.alive
+            && matches!(
+                monster.content_id,
+                crate::content::monsters::SPIRE_SHIELD_ID
+                    | crate::content::monsters::SPIRE_SPEAR_ID
+            )
+        {
+            monster.back_attack = monster.id != target;
+        }
+    }
+}
+
 fn apply_play_card(
     mut prepared: CombatState,
     card_id: CardId,
@@ -286,6 +321,11 @@ fn apply_play_card(
     // Havoc / Mayhem / Distilled Chaos still set the marker on nested PlayTop
     // and must keep it if that PlayTop opens a select.
     prepared.play_top_force_exhaust_active = false;
+    if let Some(target_id) = target {
+        // AbstractPlayer.playCard updates flipHorizontal for Surrounded before
+        // queueing the card's effects; AoE / non-targeted cards do not flip.
+        update_surrounded_facing_for_target(&mut prepared, target_id);
+    }
     let queue = card_effects::play_card_queue_in_place(&mut prepared, card_id, target)?;
     // STS AbstractPlayer.cardInUse: while this card resolves (including Pain
     // LoseHP queued from triggerOnOtherCardPlayed), tookDamage must not see it.
@@ -9290,6 +9330,99 @@ mod tests {
         state.monsters[1].alive = false;
         apply_monster_death_hooks(&mut state, spear_id).expect("Spear death hooks resolve");
         assert!(state.monsters.iter().all(|monster| !monster.back_attack));
+    }
+
+    #[test]
+    fn surrounded_facing_flips_on_targeted_cards_not_aoe_or_self_and_scales_back_attack() {
+        let shield_id = MonsterId::new(1);
+        let spear_id = MonsterId::new(2);
+        let mut shield = monster_state(&SPIRE_SHIELD_A0, shield_id);
+        let mut spear = monster_state(&SPIRE_SPEAR_A0, spear_id);
+        shield.hp = 100;
+        spear.hp = 100;
+        shield.intent = crate::MonsterIntent::Attack { damage: 10 };
+        spear.intent = crate::MonsterIntent::Attack { damage: 10 };
+
+        let mut state = CombatState::initial_fixture();
+        state.player.hp = 80;
+        state.player.max_hp = 80;
+        state.player.energy = 10;
+        state.player.block = 0;
+        state.monsters = vec![shield, spear];
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), STRIKE_R_ID),
+            CardInstance::new(CardId::new(2), SPOT_WEAKNESS_ID),
+            CardInstance::new(CardId::new(3), crate::content::cards::CLEAVE_ID),
+            CardInstance::new(CardId::new(4), DEFEND_R_ID),
+        ];
+
+        assert!(state.monsters[0].back_attack);
+        assert!(!state.monsters[1].back_attack);
+
+        // Non-targeted Skill (Defend) and AoE Attack (Cleave) do not flip facing.
+        let after_defend = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(4),
+                target: None,
+            },
+        )
+        .expect("Defend plays");
+        assert!(after_defend.monsters[0].back_attack);
+        assert!(!after_defend.monsters[1].back_attack);
+
+        let after_cleave = apply_combat_action(
+            &after_defend,
+            CombatAction::PlayCard {
+                card_id: CardId::new(3),
+                target: None,
+            },
+        )
+        .expect("Cleave plays");
+        assert!(after_cleave.monsters[0].back_attack);
+        assert!(!after_cleave.monsters[1].back_attack);
+
+        // Targeted Attack (Strike) on Shield flips BackAttack onto Spear.
+        let after_strike_shield = apply_combat_action(
+            &after_cleave,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(shield_id),
+            },
+        )
+        .expect("Strike on Shield plays");
+        assert!(!after_strike_shield.monsters[0].back_attack);
+        assert!(after_strike_shield.monsters[1].back_attack);
+
+        // Targeted Skill (Spot Weakness) on Spear flips BackAttack back to Shield.
+        let after_spot_spear = apply_combat_action(
+            &after_strike_shield,
+            CombatAction::PlayCard {
+                card_id: CardId::new(2),
+                target: Some(spear_id),
+            },
+        )
+        .expect("Spot Weakness on Spear plays");
+        assert!(after_spot_spear.monsters[0].back_attack);
+        assert!(!after_spot_spear.monsters[1].back_attack);
+
+        // Facing Spear gives Shield 1.5x BackAttack (15 dmg) and Spear 1.0x (10 dmg).
+        let mut dmg_check = after_spot_spear;
+        dmg_check.player.block = 0;
+        dmg_check.player.hp = 80;
+        let after_turn_facing_spear =
+            crate::combat::turn::end_player_turn(&dmg_check).expect("enemy turn resolves");
+        assert_eq!(80 - after_turn_facing_spear.player.hp, 25);
+
+        // Flip to Shield before enemy turn: Shield deals 10, Spear deals 15 (still 25 total);
+        // verify individual damage by zeroing Shield's intent.
+        let mut spear_only = after_strike_shield;
+        spear_only.monsters[0].intent = crate::MonsterIntent::Block { block: 0 };
+        spear_only.player.block = 0;
+        spear_only.player.hp = 80;
+        let after_turn_spear_back =
+            crate::combat::turn::end_player_turn(&spear_only).expect("Spear back attack resolves");
+        assert_eq!(80 - after_turn_spear_back.player.hp, 15);
     }
 
     #[test]
