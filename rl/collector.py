@@ -4,7 +4,9 @@ import hashlib
 import importlib
 import math
 import random
+import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -689,17 +691,62 @@ def _episode_from_rust(d: dict[str, Any]) -> EpisodeResult:
 class RustRolloutCollector:
     """Native Rust rollout pool + fair combat/macro encoders feeding centralized GPU/CPU inference."""
 
-    def __init__(self, num_threads: int | None = None) -> None:
+    def __init__(
+        self,
+        num_threads: int | None = None,
+        *,
+        batch_timeout_s: float = 180.0,
+        hang_dump_dir: Path | None = None,
+    ) -> None:
         mod = _load_sts_rollout()
         if mod is None:
             raise RuntimeError(
                 "Native `_sts_rollout` extension is not built. Run `uv sync --project rl` "
-                "or `cargo build --release -p sts_rollout --features extension-module`."
+                "(or pass `--collect-workers 0` to use the pure-Python reference collector)."
             )
         if num_threads is not None and num_threads < 1:
             raise ValueError("num_threads must be >= 1")
+        if batch_timeout_s <= 0.0:
+            raise ValueError("batch_timeout_s must be > 0")
         self._pool: Any = mod.RolloutPool(num_threads)
         self.num_threads: int = int(self._pool.num_threads)
+        self.batch_timeout_s: float = float(batch_timeout_s)
+        self.hang_dump_dir: Path | None = hang_dump_dir
+
+    def _timeout_result(
+        self,
+        seeds: list[str],
+        policy_seeds: list[int],
+        combat_actor: CombatActor,
+        macro_actor: MacroActor,
+        *,
+        objective: Objective,
+        greedy: bool,
+        max_actions: int,
+        env_master_seed: int,
+    ) -> CollectedBatch:
+        dump_note = ""
+        if self.hang_dump_dir is not None:
+            dump_path = self.hang_dump_dir / f"hang_repro_{int(time.time())}.pt"
+            torch.save(
+                {
+                    "combat_actor": combat_actor.state_dict(),
+                    "macro_actor": macro_actor.state_dict(),
+                    "seeds": seeds,
+                    "policy_seeds": policy_seeds,
+                    "objective": objective,
+                    "greedy": greedy,
+                    "max_actions": max_actions,
+                    "env_master_seed": env_master_seed,
+                },
+                dump_path,
+            )
+            dump_note = f" (repro saved to {dump_path})"
+        msg = f"Rollout timed out after {self.batch_timeout_s:.1f}s{dump_note}"
+        print(f"[WARN watchdog] {msg}", flush=True)
+        return _empty_collected_batch(
+            [EpisodeResult(s, "error", [], None, 0, 0, 0, 0, BehaviorCounts(), error=msg) for s in seeds]
+        )
 
     @torch.no_grad()
     def collect(
@@ -725,29 +772,49 @@ class RustRolloutCollector:
         limit = (MAX_ACTIONS_HEART if objective == "heart" else MAX_ACTIONS_ACT1) if max_actions is None else max_actions
         combat_actor.eval()
         macro_actor.eval()
+        deadline = time.monotonic() + self.batch_timeout_s
 
-        self._pool.start_batch(
-            seeds,
-            [int(s) for s in policy_seeds],
-            objective=objective,
-            max_actions=limit,
-            env_master_seed=env_master_seed,
-            record_steps=record_steps,
-            greedy=greedy,
-        )
+        def remaining_ms() -> int:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError("Rollout batch deadline exceeded")
+            return max(1, int(rem * 1000.0))
 
-        while (wave := self._pool.next_wave()) is not None:
-            kind, bdict, u_bytes, _ep_indices = wave
-            if kind == "combat":
-                cb = CombatBatch.from_packed_buffers(bdict, device=device)
-                uniforms = None if greedy else np.frombuffer(u_bytes, dtype=np.float32).copy()
-                choices, lps = combat_actor.act(cb, greedy=greedy, uniforms=uniforms)
-                self._pool.step_wave(choices, lps, None)
-            else:
-                mb = MacroBatch.from_packed_buffers(bdict, device=device)
-                uniforms_m = None if greedy else np.frombuffer(u_bytes, dtype=np.float32).reshape(-1, 2).copy()
-                choices, lps, p_smiths = macro_actor.act(mb, greedy=greedy, uniforms=uniforms_m)
-                self._pool.step_wave(choices, lps, p_smiths)
+        try:
+            self._pool.start_batch(
+                seeds,
+                [int(s) for s in policy_seeds],
+                objective=objective,
+                max_actions=limit,
+                env_master_seed=env_master_seed,
+                record_steps=record_steps,
+                greedy=greedy,
+                timeout_ms=remaining_ms(),
+            )
+
+            while (wave := self._pool.next_wave(timeout_ms=remaining_ms())) is not None:
+                kind, bdict, u_bytes, _ep_indices = wave
+                if kind == "combat":
+                    cb = CombatBatch.from_packed_buffers(bdict, device=device)
+                    uniforms = None if greedy else np.frombuffer(u_bytes, dtype=np.float32).copy()
+                    choices, lps = combat_actor.act(cb, greedy=greedy, uniforms=uniforms)
+                    self._pool.step_wave(choices, lps, None, timeout_ms=remaining_ms())
+                else:
+                    mb = MacroBatch.from_packed_buffers(bdict, device=device)
+                    uniforms_m = None if greedy else np.frombuffer(u_bytes, dtype=np.float32).reshape(-1, 2).copy()
+                    choices, lps, p_smiths = macro_actor.act(mb, greedy=greedy, uniforms=uniforms_m)
+                    self._pool.step_wave(choices, lps, p_smiths, timeout_ms=remaining_ms())
+        except TimeoutError:
+            return self._timeout_result(
+                seeds,
+                policy_seeds,
+                combat_actor,
+                macro_actor,
+                objective=objective,
+                greedy=greedy,
+                max_actions=limit,
+                env_master_seed=env_master_seed,
+            )
 
         fin = self._pool.finish_batch()
         episodes = [_episode_from_rust(ep) for ep in fin["episodes"]]

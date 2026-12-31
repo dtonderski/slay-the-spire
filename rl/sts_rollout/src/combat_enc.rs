@@ -391,13 +391,24 @@ pub struct PackedCombatBatch {
     pub lens_total: Vec<i64>,
 }
 
+fn card_dedup_le_key(c: &CardEntry) -> [u8; (1 + CARD_STATE_DIM) * 8] {
+    // Match NumPy `np.unique` ordering on contiguous int64 rows viewed as `np.void` bytes.
+    let mut key = [0u8; (1 + CARD_STATE_DIM) * 8];
+    key[0..8].copy_from_slice(&c.id.to_le_bytes());
+    for (j, &v) in c.state_i64.iter().enumerate() {
+        let off = (j + 1) * 8;
+        key[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    key
+}
+
 fn dedup_pile_for_row(cards: &[CardEntry]) -> (Vec<(CardEntry, f32)>, bool) {
     if cards.len() <= 1 {
         return (cards.iter().map(|c| (c.clone(), 0.0f32)).collect(), false);
     }
-    let mut map: BTreeMap<(i64, [i64; CARD_STATE_DIM]), (usize, u32)> = BTreeMap::new();
+    let mut map: BTreeMap<[u8; (1 + CARD_STATE_DIM) * 8], (usize, u32)> = BTreeMap::new();
     for (idx, c) in cards.iter().enumerate() {
-        let key = (c.id, c.state_i64);
+        let key = card_dedup_le_key(c);
         map.entry(key).and_modify(|e| e.1 += 1).or_insert((idx, 1));
     }
     if map.len() == cards.len() {
@@ -428,13 +439,12 @@ pub fn pack_combat_rows(rows: &[&CombatRow]) -> PackedCombatBatch {
     let st_w = if has_stasis { max_e } else { 0 };
 
     // Optional duplicate pile folding (>64) matching combat_encoder.py
-    let mut folded_piles: Option<
-        Vec<(
-            Vec<(CardEntry, f32)>,
-            Vec<(CardEntry, f32)>,
-            Vec<(CardEntry, f32)>,
-        )>,
-    > = None;
+    type FoldedRowPiles = (
+        Vec<(CardEntry, f32)>,
+        Vec<(CardEntry, f32)>,
+        Vec<(CardEntry, f32)>,
+    );
+    let mut folded_piles: Option<Vec<FoldedRowPiles>> = None;
     let mut has_pile_dups = false;
     if raw_max_p > PILE_FOLD_MIN_LEN {
         let mut all_folded = Vec::with_capacity(b);
@@ -656,5 +666,86 @@ pub fn pack_combat_rows(rows: &[&CombatRow]) -> PackedCombatBatch {
         lens_po,
         lens_cand,
         lens_total,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_card(id: i64, cost: i64) -> CardEntry {
+        CardEntry {
+            id,
+            state_i64: [0, cost, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            state_f32: [
+                0.0,
+                cost as f32,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+        }
+    }
+
+    #[test]
+    fn dedup_pile_matches_le_byte_order_and_log_counts() {
+        // 256 (LE: 0x00, 0x01, ...) sorts BEFORE 1 (LE: 0x01, 0x00, ...) in NumPy void order
+        let cards = vec![mk_card(1, 1), mk_card(256, 1), mk_card(1, 1)];
+        let (out, had_dups) = dedup_pile_for_row(&cards);
+        assert!(had_dups);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0.id, 256);
+        assert!((out[0].1 - 0.0).abs() < 1e-6);
+        assert_eq!(out[1].0.id, 1);
+        assert!((out[1].1 - 2.0f32.ln()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pack_combat_rows_pads_stasis_to_max_enemy_width() {
+        let mut r_stasis = CombatRow {
+            p_vec: [0.0; PLAYER_FEATURE_DIM],
+            sel_kind: 0,
+            hand: vec![],
+            draw: vec![],
+            discard: vec![],
+            exhaust: vec![],
+            sel_cards: vec![],
+            sel_flags: vec![],
+            e_ids: vec![1, 2],
+            e_state: vec![[0.0; ENEMY_STATE_DIM]; 2],
+            stasis: vec![Some(mk_card(10, 1)), None],
+            has_stasis: true,
+            r_ids: vec![],
+            r_vals: vec![],
+            po_ids: vec![],
+            cand_kind: vec![1],
+            cand_slot: vec![0],
+            cand_target: vec![0],
+            cand_has_target: vec![0.0],
+            cand_valid: vec![1],
+            has_potion_act: false,
+        };
+        let r_wide = CombatRow {
+            e_ids: vec![1, 2, 3, 4],
+            e_state: vec![[0.0; ENEMY_STATE_DIM]; 4],
+            stasis: vec![None; 4],
+            has_stasis: false,
+            ..r_stasis.clone()
+        };
+        r_stasis.e_ids.truncate(2);
+        let packed = pack_combat_rows(&[&r_stasis, &r_wide]);
+        assert!(packed.has_stasis);
+        assert_eq!(packed.max_e, 4);
+        assert_eq!(packed.st_w, 4);
+        assert_eq!(packed.stasis_ids.len(), 2 * 4);
+        assert_eq!(packed.stasis_valid[0], 1);
+        assert_eq!(packed.stasis_valid[1], 0);
+        assert_eq!(packed.stasis_valid[4], 0);
     }
 }

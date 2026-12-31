@@ -9,22 +9,31 @@ mod pool;
 mod thread_pool;
 mod vocab;
 
-use pyo3::exceptions::PyValueError;
+use std::time::Duration;
+
+use pyo3::exceptions::{PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
 use crate::combat_enc::PackedCombatBatch;
 use crate::crypto_rng::{blake2b_8_u64_le, episode_environment_seed, PyRandom};
 use crate::macro_enc::PackedMacroBatch;
-use crate::pool::{EpisodeSummary, NativeRolloutPool, Objective};
+use crate::pool::{BatchConfig, EpisodeSummary, NativeRolloutPool, Objective, RolloutError};
+
+fn rollout_err_to_py(err: RolloutError) -> PyErr {
+    match err {
+        RolloutError::Timeout => PyTimeoutError::new_err("Native rollout worker timed out"),
+        RolloutError::Message(msg) => PyValueError::new_err(msg),
+    }
+}
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn i64_to_pybytes<'py>(py: Python<'py>, data: &[i64]) -> PyResult<Bound<'py, PyBytes>> {
     PyBytes::new_with(py, data.len() * 8, |buf| {
-        for (dst, &val) in buf.chunks_exact_mut(8).zip(data.iter()) {
-            dst.copy_from_slice(&val.to_ne_bytes());
+        for (dst, &val) in buf.as_chunks_mut::<8>().0.iter_mut().zip(data.iter()) {
+            *dst = val.to_ne_bytes();
         }
         Ok(())
     })
@@ -32,8 +41,8 @@ fn i64_to_pybytes<'py>(py: Python<'py>, data: &[i64]) -> PyResult<Bound<'py, PyB
 
 fn f32_to_pybytes<'py>(py: Python<'py>, data: &[f32]) -> PyResult<Bound<'py, PyBytes>> {
     PyBytes::new_with(py, data.len() * 4, |buf| {
-        for (dst, &val) in buf.chunks_exact_mut(4).zip(data.iter()) {
-            dst.copy_from_slice(&val.to_ne_bytes());
+        for (dst, &val) in buf.as_chunks_mut::<4>().0.iter_mut().zip(data.iter()) {
+            *dst = val.to_ne_bytes();
         }
         Ok(())
     })
@@ -43,13 +52,13 @@ fn u8_to_pybytes<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
     PyBytes::new(py, data)
 }
 
-fn extend_i64_le(out: &mut Vec<u8>, data: &[i64]) {
+fn extend_i64_ne(out: &mut Vec<u8>, data: &[i64]) {
     for &val in data {
         out.extend_from_slice(&val.to_ne_bytes());
     }
 }
 
-fn extend_f32_le(out: &mut Vec<u8>, data: &[f32]) {
+fn extend_f32_ne(out: &mut Vec<u8>, data: &[f32]) {
     for &val in data {
         out.extend_from_slice(&val.to_ne_bytes());
     }
@@ -82,16 +91,16 @@ fn combat_batch_to_py<'py>(py: Python<'py>, b: &PackedCombatBatch) -> PyResult<B
         + b.r_vals.len()
         + b.cand_has_target.len();
     let mut f32_bytes = Vec::with_capacity(f32_len * 4);
-    extend_f32_le(&mut f32_bytes, &b.p_vec);
-    extend_f32_le(&mut f32_bytes, &b.hand_state);
-    extend_f32_le(&mut f32_bytes, &b.pile_state);
-    extend_f32_le(&mut f32_bytes, &b.pile_log_count);
-    extend_f32_le(&mut f32_bytes, &b.sel_state);
-    extend_f32_le(&mut f32_bytes, &b.sel_flags);
-    extend_f32_le(&mut f32_bytes, &b.e_state);
-    extend_f32_le(&mut f32_bytes, &b.stasis_state);
-    extend_f32_le(&mut f32_bytes, &b.r_vals);
-    extend_f32_le(&mut f32_bytes, &b.cand_has_target);
+    extend_f32_ne(&mut f32_bytes, &b.p_vec);
+    extend_f32_ne(&mut f32_bytes, &b.hand_state);
+    extend_f32_ne(&mut f32_bytes, &b.pile_state);
+    extend_f32_ne(&mut f32_bytes, &b.pile_log_count);
+    extend_f32_ne(&mut f32_bytes, &b.sel_state);
+    extend_f32_ne(&mut f32_bytes, &b.sel_flags);
+    extend_f32_ne(&mut f32_bytes, &b.e_state);
+    extend_f32_ne(&mut f32_bytes, &b.stasis_state);
+    extend_f32_ne(&mut f32_bytes, &b.r_vals);
+    extend_f32_ne(&mut f32_bytes, &b.cand_has_target);
 
     let i64_len = b.sel_kind.len()
         + b.hand_ids.len()
@@ -106,18 +115,18 @@ fn combat_batch_to_py<'py>(py: Python<'py>, b: &PackedCombatBatch) -> PyResult<B
         + b.cand_slot.len()
         + b.cand_target.len();
     let mut i64_bytes = Vec::with_capacity(i64_len * 8);
-    extend_i64_le(&mut i64_bytes, &b.sel_kind);
-    extend_i64_le(&mut i64_bytes, &b.hand_ids);
-    extend_i64_le(&mut i64_bytes, &b.pile_ids);
-    extend_i64_le(&mut i64_bytes, &b.pile_group);
-    extend_i64_le(&mut i64_bytes, &b.sel_ids);
-    extend_i64_le(&mut i64_bytes, &b.e_ids);
-    extend_i64_le(&mut i64_bytes, &b.stasis_ids);
-    extend_i64_le(&mut i64_bytes, &b.r_ids);
-    extend_i64_le(&mut i64_bytes, &b.po_ids);
-    extend_i64_le(&mut i64_bytes, &b.cand_kind);
-    extend_i64_le(&mut i64_bytes, &b.cand_slot);
-    extend_i64_le(&mut i64_bytes, &b.cand_target);
+    extend_i64_ne(&mut i64_bytes, &b.sel_kind);
+    extend_i64_ne(&mut i64_bytes, &b.hand_ids);
+    extend_i64_ne(&mut i64_bytes, &b.pile_ids);
+    extend_i64_ne(&mut i64_bytes, &b.pile_group);
+    extend_i64_ne(&mut i64_bytes, &b.sel_ids);
+    extend_i64_ne(&mut i64_bytes, &b.e_ids);
+    extend_i64_ne(&mut i64_bytes, &b.stasis_ids);
+    extend_i64_ne(&mut i64_bytes, &b.r_ids);
+    extend_i64_ne(&mut i64_bytes, &b.po_ids);
+    extend_i64_ne(&mut i64_bytes, &b.cand_kind);
+    extend_i64_ne(&mut i64_bytes, &b.cand_slot);
+    extend_i64_ne(&mut i64_bytes, &b.cand_target);
 
     let u8_len = b.hand_valid.len()
         + b.pile_valid.len()
@@ -139,14 +148,14 @@ fn combat_batch_to_py<'py>(py: Python<'py>, b: &PackedCombatBatch) -> PyResult<B
 
     let lens_len = b.lens_hand.len() * 8;
     let mut lens_bytes = Vec::with_capacity(lens_len * 8);
-    extend_i64_le(&mut lens_bytes, &b.lens_hand);
-    extend_i64_le(&mut lens_bytes, &b.lens_pile);
-    extend_i64_le(&mut lens_bytes, &b.lens_sel);
-    extend_i64_le(&mut lens_bytes, &b.lens_e);
-    extend_i64_le(&mut lens_bytes, &b.lens_r);
-    extend_i64_le(&mut lens_bytes, &b.lens_po);
-    extend_i64_le(&mut lens_bytes, &b.lens_cand);
-    extend_i64_le(&mut lens_bytes, &b.lens_total);
+    extend_i64_ne(&mut lens_bytes, &b.lens_hand);
+    extend_i64_ne(&mut lens_bytes, &b.lens_pile);
+    extend_i64_ne(&mut lens_bytes, &b.lens_sel);
+    extend_i64_ne(&mut lens_bytes, &b.lens_e);
+    extend_i64_ne(&mut lens_bytes, &b.lens_r);
+    extend_i64_ne(&mut lens_bytes, &b.lens_po);
+    extend_i64_ne(&mut lens_bytes, &b.lens_cand);
+    extend_i64_ne(&mut lens_bytes, &b.lens_total);
 
     d.set_item("f32_buf", PyBytes::new(py, &f32_bytes))?;
     d.set_item("i64_buf", PyBytes::new(py, &i64_bytes))?;
@@ -162,8 +171,8 @@ fn macro_batch_to_py<'py>(py: Python<'py>, b: &PackedMacroBatch) -> PyResult<Bou
     d.set_item("max_c", b.max_c)?;
 
     let mut i64_bytes = Vec::with_capacity((b.ids.len() + b.cand_pos.len()) * 8);
-    extend_i64_le(&mut i64_bytes, &b.ids);
-    extend_i64_le(&mut i64_bytes, &b.cand_pos);
+    extend_i64_ne(&mut i64_bytes, &b.ids);
+    extend_i64_ne(&mut i64_bytes, &b.cand_pos);
 
     let u8_len = b.padding.len()
         + b.other_mask.len()
@@ -178,8 +187,8 @@ fn macro_batch_to_py<'py>(py: Python<'py>, b: &PackedMacroBatch) -> PyResult<Bou
     u8_bytes.extend_from_slice(&b.has_smith);
 
     let mut lens_bytes = Vec::with_capacity((b.token_lengths.len() + b.cand_lengths.len()) * 8);
-    extend_i64_le(&mut lens_bytes, &b.token_lengths);
-    extend_i64_le(&mut lens_bytes, &b.cand_lengths);
+    extend_i64_ne(&mut lens_bytes, &b.token_lengths);
+    extend_i64_ne(&mut lens_bytes, &b.cand_lengths);
 
     d.set_item("f32_buf", f32_to_pybytes(py, &b.numbers)?)?;
     d.set_item("i64_buf", PyBytes::new(py, &i64_bytes))?;
@@ -272,7 +281,8 @@ impl RolloutPool {
         self.inner.num_threads()
     }
 
-    #[pyo3(signature = (seeds, policy_seeds, objective = "heart", max_actions = 4000, env_master_seed = 20261230, record_steps = true, greedy = false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (seeds, policy_seeds, objective = "heart", max_actions = 4000, env_master_seed = 20261230, record_steps = true, greedy = false, timeout_ms = None))]
     fn start_batch(
         &mut self,
         py: Python<'_>,
@@ -283,56 +293,62 @@ impl RolloutPool {
         env_master_seed: i64,
         record_steps: bool,
         greedy: bool,
+        timeout_ms: Option<u64>,
     ) -> PyResult<()> {
-        let obj = Objective::parse(objective).map_err(PyValueError::new_err)?;
-        py.detach(|| {
-            self.inner.start_batch(
-                seeds,
-                policy_seeds,
-                obj,
-                max_actions,
-                env_master_seed,
-                record_steps,
-                greedy,
-            )
-        })
-        .map_err(PyValueError::new_err)
+        let cfg = BatchConfig {
+            objective: Objective::parse(objective).map_err(PyValueError::new_err)?,
+            max_actions,
+            env_master_seed,
+            record_steps,
+            greedy,
+        };
+        let timeout = timeout_ms.map(Duration::from_millis);
+        py.detach(|| self.inner.start_batch(seeds, policy_seeds, cfg, timeout))
+            .map_err(rollout_err_to_py)
     }
 
-    fn next_wave<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Py<PyAny>>> {
+    #[pyo3(signature = (timeout_ms = None))]
+    fn next_wave<'py>(
+        &mut self,
+        py: Python<'py>,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let timeout = timeout_ms.map(Duration::from_millis);
         let res = py
-            .detach(|| self.inner.next_wave())
-            .map_err(PyValueError::new_err)?;
-        let Some((is_macro, c_opt, m_opt, uniforms, ep_indices)) = res else {
+            .detach(|| self.inner.next_wave(timeout))
+            .map_err(rollout_err_to_py)?;
+        let Some(wave) = res else {
             return Ok(None);
         };
-        let kind = if is_macro { "macro" } else { "combat" };
-        let batch_dict: Py<PyAny> = if let Some(cb) = &c_opt {
+        let kind = if wave.is_macro { "macro" } else { "combat" };
+        let batch_dict: Py<PyAny> = if let Some(cb) = &wave.combat {
             combat_batch_to_py(py, cb)?.into_any().unbind()
         } else {
-            macro_batch_to_py(py, m_opt.as_ref().unwrap())?
+            macro_batch_to_py(py, wave.macro_batch.as_ref().unwrap())?
                 .into_any()
                 .unbind()
         };
-        let u_bytes = f32_to_pybytes(py, &uniforms)?;
+        let u_bytes = f32_to_pybytes(py, &wave.uniforms)?;
         Ok(Some(
-            (kind, batch_dict, u_bytes, ep_indices)
+            (kind, batch_dict, u_bytes, wave.ep_indices)
                 .into_pyobject(py)?
                 .into_any()
                 .unbind(),
         ))
     }
 
-    #[pyo3(signature = (choices, log_probs, p_smiths = None))]
+    #[pyo3(signature = (choices, log_probs, p_smiths = None, timeout_ms = None))]
     fn step_wave(
         &mut self,
         py: Python<'_>,
         choices: Vec<usize>,
         log_probs: Vec<f32>,
         p_smiths: Option<Vec<Option<f64>>>,
+        timeout_ms: Option<u64>,
     ) -> PyResult<()> {
-        py.detach(|| self.inner.step_wave(choices, log_probs, p_smiths))
-            .map_err(PyValueError::new_err)
+        let timeout = timeout_ms.map(Duration::from_millis);
+        py.detach(|| self.inner.step_wave(choices, log_probs, p_smiths, timeout))
+            .map_err(rollout_err_to_py)
     }
 
     fn finish_batch<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -385,9 +401,28 @@ fn verify_primitives(
     (env_seed, b2, tid, draws)
 }
 
+/// Export Rust vocab tables so Python tests can assert 100% equality with Python enums.
+#[pyfunction]
+fn vocab_tables<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("cards", vocab::CARD_KEYS.to_vec())?;
+    d.set_item("monsters", vocab::MONSTER_KEYS.to_vec())?;
+    d.set_item("relics", vocab::RELIC_KEYS.to_vec())?;
+    d.set_item("potions", vocab::POTION_KEYS.to_vec())?;
+    d.set_item("powers", vocab::POWER_KEYS.to_vec())?;
+    let mv = vocab::MacroVocab::global();
+    let (n_cards, n_relics, n_potions) = mv.counts();
+    d.set_item("macro_text0", mv.text0)?;
+    d.set_item("macro_n_cards", n_cards)?;
+    d.set_item("macro_n_relics", n_relics)?;
+    d.set_item("macro_n_potions", n_potions)?;
+    Ok(d)
+}
+
 #[pymodule]
 fn _sts_rollout(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RolloutPool>()?;
     m.add_function(wrap_pyfunction!(verify_primitives, m)?)?;
+    m.add_function(wrap_pyfunction!(vocab_tables, m)?)?;
     Ok(())
 }

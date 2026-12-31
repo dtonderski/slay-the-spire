@@ -2,6 +2,7 @@
 //! forced-action advancement, progress/behavior tracking, and native trajectory buffers.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::Duration;
 use sts_env::{
     parse_seed, FairCombatPhase, FairDecision, FairEnvironment, FairRunObservation, FairRunOutcome,
     FairRunScreen, PublicChoice,
@@ -14,7 +15,30 @@ use crate::crypto_rng::{episode_environment_seed, PyRandom};
 use crate::macro_enc::{
     encode_macro_row, pack_macro_rows, ClosedCardRewards, MacroRow, PackedMacroBatch,
 };
-use crate::thread_pool::WorkerPool;
+use crate::thread_pool::{panic_payload_string, PoolError, WorkerPool};
+
+#[derive(Debug, Clone)]
+pub enum RolloutError {
+    Timeout,
+    Message(String),
+}
+
+impl From<String> for RolloutError {
+    fn from(s: String) -> Self {
+        Self::Message(s)
+    }
+}
+
+impl From<PoolError> for RolloutError {
+    fn from(e: PoolError) -> Self {
+        match e {
+            PoolError::Timeout => Self::Timeout,
+            PoolError::WorkerPanicked(msg) => {
+                Self::Message(format!("Rollout worker panicked: {msg}"))
+            }
+        }
+    }
+}
 
 pub const ACT1_BOSS_FLOOR: i32 = 16;
 pub const ACT1_CLEAR_BONUS: f64 = 5.0;
@@ -125,9 +149,25 @@ pub struct EpisodeSummary {
     pub error: Option<String>,
 }
 
+pub struct BatchConfig {
+    pub objective: Objective,
+    pub max_actions: usize,
+    pub env_master_seed: i64,
+    pub record_steps: bool,
+    pub greedy: bool,
+}
+
+pub struct WaveBatch {
+    pub is_macro: bool,
+    pub combat: Option<PackedCombatBatch>,
+    pub macro_batch: Option<PackedMacroBatch>,
+    pub uniforms: Vec<f32>,
+    pub ep_indices: Vec<usize>,
+}
+
 pub enum RecordedStep {
     Combat {
-        row: CombatRow,
+        row: Box<CombatRow>,
         action: i64,
         log_prob: f32,
         reward: f64,
@@ -246,8 +286,13 @@ impl EpisodeRunner {
             Ok(Err(msg)) => {
                 runner.finish("error", None, Some(msg));
             }
-            Err(_) => {
-                runner.finish("error", None, Some("Panic during episode init".to_owned()));
+            Err(payload) => {
+                let msg = panic_payload_string(payload);
+                runner.finish(
+                    "error",
+                    None,
+                    Some(format!("Panic during episode init: {msg}")),
+                );
             }
         }
         runner
@@ -590,12 +635,15 @@ impl EpisodeRunner {
                 self.apply_action_inner(0, None);
             }
         }));
-        if res.is_err() && self.done.is_none() {
-            self.finish(
-                "error",
-                None,
-                Some("Panic inside advance_forced".to_owned()),
-            );
+        if let Err(payload) = res {
+            if self.done.is_none() {
+                let msg = panic_payload_string(payload);
+                self.finish(
+                    "error",
+                    None,
+                    Some(format!("Panic inside advance_forced: {msg}")),
+                );
+            }
         }
     }
 
@@ -652,7 +700,7 @@ impl EpisodeRunner {
                 }
             } else if let Some(row) = self.pending_combat.take() {
                 self.steps.push(RecordedStep::Combat {
-                    row,
+                    row: Box::new(row),
                     action: choice as i64,
                     log_prob,
                     reward: r_init,
@@ -670,17 +718,19 @@ impl EpisodeRunner {
                 // Fast combat continuation: if still in combat WaitingForPlayer, stay in combat loop
                 loop {
                     let stay_combat = match &self.decision {
-                        Some(d) => match &d.observation.screen {
-                            FairRunScreen::Combat(c)
-                                if c.phase == FairCombatPhase::WaitingForPlayer =>
-                            {
-                                true
-                            }
-                            _ => false,
-                        },
+                        Some(d) => matches!(
+                            &d.observation.screen,
+                            FairRunScreen::Combat(c) if c.phase == FairCombatPhase::WaitingForPlayer
+                        ),
                         None => false,
                     };
                     if stay_combat {
+                        // Ensure progress/room_kind are synced immediately on macro -> combat entry
+                        if !self.in_combat
+                            && self.update_public_progress_and_check_terminal(max_actions)
+                        {
+                            return;
+                        }
                         let n_act = self.decision.as_ref().unwrap().choices.len();
                         if n_act == 0 {
                             self.finish(
@@ -705,12 +755,6 @@ impl EpisodeRunner {
                             }
                             continue;
                         }
-                        // Ensure progress/room_kind are synced if we just entered combat from macro
-                        if !self.in_combat {
-                            if self.update_public_progress_and_check_terminal(max_actions) {
-                                return;
-                            }
-                        }
                         return;
                     }
                     // Macro / terminal / combat exit -> full advance_forced
@@ -719,8 +763,15 @@ impl EpisodeRunner {
                 }
             }
         }));
-        if res.is_err() && self.done.is_none() {
-            self.finish("error", None, Some("Panic during step_wave".to_owned()));
+        if let Err(payload) = res {
+            if self.done.is_none() {
+                let msg = panic_payload_string(payload);
+                self.finish(
+                    "error",
+                    None,
+                    Some(format!("Panic during step_wave: {msg}")),
+                );
+            }
         }
     }
 }
@@ -771,22 +822,26 @@ impl NativeRolloutPool {
         self.workers.num_threads()
     }
 
+    fn reset_after_timeout(&mut self) {
+        self.runners.clear();
+        self.active_wave = ActiveWave::None;
+    }
+
     pub fn start_batch(
         &mut self,
         seeds: Vec<String>,
         policy_seeds: Vec<u64>,
-        objective: Objective,
-        max_actions: usize,
-        env_master_seed: i64,
-        record_steps: bool,
-        greedy: bool,
-    ) -> Result<(), String> {
+        cfg: BatchConfig,
+        timeout: Option<Duration>,
+    ) -> Result<(), RolloutError> {
         if seeds.len() != policy_seeds.len() {
-            return Err("seeds and policy_seeds must have identical lengths".to_owned());
+            return Err(RolloutError::Message(
+                "seeds and policy_seeds must have identical lengths".to_owned(),
+            ));
         }
-        self.max_actions = max_actions;
-        self.record_steps = record_steps;
-        self.greedy = greedy;
+        self.max_actions = cfg.max_actions;
+        self.record_steps = cfg.record_steps;
+        self.greedy = cfg.greedy;
         self.active_wave = ActiveWave::None;
 
         let jobs: Vec<(usize, String, u64)> = seeds
@@ -796,9 +851,25 @@ impl NativeRolloutPool {
             .map(|(i, (s, ps))| (i, s, ps))
             .collect();
 
-        let started = self.workers.par_map(jobs, move |(i, seed, pseed)| {
-            EpisodeRunner::start(i, seed, pseed, objective, max_actions, env_master_seed)
-        });
+        let started = match self
+            .workers
+            .par_map_timeout(jobs, timeout, move |(i, seed, pseed)| {
+                EpisodeRunner::start(
+                    i,
+                    seed,
+                    pseed,
+                    cfg.objective,
+                    cfg.max_actions,
+                    cfg.env_master_seed,
+                )
+            }) {
+            Ok(v) => v,
+            Err(PoolError::Timeout) => {
+                self.reset_after_timeout();
+                return Err(RolloutError::Timeout);
+            }
+            Err(e) => return Err(e.into()),
+        };
         self.runners = started.into_iter().map(Some).collect();
         Ok(())
     }
@@ -807,77 +878,89 @@ impl NativeRolloutPool {
     /// Returns `Ok(None)` when all episodes are finished.
     pub fn next_wave(
         &mut self,
-    ) -> Result<
-        Option<(
-            bool, // is_macro
-            Option<PackedCombatBatch>,
-            Option<PackedMacroBatch>,
-            Vec<f32>,   // uniforms (empty if greedy)
-            Vec<usize>, // ep_indices
-        )>,
-        String,
-    > {
-        let mut combat_idx = Vec::new();
-        let mut macro_idx = Vec::new();
-        for (i, slot) in self.runners.iter().enumerate() {
-            if let Some(r) = slot {
-                if r.done.is_none() {
-                    if r.in_combat {
-                        combat_idx.push(i);
-                    } else {
-                        macro_idx.push(i);
+        timeout: Option<Duration>,
+    ) -> Result<Option<WaveBatch>, RolloutError> {
+        loop {
+            let mut combat_idx = Vec::new();
+            let mut macro_idx = Vec::new();
+            for (i, slot) in self.runners.iter().enumerate() {
+                if let Some(r) = slot {
+                    if r.done.is_none() {
+                        if r.in_combat {
+                            combat_idx.push(i);
+                        } else {
+                            macro_idx.push(i);
+                        }
                     }
                 }
             }
-        }
-        if combat_idx.is_empty() && macro_idx.is_empty() {
-            self.active_wave = ActiveWave::None;
-            return Ok(None);
-        }
+            if combat_idx.is_empty() && macro_idx.is_empty() {
+                self.active_wave = ActiveWave::None;
+                return Ok(None);
+            }
 
-        let is_macro = macro_idx.len() > combat_idx.len();
-        let wave_indices = if is_macro { macro_idx } else { combat_idx };
-        let greedy = self.greedy;
+            let is_macro = macro_idx.len() > combat_idx.len();
+            let wave_indices = if is_macro { macro_idx } else { combat_idx };
+            let greedy = self.greedy;
 
-        let wave_runners: Vec<EpisodeRunner> = wave_indices
-            .iter()
-            .map(|&i| self.runners[i].take().expect("runner slot occupied"))
-            .collect();
+            let wave_runners: Vec<EpisodeRunner> = wave_indices
+                .iter()
+                .map(|&i| self.runners[i].take().expect("runner slot occupied"))
+                .collect();
 
-        // Encode wave in parallel + draw per-episode uniforms matching Python order
-        let encoded: Vec<(EpisodeRunner, Result<(f32, f32), String>)> =
-            self.workers.par_map(wave_runners, move |mut r| {
-                let res = if is_macro {
-                    r.encode_for_macro()
-                } else {
-                    r.encode_for_combat()
-                };
-                match res {
-                    Ok(()) => {
-                        let u = if greedy {
-                            (0.0f32, 0.0f32)
-                        } else if is_macro {
-                            (r.py_rng.random_f32(), r.py_rng.random_f32())
+            // Encode wave in parallel, catching any encoder error or panic so the episode
+            // finishes as `error` and quarantines the batch cleanly instead of poisoning the pool.
+            let encoded = match self
+                .workers
+                .par_map_timeout(wave_runners, timeout, move |mut r| {
+                    let enc_res = catch_unwind(AssertUnwindSafe(|| {
+                        if is_macro {
+                            r.encode_for_macro()
                         } else {
-                            (r.py_rng.random_f32(), 0.0f32)
-                        };
-                        (r, Ok(u))
+                            r.encode_for_combat()
+                        }
+                    }));
+                    let u_res = match enc_res {
+                        Ok(Ok(())) => {
+                            let u = if greedy {
+                                (0.0f32, 0.0f32)
+                            } else if is_macro {
+                                (r.py_rng.random_f32(), r.py_rng.random_f32())
+                            } else {
+                                (r.py_rng.random_f32(), 0.0f32)
+                            };
+                            Ok(u)
+                        }
+                        Ok(Err(msg)) => Err(msg),
+                        Err(payload) => Err(format!(
+                            "Panic during {} encoding: {}",
+                            if is_macro { "macro" } else { "combat" },
+                            panic_payload_string(payload)
+                        )),
+                    };
+                    if let Err(msg) = &u_res {
+                        r.finish("error", None, Some(msg.clone()));
                     }
-                    Err(e) => (r, Err(e)),
+                    (r, u_res)
+                }) {
+                Ok(v) => v,
+                Err(PoolError::Timeout) => {
+                    self.reset_after_timeout();
+                    return Err(RolloutError::Timeout);
                 }
-            });
+                Err(e) => return Err(e.into()),
+            };
 
-        let mut uniforms = if greedy {
-            Vec::new()
-        } else {
-            Vec::with_capacity(wave_indices.len() * if is_macro { 2 } else { 1 })
-        };
-        let mut first_err: Option<String> = None;
-
-        for (r, res) in encoded {
-            let idx = r.ep_idx;
-            match res {
-                Ok((u0, u1)) => {
+            let mut active_indices = Vec::with_capacity(wave_indices.len());
+            let mut uniforms = if greedy {
+                Vec::new()
+            } else {
+                Vec::with_capacity(wave_indices.len() * if is_macro { 2 } else { 1 })
+            };
+            for (r, res) in encoded {
+                let idx = r.ep_idx;
+                if let Ok((u0, u1)) = res {
+                    active_indices.push(idx);
                     if !greedy {
                         uniforms.push(u0);
                         if is_macro {
@@ -885,48 +968,56 @@ impl NativeRolloutPool {
                         }
                     }
                 }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
+                self.runners[idx] = Some(r);
             }
-            self.runners[idx] = Some(r);
-        }
-        if let Some(e) = first_err {
-            return Err(e);
-        }
 
-        if is_macro {
-            let rows: Vec<&MacroRow> = wave_indices
-                .iter()
-                .map(|&i| {
-                    self.runners[i]
-                        .as_ref()
-                        .unwrap()
-                        .pending_macro
-                        .as_ref()
-                        .unwrap()
-                })
-                .collect();
-            let packed = pack_macro_rows(&rows);
-            self.active_wave = ActiveWave::Macro(wave_indices.clone());
-            Ok(Some((true, None, Some(packed), uniforms, wave_indices)))
-        } else {
-            let rows: Vec<&CombatRow> = wave_indices
-                .iter()
-                .map(|&i| {
-                    self.runners[i]
-                        .as_ref()
-                        .unwrap()
-                        .pending_combat
-                        .as_ref()
-                        .unwrap()
-                })
-                .collect();
-            let packed = pack_combat_rows(&rows);
-            self.active_wave = ActiveWave::Combat(wave_indices.clone());
-            Ok(Some((false, Some(packed), None, uniforms, wave_indices)))
+            if active_indices.is_empty() {
+                continue;
+            }
+
+            if is_macro {
+                let rows: Vec<&MacroRow> = active_indices
+                    .iter()
+                    .map(|&i| {
+                        self.runners[i]
+                            .as_ref()
+                            .unwrap()
+                            .pending_macro
+                            .as_ref()
+                            .unwrap()
+                    })
+                    .collect();
+                let packed = pack_macro_rows(&rows);
+                self.active_wave = ActiveWave::Macro(active_indices.clone());
+                return Ok(Some(WaveBatch {
+                    is_macro: true,
+                    combat: None,
+                    macro_batch: Some(packed),
+                    uniforms,
+                    ep_indices: active_indices,
+                }));
+            } else {
+                let rows: Vec<&CombatRow> = active_indices
+                    .iter()
+                    .map(|&i| {
+                        self.runners[i]
+                            .as_ref()
+                            .unwrap()
+                            .pending_combat
+                            .as_ref()
+                            .unwrap()
+                    })
+                    .collect();
+                let packed = pack_combat_rows(&rows);
+                self.active_wave = ActiveWave::Combat(active_indices.clone());
+                return Ok(Some(WaveBatch {
+                    is_macro: false,
+                    combat: Some(packed),
+                    macro_batch: None,
+                    uniforms,
+                    ep_indices: active_indices,
+                }));
+            }
         }
     }
 
@@ -935,20 +1026,29 @@ impl NativeRolloutPool {
         choices: Vec<usize>,
         log_probs: Vec<f32>,
         p_smiths: Option<Vec<Option<f64>>>,
-    ) -> Result<(), String> {
+        timeout: Option<Duration>,
+    ) -> Result<(), RolloutError> {
         let (is_macro, wave_indices) =
             match std::mem::replace(&mut self.active_wave, ActiveWave::None) {
                 ActiveWave::Combat(v) => (false, v),
                 ActiveWave::Macro(v) => (true, v),
-                ActiveWave::None => return Err("step_wave called with no active wave".to_owned()),
+                ActiveWave::None => {
+                    return Err(RolloutError::Message(
+                        "step_wave called with no active wave".to_owned(),
+                    ))
+                }
             };
         if choices.len() != wave_indices.len() || log_probs.len() != wave_indices.len() {
-            return Err("choices/log_probs length mismatch with active wave".to_owned());
+            return Err(RolloutError::Message(
+                "choices/log_probs length mismatch with active wave".to_owned(),
+            ));
         }
         let ps_vec: Vec<Option<f64>> = match p_smiths {
             Some(v) => {
                 if v.len() != wave_indices.len() {
-                    return Err("p_smiths length mismatch with active wave".to_owned());
+                    return Err(RolloutError::Message(
+                        "p_smiths length mismatch with active wave".to_owned(),
+                    ));
                 }
                 v
             }
@@ -965,10 +1065,20 @@ impl NativeRolloutPool {
 
         let record_steps = self.record_steps;
         let max_actions = self.max_actions;
-        let stepped = self.workers.par_map(jobs, move |(mut r, ch, lp, ps)| {
-            r.apply_model_choice(is_macro, ch, lp, ps, record_steps, max_actions);
-            r
-        });
+        let stepped =
+            match self
+                .workers
+                .par_map_timeout(jobs, timeout, move |(mut r, ch, lp, ps)| {
+                    r.apply_model_choice(is_macro, ch, lp, ps, record_steps, max_actions);
+                    r
+                }) {
+                Ok(v) => v,
+                Err(PoolError::Timeout) => {
+                    self.reset_after_timeout();
+                    return Err(RolloutError::Timeout);
+                }
+                Err(e) => return Err(e.into()),
+            };
         for r in stepped {
             let idx = r.ep_idx;
             self.runners[idx] = Some(r);
@@ -977,7 +1087,7 @@ impl NativeRolloutPool {
     }
 
     pub fn finish_batch(&mut self) -> Result<FinishedBatch, String> {
-        let runners: Vec<EpisodeRunner> = self.runners.drain(..).filter_map(|s| s).collect();
+        let runners: Vec<EpisodeRunner> = self.runners.drain(..).flatten().collect();
         let mut episodes = Vec::with_capacity(runners.len());
         let mut any_incomplete = false;
         for r in &runners {
@@ -1095,5 +1205,103 @@ impl NativeRolloutPool {
             step_rewards,
             step_dones,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_runs_complete_episodes_and_quarantines_cutoff() {
+        let mut pool = NativeRolloutPool::new(2);
+        // 1. Cutoff at max_actions=2 quarantines trajectory buffers
+        pool.start_batch(
+            vec!["1001".to_owned(), "1002".to_owned()],
+            vec![1, 2],
+            BatchConfig {
+                objective: Objective::Act1,
+                max_actions: 2,
+                env_master_seed: 20261230,
+                record_steps: true,
+                greedy: true,
+            },
+            Some(Duration::from_secs(10)),
+        )
+        .expect("start_batch should succeed");
+        while let Some(wave) = pool.next_wave(Some(Duration::from_secs(10))).unwrap() {
+            let n = wave.ep_indices.len();
+            let choices = if let Some(mb) = &wave.macro_batch {
+                (0..n)
+                    .map(|i| {
+                        let base = i * mb.max_c;
+                        (0..mb.max_c)
+                            .find(|&c| mb.other_mask[base + c] != 0 || mb.smith_mask[base + c] != 0)
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            } else {
+                let cb = wave.combat.as_ref().unwrap();
+                (0..n)
+                    .map(|i| {
+                        let base = i * cb.max_a;
+                        (0..cb.max_a)
+                            .find(|&a| cb.cand_valid[base + a] != 0)
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            };
+            pool.step_wave(choices, vec![0.0; n], None, Some(Duration::from_secs(10)))
+                .unwrap();
+        }
+        let fin = pool.finish_batch().unwrap();
+        assert_eq!(fin.episodes.len(), 2);
+        assert!(fin.episodes.iter().any(|e| e.status == "cutoff"));
+        assert!(fin.combat_batch.is_none());
+        assert!(fin.macro_batch.is_none());
+
+        // 2. Subsequent normal batch succeeds cleanly
+        pool.start_batch(
+            vec!["1001".to_owned()],
+            vec![1],
+            BatchConfig {
+                objective: Objective::Act1,
+                max_actions: 1500,
+                env_master_seed: 20261230,
+                record_steps: true,
+                greedy: true,
+            },
+            Some(Duration::from_secs(30)),
+        )
+        .unwrap();
+        while let Some(wave) = pool.next_wave(Some(Duration::from_secs(30))).unwrap() {
+            let n = wave.ep_indices.len();
+            let choices = if let Some(mb) = &wave.macro_batch {
+                (0..n)
+                    .map(|i| {
+                        let base = i * mb.max_c;
+                        (0..mb.max_c)
+                            .find(|&c| mb.other_mask[base + c] != 0 || mb.smith_mask[base + c] != 0)
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            } else {
+                let cb = wave.combat.as_ref().unwrap();
+                (0..n)
+                    .map(|i| {
+                        let base = i * cb.max_a;
+                        (0..cb.max_a)
+                            .find(|&a| cb.cand_valid[base + a] != 0)
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            };
+            pool.step_wave(choices, vec![0.0; n], None, Some(Duration::from_secs(30)))
+                .unwrap();
+        }
+        let fin2 = pool.finish_batch().unwrap();
+        assert_eq!(fin2.episodes.len(), 1);
+        assert!(fin2.episodes[0].total_reward.is_some());
+        assert!(!fin2.step_rewards.is_empty());
     }
 }

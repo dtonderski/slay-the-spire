@@ -1461,6 +1461,116 @@ class TestV1Correctness(unittest.TestCase):
                 out_inf = bb._encode_sdpa(x.detach(), pad)
                 self.assertTrue(torch.allclose(out_inf, out_ref.detach(), atol=1e-5))
 
+    def test_rust_vocab_matches_python_exactly(self) -> None:
+        import importlib
+
+        from sts_sim import CardKey, MonsterKey, PotionKey, PowerKey, RelicKey
+        import macro_encoder as me
+
+        mod = importlib.import_module("_sts_rollout")
+        vt = mod.vocab_tables()
+
+        # Verify complete, duplicate-free coverage against Python's authoritative enums
+        for name, enum_cls in (
+            ("cards", CardKey),
+            ("monsters", MonsterKey),
+            ("relics", RelicKey),
+            ("potions", PotionKey),
+            ("powers", PowerKey),
+        ):
+            keys = vt[name]
+            expected = {k.value for k in enum_cls}
+            self.assertEqual(len(keys), len(set(keys)), f"Duplicate Rust {name} key")
+            self.assertEqual(set(keys), expected, f"Rust {name} drifted from Python {enum_cls.__name__}")
+        self.assertEqual(vt["macro_text0"], me._TEXT0)
+        self.assertEqual(vt["macro_n_cards"], len(me._CARDS))
+        self.assertEqual(vt["macro_n_relics"], len(me._RELICS))
+        self.assertEqual(vt["macro_n_potions"], len(me._POTIONS))
+
+    def test_ppo_rejects_ineligible_macro_and_combat_actions(self) -> None:
+        from dataclasses import replace
+
+        torch.manual_seed(55)
+        device = torch.device("cpu")
+        ca = CombatActor(width=32, layers=1, heads=4).to(device)
+        cc = CombatCritic(width=32, layers=1, heads=4).to(device)
+        ma = MacroActor(width=32, layers=1, heads=4).to(device)
+        mc = MacroCritic(width=32, layers=1, heads=4).to(device)
+
+        with RustRolloutCollector(num_threads=2) as pool:
+            batch = pool.collect(["4001", "4002"], [41, 42], ca, ma, device=device, objective="act1", greedy=False)
+
+        # Find a macro row with an ineligible slot (padding or masked-out candidate) and inject it
+        mb = batch.macro_chunks[0]
+        inelig_m = np.argwhere(~(mb.other_mask | mb.smith_mask))
+        self.assertGreater(len(inelig_m), 0)
+        row_m, bad_act_m = int(inelig_m[0, 0]), int(inelig_m[0, 1])
+        bad_m_actions = batch.macro_actions.copy()
+        bad_m_actions[row_m] = bad_act_m
+        bad_m_batch = replace(batch, macro_actions=bad_m_actions)
+        opts = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
+        with self.assertRaisesRegex(ValueError, "Chosen macro action is ineligible"):
+            ppo_update(bad_m_batch, ca, cc, ma, mc, *opts, PPOConfig(epochs=1, minibatch_size=64), np.random.default_rng(1), device)
+
+        # Also verify ineligible combat action is rejected
+        cb = batch.combat_chunks[0]
+        inelig_c = np.argwhere(~cb.cand_valid)
+        self.assertGreater(len(inelig_c), 0)
+        row_c, bad_act_c = int(inelig_c[0, 0]), int(inelig_c[0, 1])
+        bad_c_actions = batch.combat_actions.copy()
+        bad_c_actions[row_c] = bad_act_c
+        bad_c_batch = replace(batch, combat_actions=bad_c_actions)
+        with self.assertRaisesRegex(ValueError, "Chosen combat action is ineligible"):
+            ppo_update(bad_c_batch, ca, cc, ma, mc, *opts, PPOConfig(epochs=1, minibatch_size=64), np.random.default_rng(1), device)
+
+    def test_rust_collector_watchdog_timeout_dump_and_recovery(self) -> None:
+        import tempfile
+
+        torch.manual_seed(66)
+        device = torch.device("cpu")
+        ca = CombatActor(width=32, layers=1, heads=4).to(device)
+        ma = MacroActor(width=32, layers=1, heads=4).to(device)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with RustRolloutCollector(num_threads=2, batch_timeout_s=0.001, hang_dump_dir=tmp_path) as pool:
+                timed_out = pool.collect(
+                    ["1001", "1002", "1003", "1004"], [1, 2, 3, 4], ca, ma, device=device, objective="act1", greedy=True, record_steps=True
+                )
+                self.assertEqual(len(timed_out.episodes), 4)
+                self.assertTrue(all(ep.status == "error" and ep.total_reward is None for ep in timed_out.episodes))
+                self.assertEqual(len(timed_out.combat_chunks), 0)
+                self.assertEqual(len(timed_out.macro_chunks), 0)
+                self.assertTrue(list(tmp_path.glob("hang_repro_*.pt")))
+
+                # Pool respawned cleanly and completes the next batch normally
+                pool.batch_timeout_s = 30.0
+                recovered = pool.collect(
+                    ["1001", "1002"], [1, 2], ca, ma, device=device, objective="act1", greedy=True, record_steps=False
+                )
+                self.assertEqual(len(recovered.episodes), 2)
+                self.assertTrue(all(ep.status != "error" for ep in recovered.episodes))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for GPU parity test")
+    def test_rust_rollout_cuda_parity(self) -> None:
+        torch.manual_seed(88)
+        device = torch.device("cuda")
+        ca = CombatActor(width=32, layers=2, heads=4).to(device)
+        ma = MacroActor(width=32, layers=2, heads=4).to(device)
+        with torch.no_grad():
+            ca.policy_query.weight.normal_(0, 0.25)
+            ma.policy_head.weight.normal_(0, 0.25)
+        seeds = ["9001", "9002", "9003", "9004"]
+        pseeds = [901, 902, 903, 904]
+        py_b = collect_episodes(seeds, pseeds, ca, ma, device=device, objective="heart", greedy=False)
+        with RustRolloutCollector(num_threads=2) as pool:
+            rs_b = pool.collect(seeds, pseeds, ca, ma, device=device, objective="heart", greedy=False)
+        self.assertEqual([e.status for e in rs_b.episodes], [e.status for e in py_b.episodes])
+        self.assertEqual([e.accepted_actions for e in rs_b.episodes], [e.accepted_actions for e in py_b.episodes])
+        np.testing.assert_array_equal(rs_b.combat_actions, py_b.combat_actions)
+        np.testing.assert_array_equal(rs_b.macro_actions, py_b.macro_actions)
+        np.testing.assert_allclose(rs_b.combat_log_probs, py_b.combat_log_probs, atol=1e-5)
+        np.testing.assert_allclose(rs_b.macro_log_probs, py_b.macro_log_probs, atol=1e-5)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for FP16 encoder-only PPO test")
     def test_fp16_encoder_only_ppo_update_and_cleanup(self) -> None:
         torch.manual_seed(404)
@@ -1492,12 +1602,44 @@ class TestV1Correctness(unittest.TestCase):
         )
         self.assertLess(metrics["combat/epoch0_max_lp_err"], 1e-3)
         self.assertLess(metrics["macro/epoch0_max_lp_err"], 1e-3)
+        self.assertTrue(math.isfinite(metrics["combat/fp16_epoch0_max_lp_err"]))
+        self.assertTrue(math.isfinite(metrics["macro/fp16_epoch0_max_lp_err"]))
+        self.assertLess(metrics["combat/fp16_epoch0_max_lp_err"], 0.05)
+        self.assertLess(metrics["macro/fp16_epoch0_max_lp_err"], 0.05)
         self.assertEqual(metrics["combat/scaler_overflows"], 0.0)
         self.assertEqual(metrics["macro/scaler_overflows"], 0.0)
         for net in (ca, cc, ma, mc):
             self.assertIsNone(net.backbone._amp_dtype)
+            self.assertFalse(net.backbone._amp_allow_eval)
             for p in net.parameters():
                 self.assertTrue(bool(torch.isfinite(p).all().item()))
+
+        # Shared macro backbone + target_kl under FP16 also works cleanly and restores amp flags
+        ma_sh = MacroActor(width=64, layers=2, heads=4).to(device)
+        mc_sh = MacroCritic(width=64, layers=2, heads=4, backbone=ma_sh.backbone).to(device)
+        with RustRolloutCollector(num_threads=2) as pool:
+            b_sh = pool.collect(["8005", "8006"], [85, 86], ca, ma_sh, device=device, objective="act1", greedy=False)
+        m_opt = torch.optim.Adam(
+            [{"params": list(ma_sh.parameters()), "lr": 5e-4}, {"params": list(mc_sh.value_head.parameters()), "lr": 1e-3}],
+            fused=True,
+        )
+        sh_m = ppo_update(
+            b_sh,
+            ca,
+            cc,
+            ma_sh,
+            mc_sh,
+            opts[0],
+            opts[1],
+            m_opt,
+            None,
+            PPOConfig(epochs=3, critic_epochs=2, minibatch_size=64, target_kl=1e-9, precision="fp16"),
+            np.random.default_rng(23),
+            device,
+        )
+        self.assertTrue(math.isfinite(sh_m["macro/fp16_epoch0_max_lp_err"]))
+        self.assertIsNone(ma_sh.backbone._amp_dtype)
+        self.assertFalse(ma_sh.backbone._amp_allow_eval)
 
 
 if __name__ == "__main__":

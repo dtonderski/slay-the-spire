@@ -88,7 +88,8 @@ class CombatActor(nn.Module):
                 probs, torch.from_numpy(uniforms).to(device=masked_logits.device, dtype=probs.dtype)
             )
         else:
-            idx_t = torch.multinomial(probs, 1).squeeze(-1)
+            safe_probs = torch.where(torch.isfinite(probs), probs, valid.to(probs.dtype))
+            idx_t = torch.multinomial(safe_probs, 1).squeeze(-1)
         chosen_lp = log_probs.gather(1, idx_t.unsqueeze(1)).squeeze(1)
         if masked_logits.device.type == "cuda":
             flags = torch.stack(
@@ -172,6 +173,7 @@ class _MacroBackbone(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(width)
         self._amp_dtype: torch.dtype | None = None
+        self._amp_allow_eval: bool = False
         object.__setattr__(self, "_encoder_fn", self._encode_sdpa)
 
     def _encode_sdpa(self, x: Tensor, padding: Tensor) -> Tensor:
@@ -195,9 +197,10 @@ class _MacroBackbone(nn.Module):
             x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
         return x
 
-    def set_amp_dtype(self, dtype: torch.dtype | None) -> None:
-        """Enable/disable CUDA autocast on the transformer encoder only (training grad passes)."""
+    def set_amp_dtype(self, dtype: torch.dtype | None, *, allow_eval: bool = False) -> None:
+        """Enable/disable CUDA autocast on the transformer encoder (training grad passes by default)."""
         self._amp_dtype = dtype
+        self._amp_allow_eval = allow_eval and dtype is not None
 
     def compile_encoder(self) -> None:
         """Compile transformer encoder without altering module state_dict keys."""
@@ -206,7 +209,11 @@ class _MacroBackbone(nn.Module):
     def forward(self, batch: MacroBatch[Tensor]) -> Tensor:
         tokens = self.embedding(batch.ids).sum(dim=2) + self.numbers(batch.numbers)
         encoder_fn = object.__getattribute__(self, "_encoder_fn")
-        if self._amp_dtype is not None and tokens.device.type == "cuda" and torch.is_grad_enabled():
+        if (
+            self._amp_dtype is not None
+            and tokens.device.type == "cuda"
+            and (torch.is_grad_enabled() or self._amp_allow_eval)
+        ):
             with torch.autocast("cuda", dtype=self._amp_dtype):
                 enc_out = encoder_fn(tokens, batch.padding).float()
         else:
@@ -236,15 +243,14 @@ class MacroActor(nn.Module):
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
 
-    def _batched_distribution(
-        self, batch: MacroBatch[Tensor], *, check_finite: bool = True
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    def _batched_distribution_raw(
+        self, batch: MacroBatch[Tensor]
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         hidden = self.backbone(batch)
         h_c = hidden.gather(1, batch.cand_pos.unsqueeze(-1).expand(-1, -1, hidden.shape[-1]))
         z_c = self.policy_head(h_c).squeeze(-1)
         card_logits = self.smith_card_head(h_c).squeeze(-1)
-        if check_finite and not bool((torch.isfinite(z_c).all() & torch.isfinite(card_logits).all()).item()):
-            raise ValueError("Non-finite raw macro logits")
+        raw_finite = torch.isfinite(z_c).all() & torch.isfinite(card_logits).all()
 
         zeros_c = torch.zeros_like(card_logits)
         log_p_card = F.log_softmax(card_logits.masked_fill(~batch.safe_smith_mask, -torch.inf), dim=-1)
@@ -261,6 +267,16 @@ class MacroActor(nn.Module):
         safe_log_p_fam = torch.where(fam_valid, log_p_fam, zeros_f)
         p_fam = torch.where(fam_valid, log_p_fam.exp(), zeros_f)
         entropy = -(p_fam * safe_log_p_fam).sum(dim=-1)
+        return log_p_fam, safe_log_p_fam, p_fam, entropy, log_p_card, safe_log_p_card, raw_finite
+
+    def _batched_distribution(
+        self, batch: MacroBatch[Tensor], *, check_finite: bool = True
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        log_p_fam, safe_log_p_fam, p_fam, entropy, log_p_card, safe_log_p_card, raw_finite = (
+            self._batched_distribution_raw(batch)
+        )
+        if check_finite and not bool(raw_finite.item()):
+            raise ValueError("Non-finite raw macro logits")
         return log_p_fam, safe_log_p_fam, p_fam, entropy, log_p_card, safe_log_p_card
 
     def full_action_probs(self, batch: MacroBatch[Tensor]) -> list[Tensor]:
@@ -276,60 +292,8 @@ class MacroActor(nn.Module):
         greedy: bool = False,
         uniforms: np.ndarray | None = None,
     ) -> tuple[list[int], list[float], list[float | None]]:
-        if batch.ids.device.type == "cuda":
-            hidden = self.backbone(batch)
-            h_c = hidden.gather(1, batch.cand_pos.unsqueeze(-1).expand(-1, -1, hidden.shape[-1]))
-            z_c = self.policy_head(h_c).squeeze(-1)
-            card_logits = self.smith_card_head(h_c).squeeze(-1)
-            raw_finite = (torch.isfinite(z_c).all() & torch.isfinite(card_logits).all()).float().unsqueeze(0)
-
-            zeros_c = torch.zeros_like(card_logits)
-            log_p_card = F.log_softmax(card_logits.masked_fill(~batch.safe_smith_mask, -torch.inf), dim=-1)
-            safe_log_p_card = torch.where(batch.smith_mask, log_p_card, zeros_c)
-            p_card = torch.where(batch.smith_mask, log_p_card.exp(), zeros_c)
-
-            z_smith = self.policy_head(torch.bmm(p_card.unsqueeze(1), h_c)).squeeze(-1)
-            fam_logits = torch.cat((z_c, z_smith), dim=1)
-            if self.logit_cap is not None:
-                fam_logits = self.logit_cap * torch.tanh(fam_logits / self.logit_cap)
-            fam_valid = torch.cat((batch.other_mask, batch.has_smith.unsqueeze(1)), dim=1)
-            log_p_fam = F.log_softmax(fam_logits.masked_fill(~fam_valid, -torch.inf), dim=-1)
-            zeros_f = torch.zeros_like(log_p_fam)
-            safe_log_p_fam = torch.where(fam_valid, log_p_fam, zeros_f)
-            p_fam = torch.where(fam_valid, log_p_fam.exp(), zeros_f)
-
-            max_c = batch.cand_pos.shape[1]
-            p_card_safe = torch.where(batch.safe_smith_mask, log_p_card.exp(), zeros_c)
-            if greedy:
-                fam_choice, card_choice = log_p_fam.argmax(dim=-1), log_p_card.argmax(dim=-1)
-            elif uniforms is not None:
-                u_t = torch.from_numpy(uniforms).to(device=log_p_fam.device, dtype=p_fam.dtype)
-                fam_choice = _sample_categorical_inverse_cdf(p_fam, u_t[:, 0])
-                card_choice = _sample_categorical_inverse_cdf(p_card_safe, u_t[:, 1])
-            else:
-                fam_choice = torch.multinomial(p_fam, 1).squeeze(-1)
-                card_choice = torch.multinomial(p_card_safe, 1).squeeze(-1)
-
-            is_smith = batch.has_smith & (fam_choice == max_c)
-            native_choice = torch.where(is_smith, card_choice, fam_choice)
-            other_lp = safe_log_p_fam.gather(1, fam_choice.clamp(max=max_c - 1).unsqueeze(1)).squeeze(1)
-            smith_lp = safe_log_p_fam[:, -1] + safe_log_p_card.gather(1, card_choice.unsqueeze(1)).squeeze(1)
-            chosen_lp = torch.where(is_smith, smith_lp, other_lp)
-
-            # Single D2H sync for choices, log-probs, p_smith, has_smith, and finite check.
-            host = torch.cat((native_choice.float(), chosen_lp, p_fam[:, -1], batch.has_smith.float(), raw_finite)).cpu().tolist()
-            if host[-1] < 0.5:
-                raise ValueError("Non-finite raw macro logits")
-            n = batch.bsize
-            choices_out = [int(x) for x in host[:n]]
-            lps_out = host[n : 2 * n]
-            ps_vals = host[2 * n : 3 * n]
-            hs_vals = host[3 * n : 4 * n]
-            p_smiths = [float(ps) if hs > 0.5 else None for ps, hs in zip(ps_vals, hs_vals, strict=True)]
-            return choices_out, lps_out, p_smiths
-
-        log_p_fam, safe_log_p_fam, p_fam, _, log_p_card, safe_log_p_card = self._batched_distribution(
-            batch, check_finite=True
+        log_p_fam, safe_log_p_fam, p_fam, _, log_p_card, safe_log_p_card, raw_finite = (
+            self._batched_distribution_raw(batch)
         )
         max_c = batch.cand_pos.shape[1]
         p_card_safe = torch.where(batch.safe_smith_mask, log_p_card.exp(), torch.zeros_like(log_p_card))
@@ -340,8 +304,11 @@ class MacroActor(nn.Module):
             fam_choice = _sample_categorical_inverse_cdf(p_fam, u_t[:, 0])
             card_choice = _sample_categorical_inverse_cdf(p_card_safe, u_t[:, 1])
         else:
-            fam_choice = torch.multinomial(p_fam, 1).squeeze(-1)
-            card_choice = torch.multinomial(p_card_safe, 1).squeeze(-1)
+            fam_valid = torch.cat((batch.other_mask, batch.has_smith.unsqueeze(1)), dim=1)
+            p_fam_s = torch.where(torch.isfinite(p_fam), p_fam, fam_valid.to(p_fam.dtype))
+            p_card_s = torch.where(torch.isfinite(p_card_safe), p_card_safe, batch.safe_smith_mask.to(p_card_safe.dtype))
+            fam_choice = torch.multinomial(p_fam_s, 1).squeeze(-1)
+            card_choice = torch.multinomial(p_card_s, 1).squeeze(-1)
 
         is_smith = batch.has_smith & (fam_choice == max_c)
         native_choice = torch.where(is_smith, card_choice, fam_choice)
@@ -349,6 +316,33 @@ class MacroActor(nn.Module):
         smith_lp = safe_log_p_fam[:, -1] + safe_log_p_card.gather(1, card_choice.unsqueeze(1)).squeeze(1)
         chosen_lp = torch.where(is_smith, smith_lp, other_lp)
 
+        if batch.ids.device.type == "cuda":
+            # Single D2H sync for choices, log-probs, p_smith, has_smith, and finite check.
+            host = (
+                torch.cat(
+                    (
+                        native_choice.float(),
+                        chosen_lp,
+                        p_fam[:, -1],
+                        batch.has_smith.float(),
+                        raw_finite.float().unsqueeze(0),
+                    )
+                )
+                .cpu()
+                .tolist()
+            )
+            if host[-1] < 0.5:
+                raise ValueError("Non-finite raw macro logits")
+            n = batch.bsize
+            choices_out = [int(x) for x in host[:n]]
+            lps_out = host[n : 2 * n]
+            ps_vals = host[2 * n : 3 * n]
+            hs_vals = host[3 * n : 4 * n]
+            p_smiths = [float(ps) if hs > 0.5 else None for ps, hs in zip(ps_vals, hs_vals, strict=True)]
+            return choices_out, lps_out, p_smiths
+
+        if not bool(raw_finite.item()):
+            raise ValueError("Non-finite raw macro logits")
         p_smiths = [
             float(ps) if hs else None
             for ps, hs in zip(p_fam[:, -1].cpu().tolist(), batch.has_smith.cpu().tolist(), strict=True)

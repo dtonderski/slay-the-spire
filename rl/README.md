@@ -37,13 +37,14 @@ include `config.json`, `metrics.jsonl`, `best.pt` and `latest.pt`.
 
 Rollout collection runs in a native Rust worker pool (`rl/sts_rollout`, built
 automatically by `uv sync --project rl`) that steps games, encodes combat and
-macro observations from public `sts_env` observations, and feeds centralized
+macro observations from public `sts_env` observations, enforces a per-batch
+watchdog timeout with repro dumps and worker respawn, and feeds centralized
 batches directly to `--device` inference (`--collect-workers` controls Rust
-thread count; `0` selects the pure-Python reference collector). CUDA training
-compiles explicit pre-norm SDPA transformer encoders by default (`--no-compile`
-to disable) and supports optional encoder-only FP16 updates via
+thread count; `0` explicitly selects the pure-Python reference collector). CUDA
+training compiles explicit pre-norm SDPA transformer encoders by default
+(`--no-compile` to disable) and supports opt-in encoder-only FP16 updates via
 `--precision fp16` (rollouts, baseline value/log-prob checks, losses, and
-optimizer state remain FP32).
+optimizer state remain FP32, with FP16 epoch-0 log-prob drift logged alongside).
 
 W&B tracking is enabled automatically (`--wandb-mode online|offline|disabled`,
 project `--wandb-project sts-rl`) and **fail-open**: W&B errors warn once and

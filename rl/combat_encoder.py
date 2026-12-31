@@ -324,7 +324,7 @@ class CombatBatch[A]:
 
         kw: dict[str, Any] = {}
         if device is not None:
-            # One single H2D copy per dtype, zero intermediate copies or concatenations.
+            # Transfer in one H2D copy per dtype from Rust-packed contiguous buffers.
             f32_t = torch.from_numpy(f32_np.copy()).to(device) if f32_np.size else torch.empty(0, dtype=torch.float32, device=device)
             i64_t = torch.from_numpy(i64_np.copy()).to(device) if i64_np.size else torch.empty(0, dtype=torch.int64, device=device)
             u8_t = torch.from_numpy(u8_np.copy()).to(device) if u8_np.size else torch.empty(0, dtype=torch.bool, device=device)
@@ -785,6 +785,7 @@ class CombatTransformer(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(width)
         self._amp_dtype: torch.dtype | None = None
+        self._amp_allow_eval: bool = False
         object.__setattr__(self, "_encoder_fn", self._encode_sdpa)
         object.__setattr__(self, "_bias_encoder_fn", self._encode_with_key_bias)
 
@@ -819,9 +820,10 @@ class CombatTransformer(nn.Module):
         """
         return self._run_sdpa_layers(x, key_bias[:, None, None, :])
 
-    def set_amp_dtype(self, dtype: torch.dtype | None) -> None:
-        """Enable/disable CUDA autocast on the transformer encoder only (training grad passes)."""
+    def set_amp_dtype(self, dtype: torch.dtype | None, *, allow_eval: bool = False) -> None:
+        """Enable/disable CUDA autocast on the transformer encoder (training grad passes by default)."""
         self._amp_dtype = dtype
+        self._amp_allow_eval = allow_eval and dtype is not None
 
     def compile_encoder(self) -> None:
         """Compile transformer encoder without altering module state_dict keys."""
@@ -912,7 +914,11 @@ class CombatTransformer(nn.Module):
                     tokens.dtype
                 )
 
-        use_amp = self._amp_dtype is not None and device.type == "cuda" and torch.is_grad_enabled()
+        use_amp = (
+            self._amp_dtype is not None
+            and device.type == "cuda"
+            and (torch.is_grad_enabled() or self._amp_allow_eval)
+        )
         if use_dup_bias:
             key_bias = torch.where(padding, torch.full_like(log_w, float("-inf")), log_w)
             bias_fn = object.__getattribute__(self, "_bias_encoder_fn")

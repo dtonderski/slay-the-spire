@@ -947,4 +947,29 @@ impl MacroVocab {
     pub fn text_id(&self, s: &str) -> i64 {
         self.text0 + (blake2b_8_u64_le(s.as_bytes()) % TEXT_BUCKETS) as i64
     }
+
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (self.cards.len(), self.relics.len(), self.potions.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combat_vocab_tables_match_authoritative_fair_catalog_without_duplicates() {
+        let cat = fair_content_catalog();
+        let assert_same_set = |label: &str, table: &[&str], catalog: &[&str]| {
+            let t_set: BTreeSet<&str> = table.iter().copied().collect();
+            let c_set: BTreeSet<&str> = catalog.iter().copied().collect();
+            assert_eq!(t_set.len(), table.len(), "{label} has duplicate keys");
+            assert_eq!(t_set, c_set, "{label} drifted from fair_content_catalog");
+        };
+        assert_same_set("cards", &CARD_KEYS, &cat.cards);
+        assert_same_set("monsters", &MONSTER_KEYS, &cat.monsters);
+        assert_same_set("relics", &RELIC_KEYS, &cat.relics);
+        assert_same_set("potions", &POTION_KEYS, &cat.potions);
+        assert_same_set("powers", &POWER_KEYS, &cat.powers);
+    }
 }

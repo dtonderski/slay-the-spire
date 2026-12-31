@@ -19,7 +19,6 @@ from collector import (
     Objective,
     RustRolloutCollector,
     collect_episodes,
-    rust_rollout_available,
 )
 from models import HL_GAUSS_BINS, HL_GAUSS_SIGMA_RATIO, CombatActor, CombatCritic, MacroActor, MacroCritic
 from ppo import GAE_LAMBDA, PPOConfig, ppo_update
@@ -225,9 +224,7 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError(f"--lr-actor must be > 0, got {lr_actor}")
 
     if args.collect_workers is None:
-        args.collect_workers = (
-            min(12, max(1, (os.cpu_count() or 1) // 2)) if rust_rollout_available() else 0
-        )
+        args.collect_workers = min(12, max(1, (os.cpu_count() or 1) // 2))
 
     objective: Objective = args.objective
     hl_vmin = -2.0 if objective == "heart" else -1.0
@@ -357,7 +354,11 @@ def main(argv: list[str] | None = None) -> None:
     total_train_episodes = 0
     last_iteration = 0
 
-    pool = RustRolloutCollector(num_threads=args.collect_workers) if args.collect_workers > 0 else None
+    pool = (
+        RustRolloutCollector(num_threads=args.collect_workers, hang_dump_dir=out_dir)
+        if args.collect_workers > 0
+        else None
+    )
 
     def collect_batch(seeds: list[str], pseeds: list[int], *, greedy: bool, record_steps: bool) -> CollectedBatch:
         if pool is not None:
