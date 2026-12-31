@@ -459,6 +459,7 @@ class TestV1Correctness(unittest.TestCase):
     def test_stasis_merge_pads_to_max_enemy_width(self) -> None:
         """Merging a Stasis chunk (width 3) with a wider non-Stasis chunk (width 7) aligns Stasis to enemy width."""
         from dataclasses import replace
+        from combat_encoder import N_SELECTION_KINDS
 
         st = State.new("101", ascension=0, final_act=False)
         dec = st.decision()
@@ -1182,6 +1183,162 @@ class TestV1Correctness(unittest.TestCase):
             t_off.update_summary({"wall_seconds": 0.5, "checkpoint_dir": str(offline_dir)})
             t_off.finish()
             self.assertFalse(t_off.active)
+
+    def test_combat_dup_pile_log_count_bias_matches_expanded_reference(self) -> None:
+        """Floating per-key src_key_padding_mask matches expanded [B*H, L, L] bias in forward and backward."""
+        from dataclasses import replace
+        from combat_encoder import N_SELECTION_KINDS
+
+        states = []
+        for s in ("101", "102", "103"):
+            st = State.new(s, ascension=0, final_act=False)
+            dec = st.decision()
+            while dec.observation.kind != "combat":
+                dec = st.step(dec.actions[0])
+            states.append(st)
+        decs = [st.decision() for st in states]
+        base, _ = build_combat_batch(
+            NumericBatch(State.numeric_decisions(states)),
+            np.zeros((len(states), RUN_CONTEXT_DIM), dtype=np.float32),
+            [d.revision for d in decs],
+            [len(d.actions) for d in decs],
+        )
+        self.assertGreater(base.pile_ids.shape[1], 0)
+        lc = np.zeros_like(base.pile_log_count)
+        lc[:, : min(3, lc.shape[1])] = np.log(np.arange(2, 2 + min(3, lc.shape[1]), dtype=np.float32))
+        # Also put a non-zero value on an invalid slot to ensure pile_valid masking works.
+        lc = np.where(base.pile_valid, lc, 99.0).astype(np.float32)
+        dup_host = replace(base, has_pile_dups=True, pile_log_count=lc)
+        nodup_host = replace(base, has_pile_dups=False, pile_log_count=np.zeros_like(lc))
+
+        dev = torch.device("cpu")
+        tb_dup = dup_host.to_device(dev)
+        tb_nodup = nodup_host.to_device(dev)
+
+        def _expanded_ref_forward(bb, batch):
+            bsize = batch.bsize
+            gw = bb.group_embed.weight
+            parts = [
+                bb.summary_embed.weight.view(1, 1, bb.width).expand(bsize, 1, bb.width),
+                (bb.player_proj(batch.p_vec) + gw[0]).unsqueeze(1),
+                (bb.sel_ctx_proj(torch.nn.functional.one_hot(batch.sel_kind, num_classes=N_SELECTION_KINDS).to(gw.dtype)) + gw[8]).unsqueeze(1),
+            ]
+            vparts = [torch.ones((bsize, 3), dtype=torch.bool, device=dev)]
+            wparts = [gw.new_zeros((bsize, 3))]
+            if batch.hand_ids.shape[1] > 0:
+                hf = torch.cat((bb.card_embed(batch.hand_ids), batch.hand_state), dim=-1)
+                parts.append(bb.card_proj(hf) + gw[1])
+                vparts.append(batch.hand_valid)
+                wparts.append(gw.new_zeros((bsize, batch.hand_ids.shape[1])))
+            pf = torch.cat((bb.card_embed(batch.pile_ids), batch.pile_state), dim=-1)
+            parts.append(bb.card_proj(pf) + bb.group_embed(batch.pile_group))
+            vparts.append(batch.pile_valid)
+            wparts.append(batch.pile_log_count.to(gw.dtype) * batch.pile_valid.to(gw.dtype))
+            if batch.e_ids.shape[1] > 0:
+                st_slot = gw.new_zeros((bsize, batch.e_ids.shape[1], pf.shape[-1]))
+                ef = torch.cat((bb.enemy_embed(batch.e_ids), batch.e_state, st_slot), dim=-1)
+                parts.append(bb.enemy_proj(ef) + gw[5])
+                vparts.append(batch.e_valid)
+                wparts.append(gw.new_zeros((bsize, batch.e_ids.shape[1])))
+            if batch.r_ids.shape[1] > 0:
+                parts.append(bb.relic_proj(torch.cat((bb.relic_embed(batch.r_ids), batch.r_vals), dim=-1)) + gw[6])
+                vparts.append(batch.r_valid)
+                wparts.append(gw.new_zeros((bsize, batch.r_ids.shape[1])))
+            if batch.po_ids.shape[1] > 0:
+                parts.append(bb.potion_proj(bb.potion_embed(batch.po_ids)) + gw[7])
+                vparts.append(batch.po_valid)
+                wparts.append(gw.new_zeros((bsize, batch.po_ids.shape[1])))
+            if batch.sel_ids.shape[1] > 0:
+                sf = torch.cat((bb.card_embed(batch.sel_ids), batch.sel_state), dim=-1)
+                parts.append(bb.card_proj(sf) + bb.sel_flag_proj(batch.sel_flags) + gw[9])
+                vparts.append(batch.sel_valid)
+                wparts.append(gw.new_zeros((bsize, batch.sel_ids.shape[1])))
+            tokens = torch.cat(parts, dim=1)
+            valid_all = torch.cat(vparts, dim=1)
+            log_w_all = torch.cat(wparts, dim=1)
+            compact_l = int(batch.total_lens.max())
+            if compact_l < tokens.shape[1]:
+                dst = (valid_all.long().cumsum(dim=1) - 1).clamp(min=0)
+                vf = valid_all.to(tokens.dtype)
+                tokens = tokens.new_zeros((bsize, compact_l, bb.width)).scatter_add(
+                    1, dst.unsqueeze(-1).expand(-1, -1, bb.width), tokens * vf.unsqueeze(-1)
+                )
+                log_w = log_w_all.new_zeros((bsize, compact_l)).scatter_add(1, dst, log_w_all * vf)
+                padding = torch.arange(compact_l, device=dev).unsqueeze(0) >= valid_all.sum(dim=1, keepdim=True)
+            else:
+                log_w = log_w_all
+                padding = ~valid_all
+            key_bias = torch.where(padding, torch.full_like(log_w, float("-inf")), log_w)
+            nhead = bb.encoder.layers[0].self_attn.num_heads
+            attn_bias = key_bias.unsqueeze(1).expand(bsize, compact_l, compact_l).repeat_interleave(nhead, dim=0)
+            x = tokens
+            for layer in bb.encoder.layers:
+                h = layer.norm1(x)
+                ao, _ = layer.self_attn(h, h, h, attn_mask=attn_bias, need_weights=False)
+                x = x + ao
+                x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+            return bb.norm(x)[:, 0]
+
+        torch.manual_seed(7)
+        actor = CombatActor(width=32, layers=2, heads=4).to(dev)
+        critic = CombatCritic(width=32, layers=2, heads=4).to(dev)
+        with torch.no_grad():
+            actor.policy_query.weight.normal_(0, 0.2)
+            critic.value_head.weight.normal_(0, 0.2)
+
+        # Ensure log-count bias is genuinely active (shifts summary embedding vs nodup)
+        s_dup, _ = actor.backbone(tb_dup)
+        s_nodup, _ = actor.backbone(tb_nodup)
+        self.assertGreater(float((s_dup - s_nodup).abs().max().item()), 1e-3)
+
+        # Exact forward + backward gradient parity vs expanded [B*H, L, L] reference
+        actor.zero_grad()
+        s_dup.sum().backward()
+        cand_grads = {n: p.grad.detach().clone() for n, p in actor.named_parameters() if p.grad is not None}
+
+        actor.zero_grad()
+        s_ref = _expanded_ref_forward(actor.backbone, tb_dup)
+        s_ref.sum().backward()
+        self.assertTrue(torch.allclose(s_dup.detach(), s_ref.detach(), atol=1e-5))
+        self.assertFalse(bool(torch.isnan(s_dup).any().item()))
+        for n, p in actor.named_parameters():
+            if p.grad is not None:
+                self.assertTrue(torch.allclose(cand_grads[n], p.grad, atol=1e-5), f"Grad mismatch in {n}")
+
+        # Exact parity under eval() + no_grad() AND eval() + inference_mode()
+        # (Guards against PyTorch BetterTransformer fastpath corrupting float src_key_padding_mask.)
+        actor.eval()
+        with torch.no_grad():
+            s_ng, _ = actor.backbone(tb_dup)
+            l_ng, v_ng = actor.logits(tb_dup, check_finite=True)
+            self.assertFalse(bool(torch.isnan(s_ng).any().item()))
+            self.assertTrue(torch.allclose(s_ng, s_ref.detach(), atol=1e-5))
+        with torch.inference_mode():
+            s_inf, _ = actor.backbone(tb_dup)
+            l_inf, v_inf = actor.logits(tb_dup, check_finite=True)
+            self.assertFalse(bool(torch.isnan(s_inf).any().item()))
+            self.assertTrue(torch.allclose(s_inf, s_ref.detach(), atol=1e-5))
+            self.assertTrue(torch.allclose(l_inf[v_inf], l_ng[v_ng], atol=1e-5))
+
+        # compile_encoder() preserves state_dict keys unchanged
+        pre_keys = list(actor.state_dict().keys())
+        actor.backbone.compile_encoder()
+        self.assertEqual(list(actor.state_dict().keys()), pre_keys)
+
+        # Critic forward + backward parity vs expanded [B*H, L, L] reference
+        critic.zero_grad()
+        v_dup = critic(tb_dup)
+        v_dup.sum().backward()
+        c_grads = {n: p.grad.detach().clone() for n, p in critic.named_parameters() if p.grad is not None}
+        critic.zero_grad()
+        centers = critic.get_buffer("_bin_centers")
+        v_ref = (torch.softmax(critic.value_head(_expanded_ref_forward(critic.backbone, tb_dup)), dim=-1) * centers).sum(dim=-1)
+        v_ref.sum().backward()
+        self.assertFalse(bool(torch.isnan(v_dup).any().item()))
+        self.assertTrue(torch.allclose(v_dup.detach(), v_ref.detach(), atol=1e-5))
+        for n, p in critic.named_parameters():
+            if p.grad is not None:
+                self.assertTrue(torch.allclose(c_grads[n], p.grad, atol=1e-5), f"Critic grad mismatch in {n}")
 
 
 if __name__ == "__main__":

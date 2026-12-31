@@ -5,6 +5,7 @@ from typing import Any, get_args
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from sts_sim import ACTION_KINDS, CardKey, CounterKey, MonsterKey, PotionKey, PowerKey, RelicKey
 from sts_sim.observations.combat import IntentCategory, SelectionKind, SlimeSize
 from torch import Tensor, nn
@@ -689,10 +690,37 @@ class CombatTransformer(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(width)
         object.__setattr__(self, "_encoder_fn", self.encoder)
+        object.__setattr__(self, "_bias_encoder_fn", self._encode_with_key_bias)
+
+    def _encode_with_key_bias(self, x: Tensor, key_bias: Tensor) -> Tensor:
+        """Apply encoder layers with a broadcast [B, 1, 1, L] float SDPA mask.
+
+        Bypasses nn.TransformerEncoder's C++ fastpath, which corrupts floating
+        src_key_padding_mask under no_grad()/inference_mode() in PyTorch 2.14.
+        """
+        bsize, seq_l, width = x.shape
+        attn_mask = key_bias[:, None, None, :]
+        for layer in self.encoder.layers:
+            assert isinstance(layer, nn.TransformerEncoderLayer)
+            sa = layer.self_attn
+            assert sa.in_proj_weight is not None and sa.in_proj_bias is not None
+            nhead = sa.num_heads
+            head_dim = width // nhead
+            h = layer.norm1(x)
+            q, k, v = F.linear(h, sa.in_proj_weight, sa.in_proj_bias).chunk(3, dim=-1)
+            q = q.view(bsize, seq_l, nhead, head_dim).transpose(1, 2)
+            k = k.view(bsize, seq_l, nhead, head_dim).transpose(1, 2)
+            v = v.view(bsize, seq_l, nhead, head_dim).transpose(1, 2)
+            ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            ctx = ctx.transpose(1, 2).contiguous().view(bsize, seq_l, width)
+            x = x + F.linear(ctx, sa.out_proj.weight, sa.out_proj.bias)
+            x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+        return x
 
     def compile_encoder(self) -> None:
         """Compile transformer encoder without altering module state_dict keys."""
         object.__setattr__(self, "_encoder_fn", torch.compile(self.encoder, dynamic=True))
+        object.__setattr__(self, "_bias_encoder_fn", torch.compile(self._encode_with_key_bias, dynamic=True))
 
     def forward(self, batch: CombatBatch[Tensor]) -> tuple[Tensor, CombatActionFeatures]:
         bsize = batch.bsize
@@ -706,15 +734,18 @@ class CombatTransformer(nn.Module):
 
         token_parts: list[Tensor] = [summary_tok, p_tok, sel_ctx_tok]
         valid_parts: list[Tensor] = [torch.ones((bsize, 3), dtype=torch.bool, device=device)]
+        pile_start = 3
 
         if batch.hand_ids.shape[1] > 0:
             hand_feat = torch.cat((self.card_embed(batch.hand_ids), batch.hand_state), dim=-1)
             token_parts.append(self.card_proj(hand_feat) + gw[1])
             valid_parts.append(batch.hand_valid)
+            pile_start += batch.hand_ids.shape[1]
         else:
             hand_feat = p_tok.new_zeros((bsize, 0, CARD_FEATURE_DIM))
 
-        if batch.pile_ids.shape[1] > 0:
+        pile_w = batch.pile_ids.shape[1]
+        if pile_w > 0:
             pile_feat = torch.cat((self.card_embed(batch.pile_ids), batch.pile_state), dim=-1)
             token_parts.append(self.card_proj(pile_feat) + self.group_embed(batch.pile_group))
             valid_parts.append(batch.pile_valid)
@@ -753,54 +784,33 @@ class CombatTransformer(nn.Module):
         tokens = torch.cat(token_parts, dim=1)
         valid_all = torch.cat(valid_parts, dim=1)
         compact_l = int(batch.total_lens.max())
-        if batch.has_pile_dups:
-            log_w_parts = [p_tok.new_zeros((bsize, 3))]
-            if batch.hand_ids.shape[1] > 0:
-                log_w_parts.append(p_tok.new_zeros((bsize, batch.hand_ids.shape[1])))
-            if batch.pile_ids.shape[1] > 0:
-                log_w_parts.append(batch.pile_log_count.to(p_tok.dtype))
-            if batch.e_ids.shape[1] > 0:
-                log_w_parts.append(p_tok.new_zeros((bsize, batch.e_ids.shape[1])))
-            if batch.r_ids.shape[1] > 0:
-                log_w_parts.append(p_tok.new_zeros((bsize, batch.r_ids.shape[1])))
-            if batch.po_ids.shape[1] > 0:
-                log_w_parts.append(p_tok.new_zeros((bsize, batch.po_ids.shape[1])))
-            if batch.sel_ids.shape[1] > 0:
-                log_w_parts.append(p_tok.new_zeros((bsize, batch.sel_ids.shape[1])))
-            log_w_all = torch.cat(log_w_parts, dim=1)
-            if compact_l < tokens.shape[1]:
-                dst = (valid_all.long().cumsum(dim=1) - 1).clamp(min=0)
-                v_f = valid_all.to(tokens.dtype)
-                masked_tok = tokens * v_f.unsqueeze(-1)
-                tokens = tokens.new_zeros((bsize, compact_l, self.width)).scatter_add(
-                    1, dst.unsqueeze(-1).expand(-1, -1, self.width), masked_tok
+        use_dup_bias = batch.has_pile_dups and pile_w > 0
+        if compact_l < tokens.shape[1]:
+            dst = (valid_all.long().cumsum(dim=1) - 1).clamp(min=0)
+            v_f = valid_all.to(tokens.dtype)
+            masked_tok = tokens * v_f.unsqueeze(-1)
+            tokens = tokens.new_zeros((bsize, compact_l, self.width)).scatter_add(
+                1, dst.unsqueeze(-1).expand(-1, -1, self.width), masked_tok
+            )
+            padding = torch.arange(compact_l, device=device).unsqueeze(0) >= valid_all.sum(dim=1, keepdim=True)
+            if use_dup_bias:
+                pile_lc = batch.pile_log_count.to(tokens.dtype) * batch.pile_valid.to(tokens.dtype)
+                log_w = tokens.new_zeros((bsize, compact_l)).scatter_add(
+                    1, dst[:, pile_start : pile_start + pile_w], pile_lc
                 )
-                log_w = log_w_all.new_zeros((bsize, compact_l)).scatter_add(1, dst, log_w_all * v_f)
-                padding = torch.arange(compact_l, device=device).unsqueeze(0) >= valid_all.sum(dim=1, keepdim=True)
-            else:
-                log_w = log_w_all
-                padding = ~valid_all
-            key_bias = torch.where(padding, torch.full_like(log_w, float("-inf")), log_w)
-            nhead = self.encoder.layers[0].self_attn.num_heads
-            attn_bias = key_bias.unsqueeze(1).expand(bsize, compact_l, compact_l).repeat_interleave(nhead, dim=0)
-            x = tokens
-            for layer in self.encoder.layers:
-                h = layer.norm1(x)
-                attn_out, _ = layer.self_attn(h, h, h, attn_mask=attn_bias, need_weights=False)
-                x = x + attn_out
-                x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
-            hidden = self.norm(x)
         else:
-            if compact_l < tokens.shape[1]:
-                dst = (valid_all.long().cumsum(dim=1) - 1).clamp(min=0)
-                masked_tok = tokens * valid_all.unsqueeze(-1).to(tokens.dtype)
-                tokens = tokens.new_zeros((bsize, compact_l, self.width)).scatter_add(
-                    1, dst.unsqueeze(-1).expand(-1, -1, self.width), masked_tok
+            padding = ~valid_all
+            if use_dup_bias:
+                log_w = tokens.new_zeros((bsize, compact_l))
+                log_w[:, pile_start : pile_start + pile_w] = batch.pile_log_count.to(tokens.dtype) * batch.pile_valid.to(
+                    tokens.dtype
                 )
-                padding = torch.arange(compact_l, device=device).unsqueeze(0) >= valid_all.sum(dim=1, keepdim=True)
-            else:
-                padding = ~valid_all
 
+        if use_dup_bias:
+            key_bias = torch.where(padding, torch.full_like(log_w, float("-inf")), log_w)
+            bias_fn = object.__getattribute__(self, "_bias_encoder_fn")
+            hidden = self.norm(bias_fn(tokens, key_bias))
+        else:
             encoder_fn = object.__getattribute__(self, "_encoder_fn")
             hidden = self.norm(encoder_fn(tokens, src_key_padding_mask=padding))
         return hidden[:, 0], CombatActionFeatures(hand=hand_feat, enemies=e_feat, potions=po_feat, selection=sel_opt_feat)
