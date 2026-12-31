@@ -304,7 +304,7 @@ def main(argv: list[str] | None = None) -> None:
     last_iteration = 0
 
     pool = (
-        RolloutWorkerPool(args.collect_workers, width=args.width, layers=args.layers)
+        RolloutWorkerPool(args.collect_workers, width=args.width, layers=args.layers, hang_dump_dir=out_dir)
         if args.collect_workers > 0
         else None
     )

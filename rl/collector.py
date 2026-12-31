@@ -1,12 +1,17 @@
 """Wave-batched natural A0 Act-1 & Heart collector with parallel Rust stepping and CPU worker pool."""
 
+import faulthandler
 import hashlib
 import math
 import multiprocessing as mp
+import multiprocessing.connection
 import os
 import random
+import signal
+import time
 from dataclasses import dataclass, field, replace
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -628,6 +633,8 @@ def collect_episodes(
 def _rollout_worker_loop(conn, width: int, layers: int) -> None:
     os.environ["STS_NUMERIC_THREADS"] = "1"
     torch.set_num_threads(1)
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
     device = torch.device("cpu")
     ca, ma = CombatActor(width=width, layers=layers), MacroActor(width=width, layers=layers)
     ca.eval()
@@ -656,19 +663,48 @@ def _rollout_worker_loop(conn, width: int, layers: int) -> None:
 class RolloutWorkerPool:
     """Persistent CPU worker pool for parallel episode collection and host collation."""
 
-    def __init__(self, num_workers: int, *, width: int = 64, layers: int = 2) -> None:
+    def __init__(
+        self,
+        num_workers: int,
+        *,
+        width: int = 64,
+        layers: int = 2,
+        batch_timeout_s: float = 180.0,
+        hang_dump_dir: Path | None = None,
+    ) -> None:
         if num_workers < 1:
             raise ValueError("num_workers must be >= 1")
         self.num_workers = num_workers
-        ctx = mp.get_context("spawn")
-        self._conns, self._procs = [], []
+        self._width = width
+        self._layers = layers
+        self.batch_timeout_s = batch_timeout_s
+        self.hang_dump_dir = hang_dump_dir
+        self._ctx = mp.get_context("spawn")
+        self._conns: list[Any] = []
+        self._procs: list[Any] = []
         for _ in range(num_workers):
-            p_conn, c_conn = ctx.Pipe()
-            proc = ctx.Process(target=_rollout_worker_loop, args=(c_conn, width, layers), daemon=True)
-            proc.start()
-            c_conn.close()
-            self._conns.append(p_conn)
+            conn, proc = self._spawn_worker()
+            self._conns.append(conn)
             self._procs.append(proc)
+
+    def _spawn_worker(self) -> tuple[Any, Any]:
+        p_conn, c_conn = self._ctx.Pipe()
+        proc = self._ctx.Process(target=_rollout_worker_loop, args=(c_conn, self._width, self._layers), daemon=True)
+        proc.start()
+        c_conn.close()
+        return p_conn, proc
+
+    def _respawn_worker(self, idx: int) -> None:
+        proc = self._procs[idx]
+        conn = self._conns[idx]
+        if proc.is_alive():
+            proc.kill()
+        proc.join(timeout=5.0)
+        try:
+            conn.close()
+        except OSError:
+            pass
+        self._conns[idx], self._procs[idx] = self._spawn_worker()
 
     def collect(
         self,
@@ -686,16 +722,117 @@ class RolloutWorkerPool:
         ca_sd = {k: v.detach().cpu().numpy() for k, v in combat_actor.state_dict().items()}
         ma_sd = {k: v.detach().cpu().numpy() for k, v in macro_actor.state_dict().items()}
         n, active = len(seeds), min(self.num_workers, len(seeds))
+        worker_seeds = [seeds[w::active] for w in range(active)]
+        worker_pseeds = [policy_seeds[w::active] for w in range(active)]
         for w in range(active):
-            self._conns[w].send((ca_sd, ma_sd, seeds[w::active], policy_seeds[w::active], objective, greedy, max_actions, env_master_seed, record_steps))
+            self._conns[w].send(
+                (ca_sd, ma_sd, worker_seeds[w], worker_pseeds[w], objective, greedy, max_actions, env_master_seed, record_steps)
+            )
 
-        raw: list[CollectedBatch] = [self._conns[w].recv() for w in range(active)]
+        pending = {self._conns[w]: w for w in range(active)}
+        raw: list[CollectedBatch | None] = [None] * active
+        deadline = time.monotonic() + self.batch_timeout_s
+        while pending:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            ready: list[Any] = multiprocessing.connection.wait(list(pending.keys()), timeout=min(rem, 1.0))
+            for conn in ready:
+                w = pending.pop(conn)
+                try:
+                    raw[w] = conn.recv()
+                except EOFError:
+                    raw[w] = None
+
+        if pending:
+            hung_workers = sorted(pending.values())
+            for w in hung_workers:
+                proc = self._procs[w]
+                if proc.is_alive() and proc.pid is not None and hasattr(signal, "SIGUSR1"):
+                    try:
+                        os.kill(proc.pid, signal.SIGUSR1)
+                    except OSError:
+                        pass
+            time.sleep(0.2)
+            for w in hung_workers:
+                dump_note = ""
+                if self.hang_dump_dir is not None:
+                    dump_path = self.hang_dump_dir / f"hang_repro_{int(time.time())}_w{w}.pt"
+                    torch.save(
+                        {
+                            "combat_actor": combat_actor.state_dict(),
+                            "macro_actor": macro_actor.state_dict(),
+                            "seeds": worker_seeds[w],
+                            "policy_seeds": worker_pseeds[w],
+                            "objective": objective,
+                            "greedy": greedy,
+                            "max_actions": max_actions,
+                            "env_master_seed": env_master_seed,
+                        },
+                        dump_path,
+                    )
+                    dump_note = f" (repro saved to {dump_path})"
+                msg = f"Worker {w} timed out after {self.batch_timeout_s:.0f}s{dump_note}"
+                print(f"[WARN watchdog] {msg}", flush=True)
+                self._respawn_worker(w)
+                empty_i = np.empty(0, dtype=np.int64)
+                empty_f = np.empty(0, dtype=np.float32)
+                raw[w] = CollectedBatch(
+                    episodes=[
+                        EpisodeResult(s, "error", [], None, 0, 0, 0, 0, BehaviorCounts(), error=msg)
+                        for s in worker_seeds[w]
+                    ],
+                    combat_chunks=[],
+                    combat_actions=empty_i,
+                    combat_log_probs=empty_f,
+                    combat_returns=empty_f,
+                    macro_chunks=[],
+                    macro_actions=empty_i,
+                    macro_log_probs=empty_f,
+                    macro_returns=empty_f,
+                )
+
+        for w in range(active):
+            if raw[w] is None:
+                self._respawn_worker(w)
+                empty_i = np.empty(0, dtype=np.int64)
+                empty_f = np.empty(0, dtype=np.float32)
+                raw[w] = CollectedBatch(
+                    episodes=[
+                        EpisodeResult(s, "error", [], None, 0, 0, 0, 0, BehaviorCounts(), error=f"Worker {w} exited unexpectedly")
+                        for s in worker_seeds[w]
+                    ],
+                    combat_chunks=[],
+                    combat_actions=empty_i,
+                    combat_log_probs=empty_f,
+                    combat_returns=empty_f,
+                    macro_chunks=[],
+                    macro_actions=empty_i,
+                    macro_log_probs=empty_f,
+                    macro_returns=empty_f,
+                )
+
+        completed = [b for b in raw if b is not None]
         ordered: list[EpisodeResult | None] = [None] * n
-        for w, b in enumerate(raw):
+        for w, b in enumerate(completed):
             for j, ep in enumerate(b.episodes):
                 ordered[w + j * active] = ep
-        c_with = [b for b in raw if b.combat_chunks]
-        m_with = [b for b in raw if b.macro_chunks]
+        if any(ep is None or ep.total_reward is None for ep in ordered):
+            empty_i = np.empty(0, dtype=np.int64)
+            empty_f = np.empty(0, dtype=np.float32)
+            return CollectedBatch(
+                episodes=[ep for ep in ordered if ep is not None],
+                combat_chunks=[],
+                combat_actions=empty_i,
+                combat_log_probs=empty_f,
+                combat_returns=empty_f,
+                macro_chunks=[],
+                macro_actions=empty_i,
+                macro_log_probs=empty_f,
+                macro_returns=empty_f,
+            )
+        c_with = [b for b in completed if b.combat_chunks]
+        m_with = [b for b in completed if b.macro_chunks]
 
         return CollectedBatch(
             episodes=[ep for ep in ordered if ep is not None],

@@ -730,6 +730,20 @@ class TestV1Correctness(unittest.TestCase):
         self.assertLess(sh_metrics["combat/actor_epochs_run"], 4.0)
         self.assertLess(sh_metrics["macro/epoch0_max_lp_err"], 1e-4)
         self.assertTrue(any(not torch.equal(p, q) for p, q in zip(mc_sh.value_head.parameters(), vh_before, strict=True)))
+
+        # Verify RolloutWorkerPool watchdog catches a hung worker, dumps repro, respawns, and recovers
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with RolloutWorkerPool(1, width=32, layers=1, batch_timeout_s=0.001, hang_dump_dir=tmp_path) as pool:
+                timed_out = pool.collect(["1001", "1002"], [1, 2], ca_sh, ma_sh, objective="act1", greedy=True, record_steps=False)
+                self.assertTrue(any(ep.status == "error" for ep in timed_out.episodes))
+                self.assertTrue(list(tmp_path.glob("hang_repro_*.pt")))
+                pool.batch_timeout_s = 30.0
+                recovered = pool.collect(["1001", "1002"], [1, 2], ca_sh, ma_sh, objective="act1", greedy=True, record_steps=False)
+                self.assertEqual(len(recovered.episodes), 2)
+                self.assertTrue(all(ep.status != "error" for ep in recovered.episodes))
         self.assertLess(metrics["macro/epoch0_max_lp_err"], 1e-4)
         stats = summarize_episodes(eps, 1.0)
         for key in ("heart_win_rate", "act4_entry_rate", "act3_clear_rate", "all_keys_rate", "mean_floor"):
