@@ -326,8 +326,14 @@ public class GameStateListener {
         // However, the state may not be finished changing, so we need to do some additional checks.
         if (newScreen != previousScreen || newScreenUp != previousScreenUp || newPhase != previousPhase) {
             if (inCombat) {
-                // In combat, newScreenUp being true indicates an action that requires our immediate attention.
-                if (newScreenUp) {
+                // In combat, newScreenUp being true indicates an action that
+                // requires our immediate attention (e.g. Turn-1 Gambling Chip
+                // HAND_SELECT or Toolbox CARD_REWARD), but BattleStartEffect
+                // initializes public monster intents asynchronously via
+                // MonsterGroup.showIntent(). Wait until active monsters leave
+                // Intent.DEBUG so modal combat boundaries do not publish
+                // uninitialized intents (FIDL02220).
+                if (isCombatModalBoundaryReady(newScreenUp, monsterIntentsAreInitialized())) {
                     return true;
                 }
                 // In combat, if no screen is up, we should wait for all actions to complete before indicating a state change.
@@ -342,7 +348,7 @@ public class GameStateListener {
                 // boundary. The non-interactive externalChange case below
                 // uses this guard too; an owned input screen is a distinct
                 // interaction-ready boundary, not a quiescent end of turn.
-                else if (quiescentCombatBoundaryIsReady()) {
+                else if (!newScreenUp && quiescentCombatBoundaryIsReady()) {
                     return true;
                 }
 
@@ -370,7 +376,8 @@ public class GameStateListener {
         // work remains queued; requiring an empty queue would deadlock them.
         // An arbitrary overlay (map, deck view) is not evidence of ownership,
         // and this must not fall back to "any screenUp during combat."
-        if (externalChange && inCombat && newScreenUp
+        if (externalChange && inCombat
+                && isCombatModalBoundaryReady(newScreenUp, monsterIntentsAreInitialized())
                 && (endTurnInputOwnerIsWaiting(newScreen) || combatSelectOwnerIsWaiting(newScreen))) {
             return true;
         }
@@ -394,7 +401,8 @@ public class GameStateListener {
             return true;
         }
         // In a grid select screen, if a confirm screen comes up or goes away, it doesn't change any other state.
-        if (newScreen == AbstractDungeon.CurrentScreen.GRID) {
+        if (newScreen == AbstractDungeon.CurrentScreen.GRID
+                && (!inCombat || monsterIntentsAreInitialized())) {
             boolean newGridSelectConfirmUp = AbstractDungeon.gridSelectScreen.confirmScreenUp;
             if (previousScreen == AbstractDungeon.CurrentScreen.GRID && newGridSelectConfirmUp != previousGridSelectConfirmUp) {
                 return true;
@@ -472,6 +480,10 @@ public class GameStateListener {
     }
 
     private static boolean monsterIntentsAreInitialized() {
+        if (AbstractDungeon.getMonsters() == null
+                || AbstractDungeon.getMonsters().monsters == null) {
+            return true;
+        }
         for (AbstractMonster monster : AbstractDungeon.getMonsters().monsters) {
             if (!monster.isDeadOrEscaped()
                     && monster.intent == AbstractMonster.Intent.DEBUG) {
@@ -549,6 +561,13 @@ public class GameStateListener {
             boolean monsterIntentsInitialized
     ) {
         return !endTurnQueued && actionManagerQuiescent && monsterIntentsInitialized;
+    }
+
+    static boolean isCombatModalBoundaryReady(
+            boolean screenUp,
+            boolean monsterIntentsInitialized
+    ) {
+        return screenUp && monsterIntentsInitialized;
     }
 
     private static boolean endTurnInputOwnerIsWaiting(AbstractDungeon.CurrentScreen screen) {
