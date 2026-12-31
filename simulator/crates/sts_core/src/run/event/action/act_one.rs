@@ -356,7 +356,7 @@ pub(super) fn apply_act_one_event_action(
             ));
         }
         Event::ShiningLight if screen.stage == 0 && choice_index == 0 => {
-            let loss = shining_light_hp_loss(next.max_hp);
+            let loss = shining_light_hp_loss(next.max_hp, next.ascension);
             lose_event_hp(next, loss);
             upgrade_random_deck_cards(next, 2)?;
             next.event = Some(make_event_screen(
@@ -494,7 +494,7 @@ pub(super) fn apply_act_one_event_action(
                 });
             }
             1 if choice_index == 0 => {
-                next.gain_gold(SSSSSERPENT_GOLD)?;
+                next.gain_gold(ssssserpent_gold(next.ascension))?;
                 next.queue_pending_obtain_card(DOUBT_ID);
                 next.event = Some(EventScreen {
                     event: Event::TheSsssserpent,
