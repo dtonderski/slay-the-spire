@@ -331,7 +331,9 @@ const ORB_WALKER_A2_LASER_DAMAGE: i32 = 11;
 const ORB_WALKER_CLAW_DAMAGE: i32 = 15;
 const ORB_WALKER_A2_CLAW_DAMAGE: i32 = 16;
 const ORB_WALKER_STRENGTH_UP: i32 = 3;
+const ORB_WALKER_A17_STRENGTH_UP: i32 = 5;
 const DARKLING_CHOMP_DAMAGE: i32 = 8;
+const DARKLING_A2_CHOMP_DAMAGE: i32 = 9;
 const DARKLING_BLOCK: i32 = 12;
 const BANDIT_BEAR_MAUL_DAMAGE: i32 = 18;
 const BANDIT_BEAR_A2_MAUL_DAMAGE: i32 = 20;
@@ -2031,7 +2033,7 @@ pub fn target_beyond_encounter_spawn_for_key_with_misc_rng(
                 neow_lament,
                 vec![TargetSpawnPower {
                     id: "Generic Strength Up Power",
-                    amount: ORB_WALKER_STRENGTH_UP,
+                    amount: orb_walker_strength_up(ascension),
                 }],
             );
             let damage = orb_walker_laser_damage(ascension);
@@ -2054,18 +2056,39 @@ pub fn target_beyond_encounter_spawn_for_key_with_misc_rng(
             neow_lament,
             misc_rng,
         )),
-        "Spire Growth" => Some(vec![target_definition_spawn(&SPIRE_GROWTH_A0, neow_lament)]),
+        "Spire Growth" => {
+            let mut spawn = target_definition_spawn(&SPIRE_GROWTH_A0, neow_lament);
+            spawn.max_hp = spire_growth_max_hp(ascension);
+            spawn.current_hp = if neow_lament { 1 } else { spawn.max_hp };
+            Some(vec![spawn])
+        }
         "Maw" => Some(vec![target_definition_spawn(&MAW_A0, neow_lament)]),
         "Writhing Mass" => {
             let mut spawn = target_definition_spawn(&WRITHING_MASS_A0, neow_lament);
+            spawn.max_hp = if ascension >= 7 {
+                175
+            } else {
+                WRITHING_MASS_A0.hp
+            };
+            spawn.current_hp = if neow_lament { 1 } else { spawn.max_hp };
             spawn.powers.push(TargetSpawnPower {
                 id: "Malleable",
                 amount: WRITHING_MASS_MALLEABLE,
             });
             Some(vec![spawn])
         }
-        "Giant Head" => Some(vec![target_definition_spawn(&GIANT_HEAD_A0, neow_lament)]),
-        "Nemesis" => Some(vec![target_definition_spawn(&NEMESIS_A0, neow_lament)]),
+        "Giant Head" => {
+            let mut spawn = target_definition_spawn(&GIANT_HEAD_A0, neow_lament);
+            spawn.max_hp = giant_head_max_hp(ascension);
+            spawn.current_hp = if neow_lament { 1 } else { spawn.max_hp };
+            Some(vec![spawn])
+        }
+        "Nemesis" => {
+            let mut spawn = target_definition_spawn(&NEMESIS_A0, neow_lament);
+            spawn.max_hp = nemesis_max_hp(ascension);
+            spawn.current_hp = if neow_lament { 1 } else { spawn.max_hp };
+            Some(vec![spawn])
+        }
         "Reptomancer" => Some(target_reptomancer_encounter_spawn(
             seed,
             floor_num,
@@ -2122,6 +2145,23 @@ fn target_jaw_worm_horde_spawn(
     };
 
     let mut spawns = Vec::with_capacity(3);
+    let starting_strength = if ascension >= 17 {
+        JAW_WORM_A17_BELLOW_STRENGTH
+    } else if ascension >= 2 {
+        JAW_WORM_A2_BELLOW_STRENGTH
+    } else {
+        JAW_WORM_HORDE_STARTING_STRENGTH
+    };
+    let starting_block = if ascension >= 17 {
+        JAW_WORM_A17_BELLOW_BLOCK
+    } else {
+        JAW_WORM_HORDE_STARTING_BLOCK
+    };
+    let chomp_damage = if ascension >= 2 {
+        JAW_WORM_A2_CHOMP_DAMAGE
+    } else {
+        JAW_WORM_CHOMP_DAMAGE
+    };
     for _ in 0..3 {
         let max_hp = hp_range.roll(&mut hp_rng);
         let mut spawn = target_combat_entry_spawn(
@@ -2130,16 +2170,16 @@ fn target_jaw_worm_horde_spawn(
             neow_lament,
             vec![TargetSpawnPower {
                 id: "Strength",
-                amount: JAW_WORM_HORDE_STARTING_STRENGTH,
+                amount: starting_strength,
             }],
         );
-        spawn.block = JAW_WORM_HORDE_STARTING_BLOCK;
+        spawn.block = starting_block;
         let roll = ai_rng.random_int(99);
         if roll < 25 {
             spawn.intent = TargetSpawnIntent::Attack {
-                damage: JAW_WORM_CHOMP_DAMAGE,
+                damage: chomp_damage,
             };
-            spawn.rolled_attack_damage = Some(JAW_WORM_CHOMP_DAMAGE);
+            spawn.rolled_attack_damage = Some(chomp_damage);
         } else if roll < 55 {
             spawn.intent = TargetSpawnIntent::AttackAndBlock {
                 damage: JAW_WORM_THRASH_DAMAGE,
@@ -2148,8 +2188,8 @@ fn target_jaw_worm_horde_spawn(
             spawn.rolled_attack_damage = Some(JAW_WORM_THRASH_DAMAGE);
         } else {
             spawn.intent = TargetSpawnIntent::StrengthAndBlock {
-                strength: JAW_WORM_BELLOW_STRENGTH,
-                block: JAW_WORM_BELLOW_BLOCK,
+                strength: starting_strength,
+                block: starting_block,
             };
         }
         spawns.push(spawn);
@@ -2298,11 +2338,7 @@ fn target_ancient_shape_spawn(
     } else {
         EXPLODER_ATTACK_DAMAGE
     };
-    let spiker_thorns = if ascension >= 2 {
-        SPIKER_A2_THORNS
-    } else {
-        SPIKER_THORNS
-    };
+    let spiker_thorns = spiker_starting_thorns(ascension);
 
     match name {
         "Spiker" => target_combat_entry_spawn(
@@ -2321,10 +2357,15 @@ fn target_ancient_shape_spawn(
             Vec::new(),
         ),
         "Exploder" => {
-            let _constructor_hp_roll = hp_rng.random_int(0);
+            let max_hp = if ascension >= 7 {
+                hp_rng.random_int_range(30, 35)
+            } else {
+                let _constructor_hp_roll = hp_rng.random_int(0);
+                EXPLODER_A0.hp
+            };
             let mut spawn = target_combat_entry_spawn(
                 "Exploder",
-                EXPLODER_A0.hp,
+                max_hp,
                 neow_lament,
                 vec![TargetSpawnPower {
                     id: "Explosive",
@@ -3957,7 +3998,12 @@ pub fn monster_state_for_ascension(
             },
             // Orb Walker GenericStrengthUpPower — amount applied each end of turn.
             strength_up: if definition.content_id == ORB_WALKER_ID {
-                ORB_WALKER_STRENGTH_UP
+                orb_walker_strength_up(ascension)
+            } else {
+                0
+            },
+            strength: if definition.content_id == AWAKENED_ONE_ID && ascension >= 4 {
+                2
             } else {
                 0
             },
@@ -4655,9 +4701,14 @@ fn target_darkling_next_intent_from_roll_inner(
     }
 
     if roll < 40 {
+        // Darkling.getMove: monsters.lastIndexOf(this) % 2 != 0 rerolls Chomp.
         if !move_history.ends_with(&[1]) && monster_index.is_multiple_of(2) {
             MonsterIntent::AttackMultiple {
-                damage: DARKLING_CHOMP_DAMAGE,
+                damage: if ascension >= 2 {
+                    DARKLING_A2_CHOMP_DAMAGE
+                } else {
+                    DARKLING_CHOMP_DAMAGE
+                },
                 hits: 2,
             }
         } else {
@@ -4781,13 +4832,15 @@ pub fn target_maw_next_intent_from_roll(
 
 #[must_use]
 pub fn target_spire_growth_next_intent_from_roll(
-    moves_executed: u32,
+    _moves_executed: u32,
     move_history: &[u8],
     roll: i32,
     player_constricted: bool,
     ascension: u8,
 ) -> MonsterIntent {
-    if moves_executed == 0 && ascension >= 17 && !player_constricted {
+    // SpireGrowth.getMove forces Constrict on any turn at A17+ when the player
+    // is not Constricted and Constrict was not the previous move.
+    if ascension >= 17 && !player_constricted && !last_move(move_history, 2) {
         return spire_growth_constrict_intent(ascension);
     }
     if roll < 50 && !last_two_moves(move_history, 1) {
@@ -5026,8 +5079,16 @@ pub fn target_repulsor_next_intent_from_roll(
     }
 }
 
+fn orb_walker_strength_up(ascension: u8) -> i32 {
+    if ascension >= 17 {
+        ORB_WALKER_A17_STRENGTH_UP
+    } else {
+        ORB_WALKER_STRENGTH_UP
+    }
+}
+
 fn transient_attack_base_damage(ascension: u8) -> i32 {
-    if ascension >= 4 {
+    if ascension >= 2 {
         TRANSIENT_A4_ATTACK_DAMAGE
     } else {
         TRANSIENT_ATTACK_DAMAGE
@@ -7660,7 +7721,7 @@ fn source_backed_complex_monster_intent(
                 ascension,
                 TRANSIENT_ATTACK_DAMAGE,
                 TRANSIENT_A4_ATTACK_DAMAGE,
-                4,
+                2,
             ),
         },
         WRITHING_MASS_ID => match moves_executed % 5 {
@@ -14682,6 +14743,86 @@ mod tests {
                 weak: 5,
                 vulnerable: 5,
             }
+        );
+    }
+
+    #[test]
+    fn act3_monsters_match_a2_through_a19_bytecode() {
+        // Awakened One A4+ starting Strength 2 (persists alongside A19+ Regen 15).
+        let ao_a3 = monster_state_for_ascension(&AWAKENED_ONE_A0, MonsterId::new(1), 3);
+        let ao_a4 = monster_state_for_ascension(&AWAKENED_ONE_A0, MonsterId::new(1), 4);
+        assert_eq!(ao_a3.powers.strength, 0);
+        assert_eq!(ao_a4.powers.strength, 2);
+
+        // Orb Walker A17+ Generic Strength Up 5.
+        let ow_a16 = monster_state_for_ascension(&ORB_WALKER_A0, MonsterId::new(1), 16);
+        let ow_a17 = monster_state_for_ascension(&ORB_WALKER_A0, MonsterId::new(1), 17);
+        assert_eq!(ow_a16.powers.strength_up, 3);
+        assert_eq!(ow_a17.powers.strength_up, 5);
+
+        // Jaw Worm Horde A2+ / A17+ stats.
+        let horde_a17 = target_jaw_worm_horde_spawn(7, 35, 17, false);
+        assert_eq!(horde_a17[0].block, 9);
+        assert_eq!(horde_a17[0].powers[0].amount, 5);
+
+        // Darkling A2+ Chomp 9 on even indices (lastIndexOf(this) % 2 == 0).
+        let mut rng_idx0 = StsRng::new(9);
+        assert_eq!(
+            target_darkling_next_intent_from_roll_with_rng(&[3], 10, 0, 10, 2, &mut rng_idx0),
+            MonsterIntent::AttackMultiple { damage: 9, hits: 2 }
+        );
+        let mut rng_idx1 = StsRng::new(9);
+        let idx1_intent =
+            target_darkling_next_intent_from_roll_with_rng(&[3], 10, 1, 10, 2, &mut rng_idx1);
+        assert!(!matches!(
+            idx1_intent,
+            MonsterIntent::AttackMultiple { hits: 2, .. }
+        ));
+        let mut rng_idx2 = StsRng::new(9);
+        assert_eq!(
+            target_darkling_next_intent_from_roll_with_rng(&[3], 10, 2, 10, 2, &mut rng_idx2),
+            MonsterIntent::AttackMultiple { damage: 9, hits: 2 }
+        );
+
+        // Spire Growth A17+ forces Constrict on later turns when not constricted.
+        assert_eq!(
+            target_spire_growth_next_intent_from_roll(3, &[1], 10, false, 17),
+            spire_growth_constrict_intent(17)
+        );
+        assert_eq!(
+            target_spire_growth_next_intent_from_roll(3, &[2], 10, false, 17),
+            spire_growth_quick_tackle_intent(17)
+        );
+
+        // Transient A2+ base damage 40 (not A4+).
+        assert_eq!(transient_attack_damage(0, 1).expect("ok"), 30);
+        assert_eq!(transient_attack_damage(0, 2).expect("ok"), 40);
+
+        // Spiker A17+ spawn Thorns 7; Exploder A7+ HP in 30..=35.
+        let mut hp_rng = StsRng::new(11);
+        let spiker = target_ancient_shape_spawn("Spiker", &mut hp_rng, 17, false);
+        assert_eq!(spiker.powers[0].amount, 7);
+        let exploder = target_ancient_shape_spawn("Exploder", &mut hp_rng, 7, false);
+        assert!((30..=35).contains(&exploder.max_hp));
+
+        // Act 3 fixed-HP spawns scale for A7+/A8+.
+        assert_eq!(
+            target_beyond_encounter_spawn_for_key(1, 35, "Spire Growth", 7, false).unwrap()[0]
+                .max_hp,
+            190
+        );
+        assert_eq!(
+            target_beyond_encounter_spawn_for_key(1, 35, "Writhing Mass", 7, false).unwrap()[0]
+                .max_hp,
+            175
+        );
+        assert_eq!(
+            target_beyond_encounter_spawn_for_key(1, 35, "Giant Head", 8, false).unwrap()[0].max_hp,
+            520
+        );
+        assert_eq!(
+            target_beyond_encounter_spawn_for_key(1, 35, "Nemesis", 8, false).unwrap()[0].max_hp,
+            200
         );
     }
 }
