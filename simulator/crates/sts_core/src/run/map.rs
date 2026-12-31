@@ -1138,7 +1138,7 @@ fn target_spawn_monster_state(
         monster.moves_executed = 1;
     }
     if spawn.name == "Jaw Worm"
-        && spawn.block == 6
+        && spawn.block > 0
         && spawn
             .powers
             .iter()

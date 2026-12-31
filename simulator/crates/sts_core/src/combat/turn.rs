@@ -1683,6 +1683,11 @@ fn execute_generic_monster_intent(
         // Warp END still runs that same action (FIDL01566); skip only the
         // duplicate-queue replay that would stack a second Head Slam.
         crate::power::apply_player_draw_reduction(&mut state.player.powers, 1)?;
+        // TimeEater.takeTurn (move 4) also queues 2 Slimed to discard on A19+.
+        if ascension >= 19 && state.player.hp > 0 {
+            let allocated_card_id_through = state.max_authoritative_card_instance_id();
+            add_cards_to_discard(&mut state.piles, SLIMED_ID, 2, allocated_card_id_through)?;
+        }
     }
     let monster = &state.monsters[index];
     let half_dead_relic_death = monster.escaped
@@ -1951,7 +1956,7 @@ fn execute_generic_monster_intent(
             record_target_move(&mut state.monsters[index]);
         }
         if state.monsters[index].alive {
-            apply_transient_fading_after_turn(&mut state.monsters, actor_id);
+            apply_transient_fading_after_turn(&mut state.monsters, actor_id, state.ascension);
         }
     }
     revive_player_if_available(state)?;
@@ -2794,14 +2799,19 @@ fn apply_turn_transition_block_loss(state: &mut CombatState) {
     }
 }
 
-fn apply_transient_fading_after_turn(monsters: &mut [crate::MonsterState], actor_id: MonsterId) {
+fn apply_transient_fading_after_turn(
+    monsters: &mut [crate::MonsterState],
+    actor_id: MonsterId,
+    ascension: u8,
+) {
     let Some(monster) = monsters
         .iter_mut()
         .find(|monster| monster.id == actor_id && monster.content_id == TRANSIENT_ID)
     else {
         return;
     };
-    if monster.moves_executed < 5 {
+    let fading_turns = if ascension >= 17 { 6 } else { 5 };
+    if monster.moves_executed < fading_turns {
         return;
     }
     monster.alive = false;
