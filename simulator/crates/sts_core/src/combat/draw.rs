@@ -539,6 +539,29 @@ mod tests {
     }
 
     #[test]
+    fn bag_of_preparation_before_snecko_eye_randomizes_its_opening_draws() {
+        // QLFM00071: SneckoEye.atPreBattle runs before BagOfPreparation.atBattleStart
+        // regardless of relic-bar order, so the 2 Bag of Preparation cards are drawn
+        // under Confusion and consume cardRandomRng.
+        let mut state = CombatState::initial_fixture();
+        state.piles.hand.clear();
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(1), crate::content::cards::DEFEND_R_ID),
+            CardInstance::new(CardId::new(2), crate::content::cards::THUNDERCLAP_ID),
+        ];
+        state.rng.card_random_rng = crate::rng::StsRng::new(42);
+        let relics = vec![Relic::BagOfPreparation, Relic::SneckoEye];
+
+        crate::relic::apply_start_of_combat_relics(&mut state, &relics)
+            .expect("Bag of Preparation + Snecko Eye combat start");
+
+        assert_eq!(state.player.powers.confusion, 1);
+        assert_eq!(state.piles.hand.len(), 2);
+        assert!(state.piles.hand.iter().all(|card| card.temp_cost.is_some()));
+        assert_eq!(state.rng.card_random_rng.counter(), 2);
+    }
+
+    #[test]
     fn snecko_eye_without_confusion_does_not_randomize_drawn_costs() {
         let mut state = CombatState::initial_fixture();
         state.player.authority.relics.push(Relic::SneckoEye);
