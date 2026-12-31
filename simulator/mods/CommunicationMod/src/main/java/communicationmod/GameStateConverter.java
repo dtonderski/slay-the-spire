@@ -911,6 +911,9 @@ public class GameStateConverter {
         if (potion instanceof PotionSlot) {
             canDiscard = canUse = false;
         }
+        if (potion.targetRequired && AbstractDungeon.isScreenUp) {
+            canUse = false;
+        }
         jsonPotion.put("can_use", canUse);
         jsonPotion.put("can_discard", canDiscard);
         jsonPotion.put("requires_target", potion.isThrown);
