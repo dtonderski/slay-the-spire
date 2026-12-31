@@ -456,6 +456,9 @@ pub fn clear_player_debuffs(powers: &mut PlayerPowers) {
     // Fasting's EnergyDownPower is DEBUFF; remove its future-turn penalty,
     // without refunding any energy already spent or lost this turn.
     powers.fasting = 0;
+    // DrawReductionPower is DEBUFF and restores gameHandSize on removal.
+    powers.draw_reduction = 0;
+    powers.draw_reduction_first_draw_seen = false;
 }
 
 fn apply_player_debuff(
@@ -626,6 +629,11 @@ mod tests {
         assert_eq!(powers.artifact, 0);
         assert_eq!(apply_player_draw_reduction(&mut powers, 1), Ok(true));
         assert_eq!(powers.draw_reduction, 1);
+        assert!(!powers.draw_reduction_first_draw_seen);
+        powers.draw_reduction_first_draw_seen = true;
+
+        clear_player_debuffs(&mut powers);
+        assert_eq!(powers.draw_reduction, 0);
         assert!(!powers.draw_reduction_first_draw_seen);
     }
 

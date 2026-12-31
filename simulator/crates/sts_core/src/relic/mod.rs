@@ -3469,6 +3469,44 @@ mod tests {
     }
 
     #[test]
+    fn orange_pellets_cleanses_draw_reduction_no_block_and_just_applied_flags() {
+        // FIDL00645: Orange Pellets triggering on Time Eater's 12th card
+        // cleanses Draw Reduction (DEBUFF), restoring a full 5-card draw next
+        // turn. NoBlockPower (Panic Button) is also DEBUFF; EndTurnDeathPower
+        // (Blasphemy) is BUFF and must remain.
+        let mut state = CombatState::initial_fixture();
+        state.player.authority.relics.push(Relic::OrangePellets);
+        state.player.powers.draw_reduction = 1;
+        state.player.powers.draw_reduction_first_draw_seen = true;
+        state.player.no_block_turns = 2;
+        state.player.powers.weak = 2;
+        state.player.weak_just_applied = true;
+        state.player.powers.frail = 2;
+        state.player.frail_just_applied = true;
+        state.player.powers.vulnerable = 2;
+        state.player.vulnerable_just_applied = true;
+        state.player.powers.end_turn_death = 1;
+
+        apply_orange_pellets_on_card_play(&mut state, CardType::Skill).unwrap();
+        apply_orange_pellets_on_card_play(&mut state, CardType::Attack).unwrap();
+        assert!(apply_orange_pellets_on_card_play(&mut state, CardType::Power).unwrap());
+
+        assert_eq!(state.player.powers.draw_reduction, 0);
+        assert!(!state.player.powers.draw_reduction_first_draw_seen);
+        assert_eq!(state.player.no_block_turns, 0);
+        assert_eq!(state.player.powers.weak, 0);
+        assert!(!state.player.weak_just_applied);
+        assert_eq!(state.player.powers.frail, 0);
+        assert!(!state.player.frail_just_applied);
+        assert_eq!(state.player.powers.vulnerable, 0);
+        assert!(!state.player.vulnerable_just_applied);
+        assert_eq!(
+            state.player.powers.end_turn_death, 1,
+            "EndTurnDeathPower is BUFF and must not be cleansed"
+        );
+    }
+
+    #[test]
     fn red_skull_activation_and_removal_fail_without_partial_state() {
         let mut activation = CombatState::initial_fixture();
         activation.relics.push(Relic::RedSkull);
