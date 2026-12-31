@@ -14,6 +14,15 @@ pub fn ironclad_starter_deck_for_ascension(ascension: u8) -> Vec<CardInstance> {
     let mut deck = Vec::with_capacity(STRIKE_COUNT + DEFEND_COUNT + BASH_COUNT + 1);
     let mut next_id = 1_u64;
 
+    // In AbstractDungeon.<init>, dungeonTransitionSetup() calls
+    // player.masterDeck.addToTop(new AscendersBane()) before
+    // player.initializeStarterDeck() appends the class starter cards,
+    // placing Ascender's Bane at index 0.
+    if AscensionConfig::new(ascension).ascenders_bane_in_deck() {
+        deck.push(CardInstance::new(CardId::new(next_id), ASCENDERS_BANE_ID));
+        next_id += 1;
+    }
+
     for _ in 0..STRIKE_COUNT {
         deck.push(CardInstance::new(CardId::new(next_id), STRIKE_R_ID));
         next_id += 1;
@@ -25,10 +34,6 @@ pub fn ironclad_starter_deck_for_ascension(ascension: u8) -> Vec<CardInstance> {
     for _ in 0..BASH_COUNT {
         deck.push(CardInstance::new(CardId::new(next_id), BASH_ID));
         next_id += 1;
-    }
-
-    if AscensionConfig::new(ascension).ascenders_bane_in_deck() {
-        deck.push(CardInstance::new(CardId::new(next_id), ASCENDERS_BANE_ID));
     }
 
     deck

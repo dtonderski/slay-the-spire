@@ -2,7 +2,7 @@ mod support;
 
 use sts_core::adapter_internals::{
     apply_combat_action,
-    content::cards::{ASCENDERS_BANE_ID, STRIKE_R_ID},
+    content::cards::{ASCENDERS_BANE_ID, BASH_ID, DEFEND_R_ID, STRIKE_R_ID},
     content::deck::ironclad_starter_deck_for_ascension,
     content::monsters::{
         boss_monsters_for_ascension, monster_state_for_ascension, AWAKENED_ONE_A0,
@@ -72,14 +72,43 @@ fn boss_max_hp_uses_exact_vanilla_ascension_values() {
 
 #[test]
 fn a10_starter_deck_includes_ascenders_bane() {
-    let run = RunState::combat_fixture_with_ascension(10);
-
+    let a9_ids: Vec<_> = ironclad_starter_deck_for_ascension(9)
+        .into_iter()
+        .map(|card| card.content_id)
+        .collect();
     assert_eq!(
-        run.deck
-            .iter()
-            .filter(|card| card.content_id == ASCENDERS_BANE_ID)
-            .count(),
-        1
+        a9_ids,
+        vec![
+            STRIKE_R_ID,
+            STRIKE_R_ID,
+            STRIKE_R_ID,
+            STRIKE_R_ID,
+            STRIKE_R_ID,
+            DEFEND_R_ID,
+            DEFEND_R_ID,
+            DEFEND_R_ID,
+            DEFEND_R_ID,
+            BASH_ID,
+        ]
+    );
+
+    let run = RunState::combat_fixture_with_ascension(10);
+    let a10_ids: Vec<_> = run.deck.iter().map(|card| card.content_id).collect();
+    assert_eq!(
+        a10_ids,
+        vec![
+            ASCENDERS_BANE_ID,
+            STRIKE_R_ID,
+            STRIKE_R_ID,
+            STRIKE_R_ID,
+            STRIKE_R_ID,
+            STRIKE_R_ID,
+            DEFEND_R_ID,
+            DEFEND_R_ID,
+            DEFEND_R_ID,
+            DEFEND_R_ID,
+            BASH_ID,
+        ]
     );
 }
 
