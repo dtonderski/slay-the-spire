@@ -1,13 +1,9 @@
-"""Wave-batched natural A0 Act-1 & Heart collector with parallel Rust stepping and CPU worker pool."""
+"""Wave-batched natural A0 Act-1 & Heart collector (native Rust pool + Python reference)."""
 
-import faulthandler
 import hashlib
+import importlib
 import math
-import multiprocessing as mp
-import multiprocessing.connection
-import os
 import random
-import signal
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -664,89 +660,95 @@ def collect_episodes(
     return _pack_collected_batch([r.done for r in runners if r.done is not None], record_steps)
 
 
-def _rollout_worker_loop(conn, width: int, layers: int, macro_logit_cap: float | None = None) -> None:
-    os.environ["STS_NUMERIC_THREADS"] = "1"
-    torch.set_num_threads(1)
-    if hasattr(signal, "SIGUSR1"):
-        faulthandler.register(signal.SIGUSR1, all_threads=True)
-    device = torch.device("cpu")
-    ca = CombatActor(width=width, layers=layers)
-    ma = MacroActor(width=width, layers=layers, logit_cap=macro_logit_cap)
-    ca.eval()
-    ma.eval()
-
-    while (msg := conn.recv()) is not None:
-        ca_sd, ma_sd, seeds, policy_seeds, objective, greedy, max_actions, env_master_seed, record_steps = msg
-        ca.load_state_dict({k: torch.from_numpy(v) for k, v in ca_sd.items()})
-        ma.load_state_dict({k: torch.from_numpy(v) for k, v in ma_sd.items()})
-        conn.send(
-            collect_episodes(
-                seeds,
-                policy_seeds,
-                ca,
-                ma,
-                device=device,
-                objective=objective,
-                greedy=greedy,
-                max_actions=max_actions,
-                env_master_seed=env_master_seed,
-                record_steps=record_steps,
-            )
-        )
+def _load_sts_rollout() -> Any | None:
+    try:
+        return importlib.import_module("_sts_rollout")
+    except ImportError:
+        return None
 
 
-class RolloutWorkerPool:
-    """Persistent CPU worker pool for parallel episode collection and host collation."""
+def rust_rollout_available() -> bool:
+    """Return True if the native `_sts_rollout` Rust extension module is importable."""
+    return _load_sts_rollout() is not None
+
+
+def _episode_from_rust(d: dict[str, Any]) -> EpisodeResult:
+    return EpisodeResult(
+        seed=str(d["seed"]),
+        status=d["status"],
+        steps=[],
+        total_reward=d["total_reward"],
+        accepted_actions=int(d["accepted_actions"]),
+        furthest_act1_floor=int(d["furthest_act1_floor"]),
+        final_deck_size=int(d["final_deck_size"]),
+        final_upgrades=int(d["final_upgrades"]),
+        behavior=BehaviorCounts(**d["behavior"]),
+        progress=RunProgress(**d["progress"]),
+        error=d["error"],
+    )
+
+
+class RustRolloutCollector:
+    """Native Rust rollout pool + fair combat/macro encoders feeding centralized GPU/CPU inference."""
 
     def __init__(
         self,
-        num_workers: int,
+        num_threads: int | None = None,
         *,
-        width: int = 64,
-        layers: int = 2,
-        macro_logit_cap: float | None = None,
         batch_timeout_s: float = 180.0,
         hang_dump_dir: Path | None = None,
     ) -> None:
-        if num_workers < 1:
-            raise ValueError("num_workers must be >= 1")
-        self.num_workers = num_workers
-        self._width = width
-        self._layers = layers
-        self._macro_logit_cap = macro_logit_cap
-        self.batch_timeout_s = batch_timeout_s
-        self.hang_dump_dir = hang_dump_dir
-        self._ctx = mp.get_context("spawn")
-        self._conns: list[Any] = []
-        self._procs: list[Any] = []
-        for _ in range(num_workers):
-            conn, proc = self._spawn_worker()
-            self._conns.append(conn)
-            self._procs.append(proc)
+        mod = _load_sts_rollout()
+        if mod is None:
+            raise RuntimeError(
+                "Native `_sts_rollout` extension is not built. Run `uv sync --project rl` "
+                "(or pass `--collect-workers 0` to use the pure-Python reference collector)."
+            )
+        if num_threads is not None and num_threads < 1:
+            raise ValueError("num_threads must be >= 1")
+        if batch_timeout_s <= 0.0:
+            raise ValueError("batch_timeout_s must be > 0")
+        self._pool: Any = mod.RolloutPool(num_threads)
+        self.num_threads: int = int(self._pool.num_threads)
+        self.batch_timeout_s: float = float(batch_timeout_s)
+        self.hang_dump_dir: Path | None = hang_dump_dir
 
-    def _spawn_worker(self) -> tuple[Any, Any]:
-        p_conn, c_conn = self._ctx.Pipe()
-        proc = self._ctx.Process(
-            target=_rollout_worker_loop,
-            args=(c_conn, self._width, self._layers, self._macro_logit_cap),
-            daemon=True,
+    def _timeout_result(
+        self,
+        seeds: list[str],
+        policy_seeds: list[int],
+        combat_actor: CombatActor,
+        macro_actor: MacroActor,
+        *,
+        objective: Objective,
+        greedy: bool,
+        max_actions: int,
+        env_master_seed: int,
+    ) -> CollectedBatch:
+        dump_note = ""
+        if self.hang_dump_dir is not None:
+            dump_path = self.hang_dump_dir / f"hang_repro_{int(time.time())}.pt"
+            torch.save(
+                {
+                    "combat_actor": combat_actor.state_dict(),
+                    "macro_actor": macro_actor.state_dict(),
+                    "seeds": seeds,
+                    "policy_seeds": policy_seeds,
+                    "objective": objective,
+                    "greedy": greedy,
+                    "max_actions": max_actions,
+                    "env_master_seed": env_master_seed,
+                },
+                dump_path,
+            )
+            dump_note = f" (repro saved to {dump_path})"
+        msg = f"Rollout timed out after {self.batch_timeout_s:.1f}s{dump_note}"
+        print(f"[WARN watchdog] {msg}", flush=True)
+        return _empty_collected_batch(
+            [EpisodeResult(s, "error", [], None, 0, 0, 0, 0, BehaviorCounts(), error=msg) for s in seeds]
         )
-        proc.start()
-        c_conn.close()
-        return p_conn, proc
 
-    def _respawn_worker(self, idx: int) -> None:
-        proc = self._procs[idx]
-        conn = self._conns[idx]
-        if proc.is_alive():
-            proc.kill()
-        proc.join(timeout=5.0)
-        try:
-            conn.close()
-        except OSError:
-            pass
-        self._conns[idx], self._procs[idx] = self._spawn_worker()
-
+    @torch.no_grad()
     def collect(
         self,
         seeds: list[str],
@@ -754,127 +756,90 @@ class RolloutWorkerPool:
         combat_actor: CombatActor,
         macro_actor: MacroActor,
         *,
+        device: torch.device,
         objective: Objective = "act1",
         greedy: bool = False,
         max_actions: int | None = None,
         env_master_seed: int = 20261230,
         record_steps: bool = True,
     ) -> CollectedBatch:
-        ca_sd = {k: v.detach().cpu().numpy() for k, v in combat_actor.state_dict().items()}
-        ma_sd = {k: v.detach().cpu().numpy() for k, v in macro_actor.state_dict().items()}
-        n, active = len(seeds), min(self.num_workers, len(seeds))
-        worker_seeds = [seeds[w::active] for w in range(active)]
-        worker_pseeds = [policy_seeds[w::active] for w in range(active)]
-        for w in range(active):
-            self._conns[w].send(
-                (ca_sd, ma_sd, worker_seeds[w], worker_pseeds[w], objective, greedy, max_actions, env_master_seed, record_steps)
-            )
-
-        pending = {self._conns[w]: w for w in range(active)}
-        raw: list[CollectedBatch | None] = [None] * active
+        if objective not in ("act1", "heart"):
+            raise ValueError(f"Unsupported objective: {objective}")
+        if len(seeds) != len(policy_seeds):
+            raise ValueError("seeds and policy_seeds must have the same length")
+        if not seeds:
+            return _empty_collected_batch([])
+        limit = (MAX_ACTIONS_HEART if objective == "heart" else MAX_ACTIONS_ACT1) if max_actions is None else max_actions
+        combat_actor.eval()
+        macro_actor.eval()
         deadline = time.monotonic() + self.batch_timeout_s
-        while pending:
+
+        def remaining_ms() -> int:
             rem = deadline - time.monotonic()
             if rem <= 0.0:
-                break
-            ready: list[Any] = multiprocessing.connection.wait(list(pending.keys()), timeout=min(rem, 1.0))
-            for conn in ready:
-                w = pending.pop(conn)
-                try:
-                    raw[w] = conn.recv()
-                except EOFError:
-                    raw[w] = None
+                raise TimeoutError("Rollout batch deadline exceeded")
+            return max(1, int(rem * 1000.0))
 
-        if pending:
-            hung_workers = sorted(pending.values())
-            for w in hung_workers:
-                proc = self._procs[w]
-                if proc.is_alive() and proc.pid is not None and hasattr(signal, "SIGUSR1"):
-                    try:
-                        os.kill(proc.pid, signal.SIGUSR1)
-                    except OSError:
-                        pass
-            time.sleep(0.2)
-            for w in hung_workers:
-                dump_note = ""
-                if self.hang_dump_dir is not None:
-                    dump_path = self.hang_dump_dir / f"hang_repro_{int(time.time())}_w{w}.pt"
-                    torch.save(
-                        {
-                            "combat_actor": combat_actor.state_dict(),
-                            "macro_actor": macro_actor.state_dict(),
-                            "seeds": worker_seeds[w],
-                            "policy_seeds": worker_pseeds[w],
-                            "objective": objective,
-                            "greedy": greedy,
-                            "max_actions": max_actions,
-                            "env_master_seed": env_master_seed,
-                        },
-                        dump_path,
-                    )
-                    dump_note = f" (repro saved to {dump_path})"
-                msg = f"Worker {w} timed out after {self.batch_timeout_s:.0f}s{dump_note}"
-                print(f"[WARN watchdog] {msg}", flush=True)
-                self._respawn_worker(w)
-                raw[w] = _empty_collected_batch(
-                    [
-                        EpisodeResult(s, "error", [], None, 0, 0, 0, 0, BehaviorCounts(), error=msg)
-                        for s in worker_seeds[w]
-                    ]
-                )
+        try:
+            self._pool.start_batch(
+                seeds,
+                [int(s) for s in policy_seeds],
+                objective=objective,
+                max_actions=limit,
+                env_master_seed=env_master_seed,
+                record_steps=record_steps,
+                greedy=greedy,
+                timeout_ms=remaining_ms(),
+            )
 
-        for w in range(active):
-            if raw[w] is None:
-                self._respawn_worker(w)
-                raw[w] = _empty_collected_batch(
-                    [
-                        EpisodeResult(s, "error", [], None, 0, 0, 0, 0, BehaviorCounts(), error=f"Worker {w} exited unexpectedly")
-                        for s in worker_seeds[w]
-                    ]
-                )
+            while (wave := self._pool.next_wave(timeout_ms=remaining_ms())) is not None:
+                kind, bdict, u_bytes, _ep_indices = wave
+                if kind == "combat":
+                    cb = CombatBatch.from_packed_buffers(bdict, device=device)
+                    uniforms = None if greedy else np.frombuffer(u_bytes, dtype=np.float32).copy()
+                    choices, lps = combat_actor.act(cb, greedy=greedy, uniforms=uniforms)
+                    self._pool.step_wave(choices, lps, None, timeout_ms=remaining_ms())
+                else:
+                    mb = MacroBatch.from_packed_buffers(bdict, device=device)
+                    uniforms_m = None if greedy else np.frombuffer(u_bytes, dtype=np.float32).reshape(-1, 2).copy()
+                    choices, lps, p_smiths = macro_actor.act(mb, greedy=greedy, uniforms=uniforms_m)
+                    self._pool.step_wave(choices, lps, p_smiths, timeout_ms=remaining_ms())
+        except TimeoutError:
+            return self._timeout_result(
+                seeds,
+                policy_seeds,
+                combat_actor,
+                macro_actor,
+                objective=objective,
+                greedy=greedy,
+                max_actions=limit,
+                env_master_seed=env_master_seed,
+            )
 
-        completed = [b for b in raw if b is not None]
-        ordered: list[EpisodeResult | None] = [None] * n
-        for w, b in enumerate(completed):
-            for j, ep in enumerate(b.episodes):
-                ordered[w + j * active] = ep
-        if any(ep is None or ep.total_reward is None for ep in ordered):
-            return _empty_collected_batch([ep for ep in ordered if ep is not None])
-        c_with = [b for b in completed if b.combat_chunks]
-        m_with = [b for b in completed if b.macro_chunks]
-        s_with = [b for b in completed if len(b.step_is_macro) > 0]
-
+        fin = self._pool.finish_batch()
+        episodes = [_episode_from_rust(ep) for ep in fin["episodes"]]
+        cb_raw = fin["combat_batch"]
+        mb_raw = fin["macro_batch"]
         return CollectedBatch(
-            episodes=[ep for ep in ordered if ep is not None],
-            combat_chunks=[c for b in c_with for c in b.combat_chunks],
-            combat_actions=np.concatenate([b.combat_actions for b in c_with]) if c_with else np.empty(0, dtype=np.int64),
-            combat_log_probs=np.concatenate([b.combat_log_probs for b in c_with]) if c_with else np.empty(0, dtype=np.float32),
-            combat_returns=np.concatenate([b.combat_returns for b in c_with]) if c_with else np.empty(0, dtype=np.float32),
-            macro_chunks=[m for b in m_with for m in b.macro_chunks],
-            macro_actions=np.concatenate([b.macro_actions for b in m_with]) if m_with else np.empty(0, dtype=np.int64),
-            macro_log_probs=np.concatenate([b.macro_log_probs for b in m_with]) if m_with else np.empty(0, dtype=np.float32),
-            macro_returns=np.concatenate([b.macro_returns for b in m_with]) if m_with else np.empty(0, dtype=np.float32),
-            step_is_macro=np.concatenate([b.step_is_macro for b in s_with]) if s_with else np.empty(0, dtype=np.bool_),
-            step_rewards=np.concatenate([b.step_rewards for b in s_with]) if s_with else np.empty(0, dtype=np.float32),
-            step_dones=np.concatenate([b.step_dones for b in s_with]) if s_with else np.empty(0, dtype=np.bool_),
+            episodes=episodes,
+            combat_chunks=[CombatBatch.from_packed_buffers(cb_raw, device=None)] if cb_raw is not None else [],
+            combat_actions=np.frombuffer(fin["combat_actions"], dtype=np.int64).copy(),
+            combat_log_probs=np.frombuffer(fin["combat_log_probs"], dtype=np.float32).copy(),
+            combat_returns=np.frombuffer(fin["combat_returns"], dtype=np.float32).copy(),
+            macro_chunks=[MacroBatch.from_packed_buffers(mb_raw, device=None)] if mb_raw is not None else [],
+            macro_actions=np.frombuffer(fin["macro_actions"], dtype=np.int64).copy(),
+            macro_log_probs=np.frombuffer(fin["macro_log_probs"], dtype=np.float32).copy(),
+            macro_returns=np.frombuffer(fin["macro_returns"], dtype=np.float32).copy(),
+            step_is_macro=np.frombuffer(fin["step_is_macro"], dtype=np.bool_).copy(),
+            step_rewards=np.frombuffer(fin["step_rewards"], dtype=np.float32).copy(),
+            step_dones=np.frombuffer(fin["step_dones"], dtype=np.bool_).copy(),
         )
 
     def close(self) -> None:
-        for conn in self._conns:
-            try:
-                conn.send(None)
-                conn.close()
-            except OSError:
-                pass
-        for proc in self._procs:
-            proc.join(timeout=5.0)
-            if proc.is_alive():
-                proc.terminate()
-        self._conns.clear()
-        self._procs.clear()
+        self._pool = None
 
-    def __enter__(self) -> "RolloutWorkerPool":
+    def __enter__(self) -> "RustRolloutCollector":
         return self
 
-    def __exit__(self, *args) -> None:
+    def __exit__(self, *args: object) -> None:
         self.close()

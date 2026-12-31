@@ -594,6 +594,56 @@ class MacroBatch[A]:
     def total_lens(self) -> np.ndarray:
         return self.token_lengths
 
+    @staticmethod
+    def from_packed_buffers(d: dict[str, Any], device: torch.device | None = None) -> "MacroBatch[Any]":
+        """Unpack 3 contiguous dtype buffers emitted by `_sts_rollout` directly into host NumPy or GPU tensors."""
+        b, mt, mc = int(d["bsize"]), int(d["max_t"]), int(d["max_c"])
+        lens_flat = np.frombuffer(d["lens_buf"], dtype=np.int64).reshape(2, b)
+        tok_lens = lens_flat[0].copy()
+        cnd_lens = lens_flat[1].copy()
+
+        f32_np = np.frombuffer(d["f32_buf"], dtype=np.float32)
+        i64_np = np.frombuffer(d["i64_buf"], dtype=np.int64)
+        u8_np = np.frombuffer(d["u8_buf"], dtype=np.bool_)
+
+        id_sz = b * mt * IDS
+        p_sz = b * mt
+        mc_sz = b * mc
+        o1, o2, o3, o4 = p_sz, p_sz + mc_sz, p_sz + 2 * mc_sz, p_sz + 3 * mc_sz
+
+        if device is not None:
+            nums_t = torch.from_numpy(f32_np.copy()).to(device).view(b, mt, MACRO_NUMBERS) if f32_np.size else torch.empty((b, mt, MACRO_NUMBERS), dtype=torch.float32, device=device)
+            i64_t = torch.from_numpy(i64_np.copy()).to(device) if i64_np.size else torch.empty(0, dtype=torch.int64, device=device)
+            u8_t = torch.from_numpy(u8_np.copy()).to(device) if u8_np.size else torch.empty(0, dtype=torch.bool, device=device)
+            return MacroBatch(
+                ids=i64_t[:id_sz].view(b, mt, IDS) if id_sz else i64_t.new_empty((b, mt, IDS)),
+                numbers=nums_t,
+                padding=u8_t[:o1].view(b, mt) if p_sz else u8_t.new_empty((b, mt)),
+                cand_pos=i64_t[id_sz:].view(b, mc) if mc_sz else i64_t.new_empty((b, mc)),
+                other_mask=u8_t[o1:o2].view(b, mc) if mc_sz else u8_t.new_empty((b, mc)),
+                smith_mask=u8_t[o2:o3].view(b, mc) if mc_sz else u8_t.new_empty((b, mc)),
+                safe_smith_mask=u8_t[o3:o4].view(b, mc) if mc_sz else u8_t.new_empty((b, mc)),
+                has_smith=u8_t[o4:].view(b),
+                token_lengths=tok_lens,
+                cand_lengths=cnd_lens,
+            )
+
+        f32_c = f32_np.copy()
+        i64_c = i64_np.copy()
+        u8_c = u8_np.copy()
+        return MacroBatch(
+            ids=i64_c[:id_sz].reshape(b, mt, IDS),
+            numbers=f32_c.reshape(b, mt, MACRO_NUMBERS),
+            padding=u8_c[:o1].reshape(b, mt),
+            cand_pos=i64_c[id_sz:].reshape(b, mc),
+            other_mask=u8_c[o1:o2].reshape(b, mc),
+            smith_mask=u8_c[o2:o3].reshape(b, mc),
+            safe_smith_mask=u8_c[o3:o4].reshape(b, mc),
+            has_smith=u8_c[o4:].reshape(b),
+            token_lengths=tok_lens,
+            cand_lengths=cnd_lens,
+        )
+
     def to_device(self: "MacroBatch[np.ndarray]", device: torch.device) -> "MacroBatch[Tensor]":
         id_sz = self.ids.size
         int_buf = torch.from_numpy(np.concatenate((self.ids.reshape(-1), self.cand_pos.reshape(-1)))).to(device)
@@ -624,7 +674,7 @@ class MacroBatch[A]:
         return MacroBatch(
             ids=self.ids.index_select(0, idx_gpu)[:, :mt],
             numbers=self.numbers.index_select(0, idx_gpu)[:, :mt],
-            padding=self.padding.index_select(0, idx_gpu)[:, :mt],
+            padding=self.padding.index_select(0, idx_gpu)[:, :mt].contiguous(),
             cand_pos=self.cand_pos.index_select(0, idx_gpu)[:, :mc],
             other_mask=self.other_mask.index_select(0, idx_gpu)[:, :mc],
             smith_mask=self.smith_mask.index_select(0, idx_gpu)[:, :mc],
