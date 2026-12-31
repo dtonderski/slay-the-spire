@@ -1027,7 +1027,7 @@ fn start_player_turn_in_place(
     // base refill actually queued those draws (FIDL02303). Unconditional
     // parking put played Powers into discard (FIDL02199 Fire Breathing+).
     state.defer_mayhem_play_top_settlement = !base_draw_follow_ups.is_empty();
-    let pending_mayhem_play_tops = apply_start_of_turn_mayhem(state, &mayhem_targets)?;
+    let mut pending_mayhem_play_tops = apply_start_of_turn_mayhem(state, &mayhem_targets)?;
     if state.player.hp <= 0 {
         state.player.hp = 0;
         state.phase = CombatPhase::Lost;
@@ -1039,8 +1039,18 @@ fn start_player_turn_in_place(
         state.deferred_mayhem_play_top_settlements.clear();
         return Ok(());
     }
+    let awakened_was_half_dead = state.monsters.iter().any(awakened_one_is_half_dead);
     if state.player.hp > 0 {
         crate::combat::transition::resolve_deferred_draw_follow_ups(state, base_draw_follow_ups)?;
+    }
+    // AwakenedOne.damage() queues ClearCardQueueAction when entering halfDead
+    // (phase 1 -> 2), which clears cardQueue and removes queued cards from
+    // limbo before Mayhem's parked cards can be serviced (QLFH00022).
+    if !awakened_was_half_dead && state.monsters.iter().any(awakened_one_is_half_dead) {
+        crate::combat::transition::clear_card_queue_on_awakened_one_half_death(
+            state,
+            &mut pending_mayhem_play_tops,
+        );
     }
     // Start-of-turn Fire Breathing pulses are consecutive addToBot DamageAll
     // actions. Guardian ChangeState/GainBlock is queued behind that burst.
