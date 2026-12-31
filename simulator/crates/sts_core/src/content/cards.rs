@@ -7190,6 +7190,16 @@ pub fn upgrade_card_instance(card: CardInstance) -> SimResult<Option<CardInstanc
         {
             let mut upgraded = card;
             upgraded.upgrades = 1;
+            if let Some((base_cost, upgraded_cost)) = synthetic_upgrade_base_costs(card.content_id)
+            {
+                apply_upgrade_base_cost(
+                    card,
+                    &mut upgraded,
+                    base_cost,
+                    upgraded_cost,
+                    upgraded_cost,
+                );
+            }
             return Ok(Some(upgraded));
         }
         return Ok(None);
@@ -7221,6 +7231,17 @@ pub(crate) fn card_instance_after_upgrades(
     Ok(card)
 }
 
+fn synthetic_upgrade_base_costs(content_id: ContentId) -> Option<(i32, i32)> {
+    match content_id {
+        RECURSION_ANY_COLOR_ID
+        | CRESCENDO_ANY_COLOR_ID
+        | RECYCLE_ANY_COLOR_ID
+        | DISTRACTION_ANY_COLOR_ID => Some((1, 0)),
+        CREATIVE_AI_ANY_COLOR_ID => Some((3, 2)),
+        _ => None,
+    }
+}
+
 fn adjust_temp_cost_for_upgrade(card: CardInstance, upgraded: &mut CardInstance) {
     let Some(cost_for_turn) = card.temp_cost else {
         return;
@@ -7235,16 +7256,88 @@ fn adjust_temp_cost_for_upgrade(card: CardInstance, upgraded: &mut CardInstance)
         return;
     }
 
-    // ConfusionPower.setCostForTurn also writes AbstractCard.cost when the roll
-    // differs from the current cost. upgradeBaseCost then uses
-    // costForTurn - cost, not costForTurn - printedBase. After a Confusion 2 on
-    // Havoc, both fields are 2, so Havoc+ stays 0 (FIDL01816).
-    let adjusted = if cost_for_turn == 0 {
-        0
+    let base_cost = if card.content_id == BLOOD_FOR_BLOOD_ID {
+        (i32::from(base.cost) - card.blood_for_blood_cost_reduction).max(0)
     } else {
-        i16::from(upgraded_base.cost).max(0) as u8
+        i32::from(base.cost)
     };
-    upgraded.temp_cost = Some(adjusted);
+    let old_cost = live_combat_cost_for_upgrade(card, cost_for_turn, base_cost);
+    let upgraded_printed_cost = i32::from(upgraded_base.cost);
+    let new_base_cost = if card.content_id == BLOOD_FOR_BLOOD_ID {
+        // BloodForBlood.upgrade() passes `this.cost - 1` into upgradeBaseCost
+        // before clamping `if (this.cost < 0) this.cost = 0`.
+        if old_cost < 4 {
+            old_cost - 1
+        } else {
+            3
+        }
+    } else {
+        upgraded_printed_cost
+    };
+    apply_upgrade_base_cost(
+        card,
+        upgraded,
+        base_cost,
+        new_base_cost,
+        upgraded_printed_cost,
+    );
+}
+
+fn live_combat_cost_for_upgrade(card: CardInstance, cost_for_turn: u8, base_cost: i32) -> i32 {
+    if card.temp_cost_turn_only {
+        card.combat_cost_under_turn_override
+            .map(i32::from)
+            .unwrap_or(base_cost)
+    } else {
+        i32::from(cost_for_turn)
+    }
+}
+
+fn apply_upgrade_base_cost(
+    card: CardInstance,
+    upgraded: &mut CardInstance,
+    base_cost: i32,
+    new_cost: i32,
+    upgraded_printed_cost: i32,
+) {
+    let Some(cost_for_turn) = card.temp_cost else {
+        return;
+    };
+
+    // AbstractCard.upgradeBaseCost(int newBaseCost):
+    //   int diff = this.costForTurn - this.cost;
+    //   this.cost = newBaseCost;
+    //   if (this.costForTurn > 0) this.costForTurn = this.cost + diff;
+    //   if (this.costForTurn < 0) this.costForTurn = 0;
+    //
+    // After Madness sets Entrench to cost=0, costForTurn=0, Armaments+ calls
+    // upgradeBaseCost(1): cost becomes 1 while costForTurn stays 0 for the
+    // current turn, so on the next turn (e.g. Runic Pyramid) Entrench+ costs 1
+    // (FIDL00579 / #201). After Confusion sets Havoc to cost=2, costForTurn=2,
+    // upgradeBaseCost(0) yields diff=0, cost=0, costForTurn=0 (FIDL01816).
+    let old_cost_for_turn = i32::from(cost_for_turn);
+    let old_cost = live_combat_cost_for_upgrade(card, cost_for_turn, base_cost);
+    let diff = old_cost_for_turn - old_cost;
+    let new_cost_for_turn = if old_cost_for_turn > 0 {
+        (new_cost + diff).clamp(0, i32::from(u8::MAX))
+    } else {
+        0
+    };
+    let final_cost = new_cost.clamp(0, i32::from(u8::MAX));
+
+    upgraded.temp_cost = Some(new_cost_for_turn as u8);
+    if card.temp_cost_turn_only || final_cost != new_cost_for_turn {
+        upgraded.temp_cost_turn_only = true;
+        upgraded.combat_cost_under_turn_override =
+            if card.content_id == BLOOD_FOR_BLOOD_ID || final_cost != upgraded_printed_cost {
+                Some(final_cost as u8)
+            } else {
+                None
+            };
+    } else {
+        upgraded.temp_cost_turn_only = false;
+        upgraded.combat_cost_under_turn_override = None;
+    }
 }
 
 #[must_use]
@@ -7399,6 +7492,104 @@ mod tests {
             .expect("Havoc is upgradeable");
         assert_eq!(upgraded.content_id, HAVOC_PLUS_ID);
         assert_eq!(upgraded.temp_cost, Some(0));
+        assert!(!upgraded.temp_cost_turn_only);
+        assert_eq!(upgraded.combat_cost_under_turn_override, None);
+    }
+
+    #[test]
+    fn madness_then_armaments_upgrade_base_cost_keeps_zero_this_turn_and_restores_upgraded_cost_next_turn(
+    ) {
+        // FIDL00579 (#201): Madness sets Entrench (base 2) to cost=0,
+        // costForTurn=0. Armaments+ calls upgradeBaseCost(1), writing cost=1
+        // while leaving costForTurn=0 for the current turn.
+        let mut entrench = CardInstance::new(CardId::new(1), ENTRENCH_ID);
+        entrench.temp_cost = Some(0);
+        entrench.temp_cost_turn_only = false;
+
+        let upgraded = upgrade_card_instance(entrench)
+            .expect("Entrench upgrades")
+            .expect("Entrench is upgradeable");
+        assert_eq!(upgraded.content_id, ENTRENCH_PLUS_ID);
+        assert_eq!(upgraded.temp_cost, Some(0));
+        assert!(upgraded.temp_cost_turn_only);
+        assert_eq!(upgraded.combat_cost_under_turn_override, None);
+        assert_eq!(crate::combat::cost::effective_card_cost(&upgraded), Ok(0));
+        assert_eq!(crate::combat::cost::printed_card_cost(&upgraded), Ok(1));
+    }
+
+    #[test]
+    fn enlightenment_then_armaments_upgrade_base_cost_preserves_turn_cost_diff() {
+        // Enlightenment sets Entrench (cost=2) to costForTurn=1 (diff=-1).
+        // upgradeBaseCost(1) sets cost=1 and costForTurn=max(0, 1 + (-1))=0.
+        let mut entrench = CardInstance::new(CardId::new(1), ENTRENCH_ID);
+        entrench.temp_cost = Some(1);
+        entrench.temp_cost_turn_only = true;
+
+        let upgraded = upgrade_card_instance(entrench)
+            .expect("Entrench upgrades")
+            .expect("Entrench is upgradeable");
+        assert_eq!(upgraded.content_id, ENTRENCH_PLUS_ID);
+        assert_eq!(upgraded.temp_cost, Some(0));
+        assert!(upgraded.temp_cost_turn_only);
+        assert_eq!(upgraded.combat_cost_under_turn_override, None);
+        assert_eq!(crate::combat::cost::effective_card_cost(&upgraded), Ok(0));
+        assert_eq!(crate::combat::cost::printed_card_cost(&upgraded), Ok(1));
+    }
+
+    #[test]
+    fn blood_for_blood_upgrade_reduces_live_confused_cost_by_one() {
+        // BloodForBlood.upgrade(): if (cost < 4) upgradeBaseCost(max(0, cost - 1)) else upgradeBaseCost(3).
+        let mut bfb = CardInstance::new(CardId::new(1), BLOOD_FOR_BLOOD_ID);
+        bfb.temp_cost = Some(2);
+        bfb.temp_cost_turn_only = false;
+
+        let upgraded = upgrade_card_instance(bfb)
+            .expect("Blood for Blood upgrades")
+            .expect("Blood for Blood is upgradeable");
+        assert_eq!(upgraded.content_id, BLOOD_FOR_BLOOD_PLUS_ID);
+        assert_eq!(upgraded.temp_cost, Some(1));
+        assert!(!upgraded.temp_cost_turn_only);
+        assert_eq!(upgraded.combat_cost_under_turn_override, None);
+
+        // With Enlightenment turn override (cost=3, costForTurn=1 -> diff=-2):
+        // upgradeBaseCost(2) yields cost=2, costForTurn=max(0, 2 - 2)=0.
+        let mut bfb_turn = CardInstance::new(CardId::new(2), BLOOD_FOR_BLOOD_ID);
+        bfb_turn.temp_cost = Some(1);
+        bfb_turn.temp_cost_turn_only = true;
+        bfb_turn.combat_cost_under_turn_override = Some(3);
+
+        let upgraded_turn = upgrade_card_instance(bfb_turn)
+            .expect("Blood for Blood with turn override upgrades")
+            .expect("Blood for Blood is upgradeable");
+        assert_eq!(upgraded_turn.content_id, BLOOD_FOR_BLOOD_PLUS_ID);
+        assert_eq!(upgraded_turn.temp_cost, Some(0));
+        assert!(upgraded_turn.temp_cost_turn_only);
+        assert_eq!(upgraded_turn.combat_cost_under_turn_override, Some(2));
+        assert_eq!(
+            crate::combat::cost::effective_card_cost(&upgraded_turn),
+            Ok(0)
+        );
+        assert_eq!(
+            crate::combat::cost::printed_card_cost(&upgraded_turn),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn creative_ai_synthetic_upgrade_after_madness_restores_upgraded_cost_next_turn() {
+        let mut card = CardInstance::new(CardId::new(1), CREATIVE_AI_ANY_COLOR_ID);
+        card.temp_cost = Some(0);
+        card.temp_cost_turn_only = false;
+
+        let upgraded = upgrade_card_instance(card)
+            .expect("Creative AI upgrades")
+            .expect("Creative AI is upgradeable");
+        assert_eq!(upgraded.upgrades, 1);
+        assert_eq!(upgraded.temp_cost, Some(0));
+        assert!(upgraded.temp_cost_turn_only);
+        assert_eq!(upgraded.combat_cost_under_turn_override, None);
+        assert_eq!(crate::combat::cost::effective_card_cost(&upgraded), Ok(0));
+        assert_eq!(crate::combat::cost::printed_card_cost(&upgraded), Ok(2));
     }
 
     #[test]
