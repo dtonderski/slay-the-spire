@@ -498,6 +498,11 @@ pub(crate) fn shuffle_discard_into_draw_with_combat_rng(
         return Ok(Vec::new());
     }
 
+    for card in &mut state.piles.discard_pile {
+        // EmptyDeckShuffleAction moves cards via Soul.shuffle -> clearPowers()
+        // -> AbstractCard.resetAttributes(), restoring costForTurn = cost.
+        crate::combat::cost::reset_turn_only_card_cost(card);
+    }
     state.piles.draw_pile.append(&mut state.piles.discard_pile);
     let shuffle_seed = state.rng.shuffle_rng.random_long();
     JavaRng::new(shuffle_seed).collections_shuffle(&mut state.piles.draw_pile);
@@ -514,6 +519,9 @@ pub(crate) fn deep_breath_shuffle_discard_into_draw_with_combat_rng(
 
     let discard_shuffle_seed = state.rng.shuffle_rng.random_long();
     JavaRng::new(discard_shuffle_seed).collections_shuffle(&mut state.piles.discard_pile);
+    for card in &mut state.piles.discard_pile {
+        crate::combat::cost::reset_turn_only_card_cost(card);
+    }
     state.piles.draw_pile.append(&mut state.piles.discard_pile);
     let draw_shuffle_seed = state.rng.shuffle_rng.random_long();
     JavaRng::new(draw_shuffle_seed).collections_shuffle(&mut state.piles.draw_pile);

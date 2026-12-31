@@ -107,6 +107,17 @@ pub(crate) fn set_card_cost_for_turn(card: &mut CardInstance, cost: u8) -> SimRe
     Ok(())
 }
 
+/// Mirrors `AbstractCard.resetAttributes()`'s cost reset (`costForTurn = cost`,
+/// `isCostModifiedForTurn = false`), which vanilla invokes at end of turn, via
+/// `Soul.update()` -> `clearPowers()` when a card moves to discard/draw or
+/// shuffles, and via `ExhaustCardEffect` when a card moves to exhaust.
+pub(crate) fn reset_turn_only_card_cost(card: &mut CardInstance) {
+    if card.temp_cost_turn_only {
+        card.temp_cost = card.combat_cost_under_turn_override.take();
+        card.temp_cost_turn_only = false;
+    }
+}
+
 pub(crate) fn set_randomized_combat_cost_if_changed(
     card: &mut CardInstance,
     cost: u8,

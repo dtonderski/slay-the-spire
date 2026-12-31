@@ -372,8 +372,9 @@ pub(super) fn resolve_fiend_fire(
         let pending_hidden = std::mem::take(&mut state.pending_hidden_hand_card_until_end_turn);
         state.pending_hidden_hand_card_exhausts_with_fiend_fire = false;
         for card in pending_hidden {
-            state.piles.exhaust_pile.push(card);
-            super::apply_on_exhaust_effects_except_bot_queued_powers(state, card.id)?;
+            let card_id = card.id;
+            state.piles.push_exhaust(card);
+            super::apply_on_exhaust_effects_except_bot_queued_powers(state, card_id)?;
             if state.player.powers.feel_no_pain > 0 {
                 follow_ups.push(InternalAction::GainBlockFromExhaust {
                     amount: state.player.powers.feel_no_pain,

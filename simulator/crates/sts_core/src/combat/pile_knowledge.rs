@@ -150,7 +150,10 @@ fn position_from_len(index: usize) -> Option<u16> {
 }
 
 impl CardPiles {
-    pub(crate) fn push_draw_top(&mut self, card: CardInstance) {
+    /// Pushes a card onto the top of the draw pile, matching vanilla
+    /// `Soul.onToDeck` -> `clearPowers()` -> `AbstractCard.resetAttributes()`.
+    pub(crate) fn push_draw_top(&mut self, mut card: CardInstance) {
+        crate::combat::cost::reset_turn_only_card_cost(&mut card);
         self.draw_pile_knowledge.insert_top(card.id);
         self.draw_pile.push(card);
     }
@@ -168,9 +171,27 @@ impl CardPiles {
             .insert_bottom(card_id, self.draw_pile.len());
     }
 
-    pub(crate) fn insert_draw_unknown_index(&mut self, index: usize, card: CardInstance) {
+    /// Inserts a card at a random/unknown draw-pile index, matching vanilla
+    /// `ShowCardAndAddToDrawPileEffect` / `Soul.onToDeck` -> `resetAttributes()`.
+    pub(crate) fn insert_draw_unknown_index(&mut self, index: usize, mut card: CardInstance) {
+        crate::combat::cost::reset_turn_only_card_cost(&mut card);
         self.draw_pile.insert(index, card);
         self.draw_pile_knowledge.insert_unknown_index();
+    }
+
+    /// Pushes a card onto the discard pile, matching vanilla `Soul.discard`
+    /// (from `moveToDiscardPile` and `ShowCardAndAddToDiscardEffect`) ->
+    /// `clearPowers()` -> `AbstractCard.resetAttributes()`.
+    pub(crate) fn push_discard(&mut self, mut card: CardInstance) {
+        crate::combat::cost::reset_turn_only_card_cost(&mut card);
+        self.discard_pile.push(card);
+    }
+
+    /// Pushes a card onto the exhaust pile, matching vanilla
+    /// `ExhaustCardEffect.update()` -> `AbstractCard.resetAttributes()`.
+    pub(crate) fn push_exhaust(&mut self, mut card: CardInstance) {
+        crate::combat::cost::reset_turn_only_card_cost(&mut card);
+        self.exhaust_pile.push(card);
     }
 
     pub(crate) fn remove_draw_unknown_index(&mut self, index: usize) -> CardInstance {

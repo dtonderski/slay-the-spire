@@ -156,7 +156,7 @@ pub(super) fn await_hand_select(
             {
                 let source = state.piles.limbo.remove(limbo_index);
                 if dual_wield_force_exhaust {
-                    state.piles.exhaust_pile.push(source);
+                    state.piles.push_exhaust(source);
                     if state.card_in_use == Some(source_card_id) {
                         state.card_in_use = None;
                     }
@@ -689,7 +689,7 @@ pub(super) fn await_exhaust_select(
                     .checked_add(energy_gain)
                     .ok_or(SimError::InvalidState("Recycle energy gain overflows i32"))?;
             }
-            state.piles.exhaust_pile.push(target_card);
+            state.piles.push_exhaust(target_card);
             // Park the played source in limbo before onExhaust hooks allocate
             // card IDs, then queue source UseCardAction settlement ahead of
             // the exhausted card's addToBot callbacks.

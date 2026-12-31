@@ -800,7 +800,7 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
                     if combat.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
                         combat.piles.hand.push(card);
                     } else {
-                        combat.piles.discard_pile.push(card);
+                        combat.piles.push_discard(card);
                     }
                 }
                 settle_card_reward_potion_actions(combat, pending_actions)?;
@@ -840,7 +840,7 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
                 if combat.piles.hand.len() < crate::combat::draw::MAX_HAND_SIZE {
                     combat.piles.hand.push(card);
                 } else {
-                    combat.piles.discard_pile.push(card);
+                    combat.piles.push_discard(card);
                 }
                 // No Discovery tail generations: this native action generated
                 // once, when the modal opened, using two distinct streams.
@@ -4652,10 +4652,12 @@ mod tests {
         let combat = resolved.combat.as_ref().expect("combat");
         assert_eq!(combat.piles.hand.len(), 10);
         assert_eq!(combat.piles.hand[9].content_id, chosen_content_id);
+        assert_eq!(combat.piles.hand[9].temp_cost, Some(0));
+        assert!(combat.piles.hand[9].temp_cost_turn_only);
         assert_eq!(combat.piles.discard_pile.len(), 1);
         assert_eq!(combat.piles.discard_pile[0].content_id, chosen_content_id);
-        assert_eq!(combat.piles.discard_pile[0].temp_cost, Some(0));
-        assert!(combat.piles.discard_pile[0].temp_cost_turn_only);
+        assert_eq!(combat.piles.discard_pile[0].temp_cost, None);
+        assert!(!combat.piles.discard_pile[0].temp_cost_turn_only);
 
         // With 10 cards in hand and Sacred Bark, both copies overflow to discard.
         let mut ten_hand = nine_hand;
