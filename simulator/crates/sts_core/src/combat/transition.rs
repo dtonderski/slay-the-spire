@@ -399,11 +399,21 @@ fn process_internal_queue_owned(
     let mut event_log = record_events.then(Vec::new);
 
     while let Some(internal_action) = queue.pop_front() {
+        if matches!(internal_action, InternalAction::ResolveTopDrawCard { .. }) {
+            // ChangeStateAction("GROUNDED") drains from the action queue before
+            // GameActionManager pops the next top-draw CardQueueItem.
+            apply_pending_byrd_grounding(&mut next);
+        }
         if let InternalAction::PlayCardCopy {
             card_id,
             content_id,
         } = internal_action
         {
+            // FlightPower.onAttacked queues ChangeStateAction("GROUNDED") onto
+            // the action queue, which drains before GameActionManager pops a
+            // Double Tap / Necronomicon / Duplication Potion copy from cardQueue
+            // (QLFL00003 Whirlwind + Double Tap vs Byrds).
+            apply_pending_byrd_grounding(&mut next);
             if copied_card_cannot_use(&next, card_id, content_id)? {
                 record_event(&mut event_log, internal_action);
                 while let Some(skipped_action) = queue.pop_front() {
@@ -555,6 +565,7 @@ fn process_internal_queue_owned(
             internal_action,
             InternalAction::CardExhausted { .. } | InternalAction::HandCardExhausted { .. }
         );
+        let fiend_fire_action = matches!(internal_action, InternalAction::ResolveFiendFire { .. });
         let defer_time_warp_card_play = matches!(internal_action, InternalAction::PlayCard { .. })
             && queue.iter().any(is_player_selection_action)
             && next.monsters.iter().any(|monster| {
@@ -828,25 +839,49 @@ fn process_internal_queue_owned(
                 // Pain's addToBot GainBlock therefore precedes Beat of Death's
                 // onAfterUseCard damage, but remains behind Sharp Hide damage
                 // already queued from onUseCard.
-                if !exhausted_is_card_in_use
-                    && matches!(follow_up, InternalAction::GainBlockFromExhaust { .. })
-                {
-                    if let Some(index) = queue.iter().position(|action| {
-                        matches!(action, InternalAction::DealThornsDamageToPlayer { .. })
-                    }) {
-                        queue.insert(index, follow_up);
-                        continue;
-                    }
-                }
+                let insert_before_beat_of_death = !exhausted_is_card_in_use
+                    && matches!(follow_up, InternalAction::GainBlockFromExhaust { .. });
                 // The target's onExhaust callbacks are addToBot actions on the
                 // original UseCardAction. A Double Tap/Necronomicon copy is a
                 // later card-use boundary, so these callbacks must drain before
-                // the copy-skip window; and Unceasing Top only draws once the
-                // action queue is otherwise empty (after Dead Branch / Dark
-                // Embrace have had a chance to refill the hand).
+                // the copy-skip window; Unceasing Top only draws once the
+                // action queue is otherwise empty; and for non-source hand
+                // exhausts, Feel No Pain's GainBlock also precedes Beat of
+                // Death's onAfterUseCard DealThornsDamageToPlayer. Pick
+                // whichever boundary appears earliest in the queue.
                 if let Some(index) = queue.iter().position(|action| {
                     is_copied_card_boundary(action)
                         || matches!(action, InternalAction::UnceasingTopDraw)
+                        || (insert_before_beat_of_death
+                            && matches!(action, InternalAction::DealThornsDamageToPlayer { .. }))
+                }) {
+                    queue.insert(index, follow_up);
+                } else {
+                    push_follow_up(&mut queue, follow_up, whirlwind_in_use);
+                }
+            } else if fiend_fire_action
+                && matches!(
+                    follow_up,
+                    InternalAction::GainBlockFromExhaust { .. }
+                        | InternalAction::AddGeneratedCardToPile { .. }
+                        | InternalAction::AddGeneratedHandCardBeforePendingDraw { .. }
+                        | InternalAction::DrawCards { .. }
+                        | InternalAction::AddCardToPile { .. }
+                )
+            {
+                // FiendFireAction's per-card ExhaustActions addToBot Feel No
+                // Pain, Dead Branch, Dark Embrace, and Necronomicurse behind
+                // the original UseCardAction (MoveCard) and ahead of Beat of
+                // Death (DealThornsDamageToPlayer), UnceasingTopDraw, and any
+                // queued Double Tap / Necronomicon copy (FIDL00105, FIDL01520,
+                // FIDL00867).
+                if let Some(index) = queue.iter().position(|action| {
+                    is_copied_card_boundary(action)
+                        || matches!(
+                            action,
+                            InternalAction::UnceasingTopDraw
+                                | InternalAction::DealThornsDamageToPlayer { .. }
+                        )
                 }) {
                     queue.insert(index, follow_up);
                 } else {
@@ -967,21 +1002,14 @@ fn process_internal_queue_owned(
         let _ = crate::combat::damage::resolve_darkling_life_link(&mut next.monsters);
     }
 
-    // Byrd's Grounded action is queued behind the complete card action. A
-    // copied or multi-hit card therefore keeps Flight's reduction for every
-    // hit, even when an earlier hit reduced Flight to zero.
+    // Byrd's Grounded action is queued behind the current card's hits, so a
+    // single multi-hit card keeps Flight's reduction for its remaining hits.
+    // Copied-card and top-draw boundaries settle the same hook earlier.
     if !matches!(
         next.decision,
         Some(CombatDecisionState::DiscardSelect { .. })
     ) {
-        for monster in &mut next.monsters {
-            if monster.powers.flight_grounding_pending {
-                monster.powers.flight_grounding_pending = false;
-                if monster.alive {
-                    monster.intent = crate::MonsterIntent::Stun;
-                }
-            }
-        }
+        apply_pending_byrd_grounding(&mut next);
     }
 
     // Resolve any damage-triggered monster reactions that remain at the end
@@ -21089,5 +21117,148 @@ mod tests {
             handled, exhaust_delta,
             "ethereal Dead Branch trigger must be counted as already handled"
         );
+    }
+
+    #[test]
+    fn double_tap_fiend_fire_with_dark_embrace_exhausts_drawn_cards_on_copy() {
+        // FIDL01520: Fiend Fire #1 exhausts hand cards + itself and its Dark
+        // Embrace draws + Feel No Pain block drain BEFORE the Double Tap copy
+        // runs, so copy #2 exhausts the newly drawn cards and deals hits for them.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.double_tap_pending = 1;
+        state.player.powers.dark_embrace = 1;
+        state.player.powers.feel_no_pain = 3;
+        state.monsters[0].hp = 200;
+        state.monsters[0].max_hp = 200;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), FIEND_FIRE_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+        state.piles.draw_pile = (10..=19)
+            .map(|id| CardInstance::new(CardId::new(id), STRIKE_R_ID))
+            .collect();
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("Double Tap Fiend Fire");
+
+        // Fiend Fire #1 exhausts 2 hand cards + itself (3 draws -> 3 cards in hand),
+        // then copy #2 exhausts those 3 drawn cards (3 more hits + 3 more draws).
+        // Total hits = 2 + 3 = 5 * 7 = 35 damage -> monster HP 165.
+        // Total exhausts = 2 + 1 (Fiend Fire) + 3 = 6 * 3 FNP = 18 block.
+        assert_eq!(next.monsters[0].hp, 165);
+        assert_eq!(next.player.block, 18);
+        assert_eq!(next.piles.exhaust_pile.len(), 6);
+        assert_eq!(next.piles.hand.len(), 3);
+    }
+
+    #[test]
+    fn double_tap_fiend_fire_with_dead_branch_exhausts_generated_cards_on_copy() {
+        // FIDL00105: Fiend Fire #1 + Dead Branch refills the hand BEFORE the
+        // Double Tap copy executes, so copy #2 exhausts those generated cards.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.double_tap_pending = 1;
+        state.player.authority.relics.push(Relic::DeadBranch);
+        state.monsters[0].hp = 200;
+        state.monsters[0].max_hp = 200;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), FIEND_FIRE_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+        ];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("Double Tap Fiend Fire + Dead Branch");
+
+        // Fiend Fire #1 exhausts Strike_R (1 hit = 7) + itself -> 2 Dead Branch
+        // cards enter hand before copy #2 -> copy #2 exhausts both (2 hits = 14)
+        // and generates 2 fresh Dead Branch cards.
+        assert_eq!(next.monsters[0].hp, 200 - 21);
+        assert_eq!(next.piles.exhaust_pile.len(), 4);
+        assert_eq!(next.piles.hand.len(), 2);
+    }
+
+    #[test]
+    fn double_tap_whirlwind_grounds_byrd_between_original_and_copy() {
+        // QLFL00003: Whirlwind #1 (2 hits) strips Flight 2 -> 0 on Byrd. The
+        // queued ChangeStateAction("GROUNDED") must resolve before the Double
+        // Tap copy hits, so copy #2 deals full unhalved 5 damage per hit.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.double_tap_pending = 1;
+        state.monsters[0].content_id = crate::content::monsters::BYRD_ID;
+        state.monsters[0].hp = 12;
+        state.monsters[0].max_hp = 25;
+        state.monsters[0].powers.flight = 2;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap Whirlwind vs Byrd");
+
+        // Original 2 hits vs Flight 2: 2 + 2 = 4 (HP 8, grounded).
+        // Copy 2 hits vs grounded Byrd: 5 + 5 = 10 -> Byrd dies (HP 0).
+        assert_eq!(next.monsters[0].hp, 0);
+        assert!(!next.monsters[0].alive);
+    }
+
+    #[test]
+    fn fiend_fire_feel_no_pain_hand_exhausts_block_beat_of_death_before_self_exhaust() {
+        // FIDL00867: FiendFireAction's hand-card ExhaustActions addToBot Feel
+        // No Pain block ahead of Beat of Death (onAfterUseCard), whereas Fiend
+        // Fire's own UseCardAction MoveCard exhaust adds Feel No Pain behind
+        // Beat of Death.
+        let mut state = CombatState::initial_fixture();
+        state.player.authority.hp = 50;
+        state.player.authority.max_hp = 80;
+        state.player.block = 0;
+        state.player.energy = 2;
+        state.player.powers.feel_no_pain = 3;
+        state.monsters[0].content_id = crate::content::monsters::CORRUPT_HEART_ID;
+        state.monsters[0].hp = 500;
+        state.monsters[0].max_hp = 500;
+        state.monsters[0].powers.beat_of_death = 4;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), FIEND_FIRE_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+        ];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("Fiend Fire vs Beat of Death");
+
+        // Hand-card exhaust (+3 block) precedes Beat of Death (4 damage -> 1 HP
+        // loss, 0 block left), then Fiend Fire's own exhaust grants +3 block
+        // AFTER Beat of Death.
+        assert_eq!(next.player.hp, 49);
+        assert_eq!(next.player.block, 3);
     }
 }
