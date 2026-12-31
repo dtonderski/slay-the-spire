@@ -1201,10 +1201,15 @@ fn apply_vigor_consumption_to_attack_queue(
         queue.insert(index, InternalAction::ConsumeVigor);
         return;
     }
-    if let Some(index) = queue
-        .iter()
-        .rposition(|action| is_card_move_for(*action, card_id))
-    {
+    if let Some(index) = queue.iter().rposition(|action| {
+        is_card_move_for(*action, card_id)
+            || matches!(
+                action,
+                InternalAction::DealDamageAll { source, .. }
+                    | InternalAction::DealDamageAllRepeated { source, .. }
+                    if *source == card_id
+            )
+    }) {
         queue.insert(index + 1, InternalAction::ConsumeVigor);
         return;
     }
@@ -5674,20 +5679,16 @@ fn whirlwind_queue(
         InternalAction::SpendEnergy { amount: x },
     ]);
 
-    // Whirlwind.use() only addToBots WhirlwindAction. RagePower.onUseCard then
-    // addToBots GainBlockAction (UseCardAction constructor) before that wrapper
-    // addToBots DamageAllEnemiesAction. Immediate Strike damage stays ahead of
-    // Rage; these deferred hits do not (FIDL01782 Spiker thorns).
+    // Whirlwind.use() only addToBots WhirlwindAction. UseCardAction then runs
+    // onUseCard hooks (Rage, Ornamental Fan, Ink Bottle, Sharp Hide) and
+    // queues source settlement (MoveCard) before WhirlwindAction.update()
+    // addToBots its DamageAllEnemiesAction hits at the back of the queue.
+    // Settling Whirlwind ahead of its hits keeps Rage/Fan block up for Spiker
+    // thorns (FIDL01782) and lets Runic Cube shuffles triggered by Spiker
+    // thorns include the already-discarded Whirlwind (QLFI00006, QLFJ00007).
     if state.player.temp_rage_block > 0 {
         queue.push_back(InternalAction::GainBlockDirect {
             amount: state.player.temp_rage_block,
-        });
-    }
-
-    for _ in 0..(x + chemical_x_bonus) {
-        queue.push_back(InternalAction::DealDamageAll {
-            source: card_id,
-            amount: damage,
         });
     }
 
@@ -5696,6 +5697,13 @@ fn whirlwind_queue(
         from: CardPile::Hand,
         to: CardPile::DiscardPile,
     });
+
+    for _ in 0..(x + chemical_x_bonus) {
+        queue.push_back(InternalAction::DealDamageAll {
+            source: card_id,
+            amount: damage,
+        });
+    }
 
     Ok(queue)
 }

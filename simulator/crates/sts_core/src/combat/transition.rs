@@ -442,6 +442,7 @@ fn process_internal_queue_owned(
         if let InternalAction::SkipCopiedCardEffectsIfTargetDead { target } = internal_action {
             record_event(&mut event_log, internal_action);
             if !living_monster_alive(&next, target) {
+                next.pen_nib_double_active = false;
                 while let Some(skipped_action) = queue.pop_front() {
                     record_event(&mut event_log, skipped_action);
                     if matches!(skipped_action, InternalAction::EndCopiedCardEffects) {
@@ -462,6 +463,7 @@ fn process_internal_queue_owned(
                     .iter()
                     .all(|monster| !monster.alive && !awakened_one_is_half_dead(monster))
             {
+                next.pen_nib_double_active = false;
                 while let Some(skipped_action) = queue.pop_front() {
                     record_event(&mut event_log, skipped_action);
                     if matches!(skipped_action, InternalAction::EndCopiedCardEffects) {
@@ -563,7 +565,52 @@ fn process_internal_queue_owned(
                 mid_hex,
             )?
         } else {
-            apply_internal_action_with_defer(&mut next, internal_action, defer_time_warp_card_play)?
+            let strength_before_card_hp_loss = matches!(
+                internal_action,
+                InternalAction::LoseHp {
+                    source: HpLossSource::Card(_),
+                    ..
+                }
+            )
+            .then_some(next.player.powers.strength);
+            let actions = apply_internal_action_with_defer(
+                &mut next,
+                internal_action,
+                defer_time_warp_card_play,
+            )?;
+            if let Some(before) = strength_before_card_hp_loss {
+                let rupture_gain = next.player.powers.strength - before;
+                // Whirlwind captures its multiDamage before useCard() runs
+                // Pain.triggerOnOtherCardPlayed(). Because Whirlwind's
+                // MoveCard precedes its DamageAllEnemiesAction hits, Pain
+                // (and Rupture) resolves ahead of those hits. Subtract that
+                // same-play Rupture gain from the current Whirlwind play's
+                // queued hits while leaving later Double Tap copies to use
+                // the updated Strength.
+                if rupture_gain != 0 && card_in_use_is_whirlwind(&next) {
+                    if let Some(active_id) = next.card_in_use {
+                        for queued in queue.iter_mut().take_while(|action| {
+                            !matches!(
+                                action,
+                                InternalAction::PlayCardCopy { .. }
+                                    | InternalAction::EndCopiedCardEffects
+                                    | InternalAction::EndPlayTopCardResolution { .. }
+                            )
+                        }) {
+                            match queued {
+                                InternalAction::DealDamageAll { source, amount }
+                                | InternalAction::DealDamageAllRepeated {
+                                    source, amount, ..
+                                } if *source == active_id => {
+                                    *amount = amount.saturating_sub(rupture_gain);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            actions
         };
         record_event(&mut event_log, internal_action);
         if next.player.hp <= 0 {
@@ -985,6 +1032,8 @@ fn card_in_use_is_whirlwind(state: &CombatState) -> bool {
         .iter()
         .chain(state.piles.limbo.iter())
         .chain(state.piles.discard_pile.iter())
+        .chain(state.piles.draw_pile.iter())
+        .chain(state.piles.exhaust_pile.iter())
         .any(|card| {
             card.id == card_id && matches!(card.content_id, WHIRLWIND_ID | WHIRLWIND_PLUS_ID)
         })
@@ -1034,21 +1083,6 @@ fn push_follow_up(
         }
     }
 
-    if whirlwind_in_use && matches!(follow_up, InternalAction::GainBlockDirect { .. }) {
-        // Whirlwind.use() only addToBots WhirlwindAction. UseCardAction then
-        // addToBots Ornamental Fan / Rage GainBlock before that wrapper
-        // addToBots DamageAllEnemiesAction, so Fan block is up for Spiker
-        // thorns (FIDL01552). Thunderclap/Cleave queue DamageAll in use()
-        // itself, so Fan stays after those hits.
-        if let Some(index) = queue
-            .iter()
-            .position(|action| matches!(action, InternalAction::DealDamageAll { .. }))
-        {
-            queue.insert(index, follow_up);
-            return;
-        }
-    }
-
     if matches!(follow_up, InternalAction::ApplyTimeWarpStrengthGain) {
         // The onAfterUseCard gain follows card.use effects but precedes source
         // settlement/forced-turn completion. An open selector remains ahead.
@@ -1064,14 +1098,33 @@ fn push_follow_up(
     }
 
     if matches!(follow_up, InternalAction::GainBlockDirect { .. }) {
-        // Rage and Ornamental Fan addToBot their GainBlockAction during
-        // UseCardAction, before that action queues source-card settlement.
+        // Rage, Ornamental Fan, and After Image addToBot their GainBlockAction
+        // during UseCardAction.<init>, before UseCardAction settles the source
+        // card via MoveCard (including original Whirlwind, whose MoveCard
+        // precedes its DamageAllEnemiesAction hits).
         if let Some(index) = queue
             .iter()
             .position(|action| matches!(action, InternalAction::MoveCard { .. }))
         {
             queue.insert(index, follow_up);
             return;
+        }
+        // Copied Whirlwind (PlayCardCopy) and deferred-settlement Mayhem
+        // Whirlwind have no MoveCard in the immediate queue; keep onUseCard
+        // block ahead of their WhirlwindAction hits so Spiker thorns are
+        // blocked (FIDL01552). Thunderclap/Cleave queue DamageAll in use()
+        // itself, so Fan stays after those hits.
+        if whirlwind_in_use {
+            if let Some(index) = queue.iter().position(|action| {
+                matches!(
+                    action,
+                    InternalAction::DealDamageAll { .. }
+                        | InternalAction::DealDamageAllRepeated { .. }
+                )
+            }) {
+                queue.insert(index, follow_up);
+                return;
+            }
         }
     }
 
@@ -1860,7 +1913,12 @@ fn apply_internal_action_with_defer(
         }
         InternalAction::MoveCard { card_id, from, to } => {
             // Pen Nib bonus ends when the doubled attack card leaves play.
-            if state.card_in_use == Some(card_id) {
+            // Whirlwind settles via UseCardAction before its WhirlwindAction
+            // DamageAllEnemiesAction hits, having already captured Pen Nib's
+            // doubled multiDamage before use(); keep the bonus active until
+            // PlayCardCopy / EndCopiedCardEffects / EndPlayTopCardResolution /
+            // card-action completion.
+            if state.card_in_use == Some(card_id) && !card_in_use_is_whirlwind(state) {
                 state.pen_nib_double_active = false;
             }
             let to = apply_deferred_played_card_strange_spoon(state, card_id, to);
@@ -4612,6 +4670,7 @@ fn end_play_top_card_resolution(
     if state.decision.is_none() {
         state.play_top_force_exhaust_active = previous_force_exhaust;
     }
+    state.pen_nib_double_active = false;
     state.card_in_use = previous_card_in_use.filter(|prev_id| {
         state
             .piles
@@ -19419,5 +19478,352 @@ mod tests {
         );
         assert_eq!(next.piles.hand.len(), 1);
         assert_ne!(next.piles.hand[0].id, CardId::new(1));
+    }
+
+    #[test]
+    fn whirlwind_vs_spiker_runic_cube_shuffles_already_discarded_whirlwind() {
+        let mut state = CombatState::initial_fixture();
+        state.player.hp = 50;
+        state.player.block = 0;
+        state.player.energy = 2;
+        state.player.authority.relics.push(Relic::RunicCube);
+        state.monsters[0].hp = 50;
+        state.monsters[0].powers.spikes = 5;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_PLUS_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile = vec![CardInstance::new(CardId::new(2), STRIKE_R_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Whirlwind+ vs Spiker with Runic Cube");
+
+        // Both Spiker thorns hits trigger Runic Cube after UseCardAction has
+        // already moved Whirlwind+ to discard, so the reshuffle draws both
+        // Strike and Whirlwind+ into hand and leaves discard empty.
+        assert_eq!(next.player.hp, 40);
+        assert_eq!(next.monsters[0].hp, 34);
+        assert!(next.piles.discard_pile.is_empty());
+        assert!(next.piles.draw_pile.is_empty());
+        assert_eq!(next.piles.hand.len(), 2);
+        assert!(next.piles.hand.iter().any(|c| c.id == CardId::new(1)));
+        assert!(next.piles.hand.iter().any(|c| c.id == CardId::new(2)));
+    }
+
+    #[test]
+    fn whirlwind_preserves_pen_nib_and_clears_before_double_tap_copy() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.player.authority.relics.push(Relic::PenNib);
+        state.pen_nib_attacks_played = 9;
+        state.double_tap_pending = 1;
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap + Pen Nib + Whirlwind");
+
+        // Original Whirlwind (2 hits) is doubled by Pen Nib: 2 * 10 = 20.
+        // Double Tap copy (2 hits) is NOT doubled: 2 * 5 = 10. Total = 30.
+        assert_eq!(next.monsters[0].hp, 70);
+        assert!(!next.pen_nib_double_active);
+    }
+
+    #[test]
+    fn whirlwind_preserves_vigor_and_clears_before_double_tap_copy() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.player.powers.vigor = 8;
+        state.double_tap_pending = 1;
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap + Vigor + Whirlwind");
+
+        // Original Whirlwind (2 hits) gets +8 Vigor each: 2 * 13 = 26.
+        // Double Tap copy (2 hits) has no Vigor: 2 * 5 = 10. Total = 36.
+        assert_eq!(next.monsters[0].hp, 64);
+        assert_eq!(next.player.powers.vigor, 0);
+    }
+
+    #[test]
+    fn double_tap_headbutt_with_pen_nib_does_not_double_copy() {
+        let mut state = CombatState::initial_fixture();
+        let target = state.monsters[0].id;
+        state.player.energy = 2;
+        state.player.authority.relics.push(Relic::PenNib);
+        state.pen_nib_attacks_played = 9;
+        state.double_tap_pending = 1;
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HEADBUTT_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(target),
+            },
+        )
+        .expect("Double Tap + Pen Nib + Headbutt");
+
+        // Original Headbutt doubled (18) + copy un-doubled (9) = 27 damage.
+        assert_eq!(next.monsters[0].hp, 73);
+        assert!(!next.pen_nib_double_active);
+    }
+
+    #[test]
+    fn plain_whirlwind_preserves_vigor_and_zero_energy_whirlwind_consumes_vigor() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.player.powers.vigor = 8;
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("plain Whirlwind with Vigor");
+        // No Double Tap: hits the rposition(MoveCard | DealDamageAll) branch.
+        // 2 * (5 + 8) = 26 damage, then Vigor consumed.
+        assert_eq!(next.monsters[0].hp, 74);
+        assert_eq!(next.player.powers.vigor, 0);
+
+        let mut zero_energy = state.clone();
+        zero_energy.player.energy = 0;
+        let next_zero = apply_combat_action(
+            &zero_energy,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("0-energy Whirlwind with Vigor");
+        assert_eq!(next_zero.monsters[0].hp, 100);
+        assert_eq!(next_zero.player.powers.vigor, 0);
+    }
+
+    #[test]
+    fn top_played_pen_nib_whirlwind_does_not_double_following_top_played_attack() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 2;
+        state.player.authority.relics.push(Relic::PenNib);
+        state.pen_nib_attacks_played = 9;
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand.clear();
+        // Top of draw pile is the back of draw_pile: Whirlwind resolves first,
+        // then Strike resolves second.
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(1), WHIRLWIND_ID),
+        ];
+        state.piles.discard_pile.clear();
+
+        let transition = process_internal_queue(
+            &state,
+            VecDeque::from([
+                InternalAction::PlayTopDrawCard {
+                    target: Some(state.monsters[0].id),
+                    exhaust_played_card: false,
+                    random_living_target: false,
+                },
+                InternalAction::PlayTopDrawCard {
+                    target: Some(state.monsters[0].id),
+                    exhaust_played_card: false,
+                    random_living_target: false,
+                },
+            ]),
+        )
+        .expect("Distilled Chaos / stacked Mayhem top-playing Whirlwind then Strike");
+        let next = transition.state;
+
+        // Whirlwind (2 hits) doubled by Pen Nib: 2 * 10 = 20.
+        // Following Strike is NOT doubled: 6. Total = 26 -> 74 HP.
+        assert_eq!(next.monsters[0].hp, 74);
+        assert!(!next.pen_nib_double_active);
+    }
+
+    #[test]
+    fn double_tap_whirlwind_fan_blocks_copy_thorns_after_runic_cube_shuffle() {
+        let mut state = CombatState::initial_fixture();
+        state.player.hp = 50;
+        state.player.block = 0;
+        state.player.energy = 1;
+        state.player.authority.relics.push(Relic::RunicCube);
+        state.player.authority.relics.push(Relic::OrnamentalFan);
+        state.relic_counters.ornamental_fan_attacks_this_turn = 1;
+        state.double_tap_pending = 1;
+        state.monsters[0].hp = 50;
+        state.monsters[0].powers.spikes = 4;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), WHIRLWIND_ID)];
+        state.piles.draw_pile.clear();
+        // Put enough cards in discard so Runic Cube's 1-card draw leaves
+        // Whirlwind in draw_pile or hand while the copy runs.
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            CardInstance::new(CardId::new(4), BASH_ID),
+            CardInstance::new(CardId::new(5), IRON_WAVE_ID),
+            CardInstance::new(CardId::new(6), CLEAVE_ID),
+        ];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap Whirlwind with Ornamental Fan and Runic Cube vs Spiker");
+
+        // Original Whirlwind (attack #2): takes 4 Spiker thorns (HP 50 -> 46),
+        // Runic Cube shuffles Whirlwind into draw_pile and draws 1 card.
+        // Copied Whirlwind (attack #3): Ornamental Fan grants 4 block BEFORE
+        // the copy's DealDamageAll hit, completely blocking the second 4-dmg
+        // Spiker thorns hit so HP remains 46 and block is 0.
+        assert_eq!(next.player.hp, 46);
+        assert_eq!(next.player.block, 0);
+        assert_eq!(next.monsters[0].hp, 40);
+    }
+
+    #[test]
+    fn havoc_whirlwind_grants_ornamental_fan_block_before_charons_ashes_exhaust() {
+        let mut state = CombatState::initial_fixture();
+        state.player.hp = 50;
+        state.player.block = 0;
+        state.player.energy = 2;
+        state.player.powers.juggernaut = 5;
+        state.player.authority.relics.push(Relic::OrnamentalFan);
+        state.player.authority.relics.push(Relic::CharonsAshes);
+        state.relic_counters.ornamental_fan_attacks_this_turn = 2;
+        state.monsters[0].hp = 3;
+        state.monsters[0].max_hp = 3;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HAVOC_ID)];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(2), WHIRLWIND_ID)];
+        state.piles.discard_pile.clear();
+
+        let transition = apply_combat_action_with_events(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Havoc -> Whirlwind with Ornamental Fan (at 2) and Charon's Ashes");
+        let next = transition.state;
+
+        // Ornamental Fan (+4 block on 3rd attack) must resolve BEFORE Havoc's
+        // MoveCard exhausts Whirlwind, so Juggernaut kills the 3-HP monster
+        // ahead of Charon's Ashes.
+        let fan_index = transition
+            .event_log
+            .iter()
+            .position(|action| matches!(action, InternalAction::GainBlockDirect { amount: 4 }))
+            .expect("Ornamental Fan GainBlockDirect recorded");
+        let exhaust_move_index = transition
+            .event_log
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    InternalAction::MoveCard {
+                        card_id,
+                        to: CardPile::ExhaustPile,
+                        ..
+                    } if *card_id == CardId::new(2)
+                )
+            })
+            .expect("Whirlwind MoveCard to exhaust recorded");
+        assert!(
+            fan_index < exhaust_move_index,
+            "Ornamental Fan must precede Havoc MoveCard exhaust"
+        );
+        assert_eq!(next.player.block, 4);
+        assert_eq!(next.phase, CombatPhase::Won);
+    }
+
+    #[test]
+    fn pain_rupture_whirlwind_uses_pre_pain_strength_for_original_and_post_pain_for_copy() {
+        let mut plain = CombatState::initial_fixture();
+        plain.player.hp = 50;
+        plain.player.energy = 2;
+        plain.player.powers.strength = 0;
+        plain.player.powers.rupture = 2;
+        plain.monsters[0].hp = 100;
+        plain.monsters[0].max_hp = 100;
+        plain.piles.hand = vec![
+            CardInstance::new(CardId::new(1), WHIRLWIND_ID),
+            CardInstance::new(CardId::new(2), PAIN_ID),
+        ];
+        plain.piles.draw_pile.clear();
+        plain.piles.discard_pile.clear();
+
+        let next_plain = apply_combat_action(
+            &plain,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("plain Whirlwind with Pain and Rupture");
+
+        // Plain play routes Pain before MoveCard (ahead of DealDamageAll), so
+        // this directly exercises subtracting same-play Rupture gain: 2 * 5 = 10.
+        assert_eq!(next_plain.monsters[0].hp, 90);
+        assert_eq!(next_plain.player.powers.strength, 2);
+        assert_eq!(next_plain.player.hp, 49);
+
+        let mut state = plain;
+        state.double_tap_pending = 1;
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap Whirlwind with Pain and Rupture");
+
+        // Original Whirlwind captures pre-Pain Strength (0): 2 * 5 = 10 dmg.
+        // Pain triggers Rupture (+2 Strength) before copy; copy captures
+        // Strength 2 before its own Pain (+2 more Strength): 2 * 7 = 14 dmg.
+        // Total = 24 dmg -> 76 HP; final Strength = 4.
+        assert_eq!(next.monsters[0].hp, 76);
+        assert_eq!(next.player.powers.strength, 4);
+        assert_eq!(next.player.hp, 48);
     }
 }
