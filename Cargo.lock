@@ -260,6 +260,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sts_rollout"
+version = "0.1.0"
+dependencies = [
+ "mimalloc",
+ "pyo3",
+ "sts_env",
+]
+
+[[package]]
 name = "sts_verify"
 version = "0.1.0"
 dependencies = [

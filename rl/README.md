@@ -33,10 +33,17 @@ Training samples actions and skips the whole batch on errors or cutoffs.
 Greedy validation counts cutoffs as failures. Rank error-free checkpoints by
 clear rate, then fewer cutoffs, then mean reward. Keep final test seeds separate
 from both training and checkpoint selection. Local outputs under `rl/wandb/<run-id>/`
-include `config.json`, `metrics.jsonl`, `best.pt` and `latest.pt`. Rollout
-collection uses a persistent CPU worker pool (`--collect-workers`, `0` for
-in-process), and CUDA training compiles transformer encoders by default
-(`--no-compile` to disable).
+include `config.json`, `metrics.jsonl`, `best.pt` and `latest.pt`.
+
+Rollout collection runs in a native Rust worker pool (`rl/sts_rollout`, built
+automatically by `uv sync --project rl`) that steps games, encodes combat and
+macro observations from public `sts_env` observations, and feeds centralized
+batches directly to `--device` inference (`--collect-workers` controls Rust
+thread count; `0` selects the pure-Python reference collector). CUDA training
+compiles explicit pre-norm SDPA transformer encoders by default (`--no-compile`
+to disable) and supports optional encoder-only FP16 updates via
+`--precision fp16` (rollouts, baseline value/log-prob checks, losses, and
+optimizer state remain FP32).
 
 W&B tracking is enabled automatically (`--wandb-mode online|offline|disabled`,
 project `--wandb-project sts-rl`) and **fail-open**: W&B errors warn once and

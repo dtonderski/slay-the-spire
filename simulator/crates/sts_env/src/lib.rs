@@ -29,6 +29,7 @@ pub use run_observation::{
     FairShopCard, FairShopObservation, FairShopPotion, FairShopRelic, FairTreasureObservation,
     FAIR_RUN_OBSERVATION_SCHEMA_VERSION,
 };
+pub use sts_core::adapter_internals::SlimeSize;
 
 pub(crate) use run_observation::fair_run_observation;
 

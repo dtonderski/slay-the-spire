@@ -87,6 +87,7 @@ simulator/tools/random_traces_schema7/
 # Native extension build product
 simulator/python/sts_sim/*.so
 simulator/python/sts_sim/__pycache__/
+rl/_sts_rollout*.so
 
 # Local mod build symlinks / launcher
 simulator/mods/lib/

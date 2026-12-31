@@ -263,6 +263,101 @@ class CombatBatch[A]:
     def total_lens(self) -> np.ndarray:
         return self.lens["total"]
 
+    @staticmethod
+    def from_packed_buffers(d: dict[str, Any], device: torch.device | None = None) -> "CombatBatch[Any]":
+        """Unpack 3 contiguous dtype buffers emitted by `_sts_rollout` directly into host NumPy or GPU tensors."""
+        b = int(d["bsize"])
+        mh, mp_, ms, me_, stw, mr, mpo, ma = (
+            int(d["max_h"]),
+            int(d["max_p"]),
+            int(d["max_s"]),
+            int(d["max_e"]),
+            int(d["st_w"]),
+            int(d["max_r"]),
+            int(d["max_po"]),
+            int(d["max_a"]),
+        )
+        cs = len(CARD_STATE_COLS)
+        lens_flat = np.frombuffer(d["lens_buf"], dtype=np.int64).reshape(8, b)
+        lens = {k: lens_flat[i].copy() for i, k in enumerate(_LEN_KEYS)}
+
+        f32_shapes = (
+            ("p_vec", (b, PLAYER_FEATURE_DIM)),
+            ("hand_state", (b, mh, cs)),
+            ("pile_state", (b, mp_, cs)),
+            ("pile_log_count", (b, mp_)),
+            ("sel_state", (b, ms, cs)),
+            ("sel_flags", (b, ms, 1)),
+            ("e_state", (b, me_, ENEMY_STATE_DIM)),
+            ("stasis_state", (b, stw, cs)),
+            ("r_vals", (b, mr, RELIC_COUNTER_SLOTS)),
+            ("cand_has_target", (b, ma)),
+        )
+        i64_shapes = (
+            ("sel_kind", (b,)),
+            ("hand_ids", (b, mh)),
+            ("pile_ids", (b, mp_)),
+            ("pile_group", (b, mp_)),
+            ("sel_ids", (b, ms)),
+            ("e_ids", (b, me_)),
+            ("stasis_ids", (b, stw)),
+            ("r_ids", (b, mr)),
+            ("po_ids", (b, mpo)),
+            ("cand_kind", (b, ma)),
+            ("cand_slot", (b, ma)),
+            ("cand_target", (b, ma)),
+        )
+        u8_shapes = (
+            ("hand_valid", (b, mh)),
+            ("pile_valid", (b, mp_)),
+            ("sel_valid", (b, ms)),
+            ("e_valid", (b, me_)),
+            ("stasis_valid", (b, stw)),
+            ("r_valid", (b, mr)),
+            ("po_valid", (b, mpo)),
+            ("cand_valid", (b, ma)),
+        )
+
+        f32_np = np.frombuffer(d["f32_buf"], dtype=np.float32)
+        i64_np = np.frombuffer(d["i64_buf"], dtype=np.int64)
+        u8_np = np.frombuffer(d["u8_buf"], dtype=np.bool_)
+
+        kw: dict[str, Any] = {}
+        if device is not None:
+            # One single H2D copy per dtype, zero intermediate copies or concatenations.
+            f32_t = torch.from_numpy(f32_np.copy()).to(device) if f32_np.size else torch.empty(0, dtype=torch.float32, device=device)
+            i64_t = torch.from_numpy(i64_np.copy()).to(device) if i64_np.size else torch.empty(0, dtype=torch.int64, device=device)
+            u8_t = torch.from_numpy(u8_np.copy()).to(device) if u8_np.size else torch.empty(0, dtype=torch.bool, device=device)
+            for buf, specs in ((f32_t, f32_shapes), (i64_t, i64_shapes), (u8_t, u8_shapes)):
+                pos = 0
+                for name, shape in specs:
+                    sz = 1
+                    for dim in shape:
+                        sz *= dim
+                    kw[name] = buf[pos : pos + sz].view(shape) if sz else buf.new_empty(shape)
+                    pos += sz
+        else:
+            f32_c = f32_np.copy()
+            i64_c = i64_np.copy()
+            u8_c = u8_np.copy()
+            for buf, specs in ((f32_c, f32_shapes), (i64_c, i64_shapes), (u8_c, u8_shapes)):
+                pos = 0
+                for name, shape in specs:
+                    sz = 1
+                    for dim in shape:
+                        sz *= dim
+                    kw[name] = buf[pos : pos + sz].reshape(shape)
+                    pos += sz
+
+        return CombatBatch(
+            bsize=b,
+            lens=lens,
+            has_stasis=bool(d["has_stasis"]),
+            has_potion_act=bool(d["has_potion_act"]),
+            has_pile_dups=bool(d["has_pile_dups"]),
+            **kw,
+        )
+
     def to_device(self: "CombatBatch[np.ndarray]", device: torch.device) -> "CombatBatch[Tensor]":
         arrays = [getattr(self, name) for name, _, _ in _TENSOR_SPECS]
         tensors = _bulk_to_device(arrays, device)
@@ -689,17 +784,12 @@ class CombatTransformer(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(width)
-        object.__setattr__(self, "_encoder_fn", self.encoder)
+        self._amp_dtype: torch.dtype | None = None
+        object.__setattr__(self, "_encoder_fn", self._encode_sdpa)
         object.__setattr__(self, "_bias_encoder_fn", self._encode_with_key_bias)
 
-    def _encode_with_key_bias(self, x: Tensor, key_bias: Tensor) -> Tensor:
-        """Apply encoder layers with a broadcast [B, 1, 1, L] float SDPA mask.
-
-        Bypasses nn.TransformerEncoder's C++ fastpath, which corrupts floating
-        src_key_padding_mask under no_grad()/inference_mode() in PyTorch 2.14.
-        """
+    def _run_sdpa_layers(self, x: Tensor, attn_mask: Tensor) -> Tensor:
         bsize, seq_l, width = x.shape
-        attn_mask = key_bias[:, None, None, :]
         for layer in self.encoder.layers:
             assert isinstance(layer, nn.TransformerEncoderLayer)
             sa = layer.self_attn
@@ -717,9 +807,25 @@ class CombatTransformer(nn.Module):
             x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
         return x
 
+    def _encode_sdpa(self, x: Tensor, padding: Tensor) -> Tensor:
+        """Apply pre-norm encoder layers with explicit SDPA (preserves state_dict, faster than TransformerEncoder)."""
+        return self._run_sdpa_layers(x, (~padding)[:, None, None, :])
+
+    def _encode_with_key_bias(self, x: Tensor, key_bias: Tensor) -> Tensor:
+        """Apply encoder layers with a broadcast [B, 1, 1, L] float SDPA mask.
+
+        Bypasses nn.TransformerEncoder's C++ fastpath, which corrupts floating
+        src_key_padding_mask under no_grad()/inference_mode() in PyTorch 2.14+.
+        """
+        return self._run_sdpa_layers(x, key_bias[:, None, None, :])
+
+    def set_amp_dtype(self, dtype: torch.dtype | None) -> None:
+        """Enable/disable CUDA autocast on the transformer encoder only (training grad passes)."""
+        self._amp_dtype = dtype
+
     def compile_encoder(self) -> None:
         """Compile transformer encoder without altering module state_dict keys."""
-        object.__setattr__(self, "_encoder_fn", torch.compile(self.encoder, dynamic=True))
+        object.__setattr__(self, "_encoder_fn", torch.compile(self._encode_sdpa, dynamic=True))
         object.__setattr__(self, "_bias_encoder_fn", torch.compile(self._encode_with_key_bias, dynamic=True))
 
     def forward(self, batch: CombatBatch[Tensor]) -> tuple[Tensor, CombatActionFeatures]:
@@ -806,13 +912,24 @@ class CombatTransformer(nn.Module):
                     tokens.dtype
                 )
 
+        use_amp = self._amp_dtype is not None and device.type == "cuda" and torch.is_grad_enabled()
         if use_dup_bias:
             key_bias = torch.where(padding, torch.full_like(log_w, float("-inf")), log_w)
             bias_fn = object.__getattribute__(self, "_bias_encoder_fn")
-            hidden = self.norm(bias_fn(tokens, key_bias))
+            if use_amp:
+                with torch.autocast("cuda", dtype=self._amp_dtype):
+                    enc_out = bias_fn(tokens, key_bias).float()
+            else:
+                enc_out = bias_fn(tokens, key_bias)
+            hidden = self.norm(enc_out)
         else:
             encoder_fn = object.__getattribute__(self, "_encoder_fn")
-            hidden = self.norm(encoder_fn(tokens, src_key_padding_mask=padding))
+            if use_amp:
+                with torch.autocast("cuda", dtype=self._amp_dtype):
+                    enc_out = encoder_fn(tokens, padding).float()
+            else:
+                enc_out = encoder_fn(tokens, padding)
+            hidden = self.norm(enc_out)
         return hidden[:, 0], CombatActionFeatures(hand=hand_feat, enemies=e_feat, potions=po_feat, selection=sel_opt_feat)
 
 

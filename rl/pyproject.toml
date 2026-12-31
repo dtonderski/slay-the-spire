@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.5.3",
+    "sts-rollout",
     "sts-sim",
     "torch>=2.14.0",
     "wandb>=0.29.0",
@@ -15,4 +16,5 @@ dev = [
 ]
 
 [tool.uv.sources]
+sts-rollout = { path = "sts_rollout", editable = true }
 sts-sim = { path = "../simulator/python", editable = true }

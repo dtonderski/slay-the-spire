@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "sts-rollout"
+version = "0.1.0"
+description = "Native Rust rollout pool and fair observation encoders for RL training"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+module-name = "_sts_rollout"
+features = ["extension-module"]
+profile = "release"

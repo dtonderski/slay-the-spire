@@ -17,8 +17,9 @@ from collector import (
     CollectedBatch,
     EpisodeResult,
     Objective,
-    RolloutWorkerPool,
+    RustRolloutCollector,
     collect_episodes,
+    rust_rollout_available,
 )
 from models import HL_GAUSS_BINS, HL_GAUSS_SIGMA_RATIO, CombatActor, CombatCritic, MacroActor, MacroCritic
 from ppo import GAE_LAMBDA, PPOConfig, ppo_update
@@ -206,7 +207,13 @@ def main(argv: list[str] | None = None) -> None:
         "--collect-workers",
         type=int,
         default=None,
-        help="Persistent CPU collection workers (0 = single-process on --device; default: auto)",
+        help="Native Rust rollout threads (0 = pure-Python reference collector; default: auto)",
+    )
+    p.add_argument(
+        "--precision",
+        choices=("fp32", "fp16"),
+        default="fp32",
+        help="PPO encoder compute precision on CUDA (rollouts and baseline eval always run in FP32)",
     )
     p.add_argument("--no-compile", action="store_true", help="Disable torch.compile on CUDA encoders")
     args = p.parse_args(argv)
@@ -218,7 +225,9 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError(f"--lr-actor must be > 0, got {lr_actor}")
 
     if args.collect_workers is None:
-        args.collect_workers = min(12, max(0, (os.cpu_count() or 1) // 2)) if args.batch_size >= 16 else 0
+        args.collect_workers = (
+            min(12, max(1, (os.cpu_count() or 1) // 2)) if rust_rollout_available() else 0
+        )
 
     objective: Objective = args.objective
     hl_vmin = -2.0 if objective == "heart" else -1.0
@@ -336,6 +345,7 @@ def main(argv: list[str] | None = None) -> None:
         target_kl=args.target_kl,
         vf_coef=args.vf_coef,
         gae_lambda=GAE_LAMBDA,
+        precision=args.precision,
     )
 
     started = time.monotonic()
@@ -347,17 +357,7 @@ def main(argv: list[str] | None = None) -> None:
     total_train_episodes = 0
     last_iteration = 0
 
-    pool = (
-        RolloutWorkerPool(
-            args.collect_workers,
-            width=args.width,
-            layers=args.layers,
-            macro_logit_cap=args.macro_logit_cap,
-            hang_dump_dir=out_dir,
-        )
-        if args.collect_workers > 0
-        else None
-    )
+    pool = RustRolloutCollector(num_threads=args.collect_workers) if args.collect_workers > 0 else None
 
     def collect_batch(seeds: list[str], pseeds: list[int], *, greedy: bool, record_steps: bool) -> CollectedBatch:
         if pool is not None:
@@ -366,6 +366,7 @@ def main(argv: list[str] | None = None) -> None:
                 pseeds,
                 combat_actor,
                 macro_actor,
+                device=device,
                 objective=objective,
                 greedy=greedy,
                 max_actions=max_actions,
