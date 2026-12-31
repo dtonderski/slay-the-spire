@@ -270,13 +270,19 @@ pub(crate) fn end_player_turn_owned(mut next: CombatState) -> SimResult<CombatSt
         }
         // GameActionManager.callEndOfTurnActions queues relic onPlayerEndTurn
         // (Nilry CodexAction) before power atEndOfTurn (Combust).
+        // CodexAction.update() checks !areMonstersBasicallyDead(), which is
+        // still false when Awakened One is half-dead (isDying == false)
+        // awaiting phase-2 rebirth (QLFG00038, QLFH00083).
         if next
             .player
             .authority
             .relics
             .contains(&crate::relic::Relic::NilrysCodex)
             && next.decision.is_none()
-            && next.monsters.iter().any(|monster| monster.alive)
+            && next
+                .monsters
+                .iter()
+                .any(|monster| monster.alive || awakened_one_is_half_dead(monster))
         {
             crate::relic::open_nilrys_codex_card_reward(&mut next)?;
             next.resume_end_turn_after_nilrys_codex = true;
@@ -8546,5 +8552,62 @@ mod tests {
         );
         assert_eq!(state.monsters[0].move_history, vec![1, 2, 1, 2]);
         assert_eq!(state.rng.monster_rng.counter(), 1);
+    }
+
+    #[test]
+    fn nilrys_codex_opens_for_half_dead_awakened_one_and_resumes_into_rebirth() {
+        let mut state = CombatState::initial_fixture();
+        state.player.authority.relics = vec![Relic::NilrysCodex];
+        let mut awakened = monster_state_for_ascension(
+            &crate::content::monsters::AWAKENED_ONE_A0,
+            MonsterId::new(1),
+            0,
+        );
+        awakened.hp = 0;
+        awakened.alive = false;
+        awakened.mode_shift = -1;
+        awakened.intent = MonsterIntent::AwakenedOneHalfDead;
+        assert!(awakened_one_is_half_dead(&awakened));
+        state.monsters = vec![awakened];
+
+        let paused = end_player_turn(&state).expect("END opens Nilry's Codex");
+        assert!(paused.resume_end_turn_after_nilrys_codex);
+        assert!(matches!(
+            paused.decision,
+            Some(crate::combat::CombatDecisionState::NilrysCodexCardReward { .. })
+        ));
+        assert!(
+            !paused.monsters[0].alive,
+            "Awakened One stays half-dead while Codex is open"
+        );
+
+        let mut closing = paused;
+        closing.decision = None;
+        let resumed =
+            end_player_turn(&closing).expect("closing Codex resumes into Awakened One rebirth");
+        assert!(!resumed.resume_end_turn_after_nilrys_codex);
+        assert!(resumed.decision.is_none());
+        assert!(resumed.monsters[0].alive);
+        assert_eq!(resumed.monsters[0].hp, resumed.monsters[0].max_hp);
+    }
+
+    #[test]
+    fn nilrys_codex_does_not_open_when_awakened_one_phase_two_is_dead() {
+        let mut state = CombatState::initial_fixture();
+        state.player.authority.relics = vec![Relic::NilrysCodex];
+        let mut awakened = monster_state_for_ascension(
+            &crate::content::monsters::AWAKENED_ONE_A0,
+            MonsterId::new(1),
+            0,
+        );
+        awakened.hp = 0;
+        awakened.alive = false;
+        awakened.mode_shift = 1;
+        assert!(!awakened_one_is_half_dead(&awakened));
+        state.monsters = vec![awakened];
+
+        let next = end_player_turn(&state).expect("END with truly dead Awakened One");
+        assert!(!next.resume_end_turn_after_nilrys_codex);
+        assert!(next.decision.is_none());
     }
 }
