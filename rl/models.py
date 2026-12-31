@@ -11,6 +11,8 @@ from combat_encoder import CombatActionEncoder, CombatBatch, CombatTransformer
 from macro_encoder import MACRO_NUMBERS, MACRO_VOCABULARY, MacroBatch
 
 _SQRT2 = math.sqrt(2.0)
+HL_GAUSS_BINS = 51
+HL_GAUSS_SIGMA_RATIO = 0.75
 
 
 def hl_gauss_edges(v_min: float, v_max: float, num_bins: int) -> Tensor:
@@ -99,7 +101,7 @@ class CombatActor(nn.Module):
 
 
 class CombatCritic(nn.Module):
-    """Independent combat value network predicting remaining run return (scalar or HL-Gauss)."""
+    """Independent HL-Gauss distributional combat value network predicting remaining run return."""
 
     def __init__(
         self,
@@ -107,27 +109,19 @@ class CombatCritic(nn.Module):
         layers: int = 2,
         heads: int = 4,
         *,
-        hl_gauss: bool = False,
         v_min: float = -2.0,
         v_max: float = 46.0,
-        num_bins: int = 51,
+        num_bins: int = HL_GAUSS_BINS,
+        sigma_ratio: float = HL_GAUSS_SIGMA_RATIO,
     ) -> None:
         super().__init__()
         self.backbone = CombatTransformer(width=width, layers=layers, heads=heads)
-        self.hl_gauss = hl_gauss
-        if hl_gauss:
-            edges = hl_gauss_edges(v_min, v_max, num_bins)
-            bin_width = float((v_max - v_min) / num_bins)
-            self._hl_sigma = 0.75 * bin_width
-            self.register_buffer("_bin_edges", edges)
-            self.register_buffer("_bin_centers", 0.5 * (edges[:-1] + edges[1:]))
-            self.value_head = nn.Linear(width, num_bins)
-            _init_hl_gauss_head(self.value_head, edges)
-        else:
-            self._hl_sigma = 0.0
-            self.value_head = nn.Linear(width, 1)
-            nn.init.zeros_(self.value_head.weight)
-            nn.init.zeros_(self.value_head.bias)
+        edges = hl_gauss_edges(v_min, v_max, num_bins)
+        self._hl_sigma = sigma_ratio * float((v_max - v_min) / num_bins)
+        self.register_buffer("_bin_edges", edges)
+        self.register_buffer("_bin_centers", 0.5 * (edges[:-1] + edges[1:]))
+        self.value_head = nn.Linear(width, num_bins)
+        _init_hl_gauss_head(self.value_head, edges)
 
     def _raw_head(self, batch: CombatBatch[Tensor], *, check_finite: bool = True) -> Tensor:
         state, _ = self.backbone(batch)
@@ -138,18 +132,14 @@ class CombatCritic(nn.Module):
 
     def forward(self, batch: CombatBatch[Tensor], *, check_finite: bool = True) -> Tensor:
         out = self._raw_head(batch, check_finite=check_finite)
-        if self.hl_gauss:
-            centers = self.get_buffer("_bin_centers")
-            return (F.softmax(out, dim=-1) * centers).sum(dim=-1)
-        return out.squeeze(-1)
+        centers = self.get_buffer("_bin_centers")
+        return (F.softmax(out, dim=-1) * centers).sum(dim=-1)
 
     def value_loss(self, batch: CombatBatch[Tensor], targets: Tensor, *, check_finite: bool = False) -> Tensor:
         out = self._raw_head(batch, check_finite=check_finite)
-        if self.hl_gauss:
-            edges = self.get_buffer("_bin_edges")
-            t_probs = hl_gauss_target_probs(targets, edges, self._hl_sigma)
-            return -(t_probs * F.log_softmax(out, dim=-1)).sum(dim=-1)
-        return (out.squeeze(-1) - targets).square()
+        edges = self.get_buffer("_bin_edges")
+        t_probs = hl_gauss_target_probs(targets, edges, self._hl_sigma)
+        return -(t_probs * F.log_softmax(out, dim=-1)).sum(dim=-1)
 
 
 class _MacroBackbone(nn.Module):
@@ -283,7 +273,7 @@ class MacroActor(nn.Module):
 
 
 class MacroCritic(nn.Module):
-    """Independent (or optionally shared-backbone) macro value network from the summary token."""
+    """Independent (or optionally shared-backbone) HL-Gauss macro value network from the summary token."""
 
     def __init__(
         self,
@@ -292,27 +282,19 @@ class MacroCritic(nn.Module):
         heads: int = 4,
         *,
         backbone: _MacroBackbone | None = None,
-        hl_gauss: bool = False,
         v_min: float = -2.0,
         v_max: float = 46.0,
-        num_bins: int = 51,
+        num_bins: int = HL_GAUSS_BINS,
+        sigma_ratio: float = HL_GAUSS_SIGMA_RATIO,
     ) -> None:
         super().__init__()
         self.backbone = _MacroBackbone(width=width, layers=layers, heads=heads) if backbone is None else backbone
-        self.hl_gauss = hl_gauss
-        if hl_gauss:
-            edges = hl_gauss_edges(v_min, v_max, num_bins)
-            bin_width = float((v_max - v_min) / num_bins)
-            self._hl_sigma = 0.75 * bin_width
-            self.register_buffer("_bin_edges", edges)
-            self.register_buffer("_bin_centers", 0.5 * (edges[:-1] + edges[1:]))
-            self.value_head = nn.Linear(width, num_bins)
-            _init_hl_gauss_head(self.value_head, edges)
-        else:
-            self._hl_sigma = 0.0
-            self.value_head = nn.Linear(width, 1)
-            nn.init.zeros_(self.value_head.weight)
-            nn.init.zeros_(self.value_head.bias)
+        edges = hl_gauss_edges(v_min, v_max, num_bins)
+        self._hl_sigma = sigma_ratio * float((v_max - v_min) / num_bins)
+        self.register_buffer("_bin_edges", edges)
+        self.register_buffer("_bin_centers", 0.5 * (edges[:-1] + edges[1:]))
+        self.value_head = nn.Linear(width, num_bins)
+        _init_hl_gauss_head(self.value_head, edges)
 
     def _raw_head(self, batch: MacroBatch[Tensor], *, check_finite: bool = True) -> Tensor:
         out = self.value_head(self.backbone(batch)[:, 0])
@@ -322,15 +304,11 @@ class MacroCritic(nn.Module):
 
     def forward(self, batch: MacroBatch[Tensor], *, check_finite: bool = True) -> Tensor:
         out = self._raw_head(batch, check_finite=check_finite)
-        if self.hl_gauss:
-            centers = self.get_buffer("_bin_centers")
-            return (F.softmax(out, dim=-1) * centers).sum(dim=-1)
-        return out.squeeze(-1)
+        centers = self.get_buffer("_bin_centers")
+        return (F.softmax(out, dim=-1) * centers).sum(dim=-1)
 
     def value_loss(self, batch: MacroBatch[Tensor], targets: Tensor, *, check_finite: bool = False) -> Tensor:
         out = self._raw_head(batch, check_finite=check_finite)
-        if self.hl_gauss:
-            edges = self.get_buffer("_bin_edges")
-            t_probs = hl_gauss_target_probs(targets, edges, self._hl_sigma)
-            return -(t_probs * F.log_softmax(out, dim=-1)).sum(dim=-1)
-        return (out.squeeze(-1) - targets).square()
+        edges = self.get_buffer("_bin_edges")
+        t_probs = hl_gauss_target_probs(targets, edges, self._hl_sigma)
+        return -(t_probs * F.log_softmax(out, dim=-1)).sum(dim=-1)

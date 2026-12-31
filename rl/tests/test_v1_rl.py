@@ -379,9 +379,9 @@ class TestV1Correctness(unittest.TestCase):
         torch.manual_seed(61)
         dev = torch.device("cpu")
         ca = CombatActor(width=32, layers=1, heads=4).to(dev)
-        cc = CombatCritic(width=32, layers=1, heads=4, hl_gauss=True, v_min=-2.0, v_max=46.0, num_bins=51).to(dev)
+        cc = CombatCritic(width=32, layers=1, heads=4, v_min=-2.0, v_max=46.0, num_bins=51).to(dev)
         ma = MacroActor(width=32, layers=1, heads=4).to(dev)
-        mc = MacroCritic(width=32, layers=1, heads=4, hl_gauss=True, v_min=-2.0, v_max=46.0, num_bins=51).to(dev)
+        mc = MacroCritic(width=32, layers=1, heads=4, v_min=-2.0, v_max=46.0, num_bins=51).to(dev)
 
         # Gentle prior init: no absurdly negative tail logits and sensible initial E[V] near [0.3, 1.5]
         for crit in (cc, mc):
@@ -1152,6 +1152,11 @@ class TestV1Correctness(unittest.TestCase):
             cfg = json.loads((run_dir / "config.json").read_text())
             self.assertEqual(cfg["wandb_group"], "issue-207")
             self.assertEqual(cfg["issue"], 207)
+            self.assertAlmostEqual(cfg["gae_lambda"], 0.99, places=6)
+            self.assertTrue(cfg["hl_gauss"])
+            self.assertEqual(cfg["hl_gauss_bins"], 51)
+            self.assertAlmostEqual(cfg["hl_gauss_sigma_ratio"], 0.75, places=6)
+            self.assertIsNone(cfg["macro_logit_cap"])
             self.assertTrue((run_dir / "metrics.jsonl").exists())
             self.assertTrue((run_dir / "best.pt").exists())
             self.assertTrue((run_dir / "latest.pt").exists())

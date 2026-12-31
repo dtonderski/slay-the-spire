@@ -1,4 +1,4 @@
-"""Undiscounted unified cross-domain GAE (lambda=1 -> exact MC) + strict FP32 PPO updates."""
+"""Undiscounted unified cross-domain GAE + HL-Gauss strict FP32 PPO updates."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,6 +14,7 @@ from macro_encoder import merge_macro_batches
 from models import CombatActor, CombatCritic, MacroActor, MacroCritic
 
 RATIO_CHECK_ATOL = 1e-3
+GAE_LAMBDA = 0.99
 
 
 @dataclass
@@ -26,7 +27,7 @@ class PPOConfig:
     macro_entropy_coef: float | None = None
     target_kl: float | None = None
     vf_coef: float = 0.5
-    gae_lambda: float = 1.0
+    gae_lambda: float = GAE_LAMBDA
     max_grad_norm: float = 0.5
     eval_batch_size: int = 512
 
@@ -431,11 +432,6 @@ def ppo_update(
         m_old_v,
         gae_lambda=cfg.gae_lambda,
     )
-    if cfg.gae_lambda == 1.0:
-        if len(c_td_ret) > 0 and not np.allclose(c_td_ret, batch.combat_returns, atol=1e-4, rtol=1e-4):
-            raise RuntimeError("Unified GAE (lambda=1.0) diverged from exact combat MC returns")
-        if len(m_td_ret) > 0 and not np.allclose(m_td_ret, batch.macro_returns, atol=1e-4, rtol=1e-4):
-            raise RuntimeError("Unified GAE (lambda=1.0) diverged from exact macro MC returns")
 
     # 3. Run PPO epochs on each domain using the frozen advantages and TD(lambda) targets.
     c_metrics = (
