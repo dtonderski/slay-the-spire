@@ -1,5 +1,7 @@
 """Four independent networks: CombatActor, CombatCritic, MacroActor, MacroCritic."""
 
+import math
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -7,6 +9,34 @@ from torch import Tensor, nn
 
 from combat_encoder import CombatActionEncoder, CombatBatch, CombatTransformer
 from macro_encoder import MACRO_NUMBERS, MACRO_VOCABULARY, MacroBatch
+
+_SQRT2 = math.sqrt(2.0)
+
+
+def hl_gauss_edges(v_min: float, v_max: float, num_bins: int) -> Tensor:
+    if num_bins < 2 or v_max <= v_min:
+        raise ValueError(f"Invalid HL-Gauss support: [{v_min}, {v_max}] with {num_bins} bins")
+    return torch.linspace(v_min, v_max, num_bins + 1, dtype=torch.float32)
+
+
+def hl_gauss_target_probs(targets: Tensor, edges: Tensor, sigma: float) -> Tensor:
+    """Exact Farebrother et al. (2024) HL-Gauss histogram targets over bin edges."""
+    v_min = edges[0]
+    v_max = edges[-1]
+    y = targets.to(edges.dtype).clamp(min=v_min, max=v_max).unsqueeze(-1)
+    cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - y) / (_SQRT2 * sigma)))
+    probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
+    return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+
+def _init_hl_gauss_head(head: nn.Linear, edges: Tensor, init_center: float = 0.5, init_sigma: float = 1.5, uniform_mix: float = 0.02) -> None:
+    """Zero-weight init with gentle prior near `init_center` and well-conditioned tail logits."""
+    nn.init.zeros_(head.weight)
+    with torch.no_grad():
+        prior = hl_gauss_target_probs(torch.tensor([init_center], dtype=edges.dtype), edges, init_sigma)[0]
+        prior = (1.0 - uniform_mix) * prior + uniform_mix / float(len(prior))
+        log_prior = prior.clamp_min(1e-6).log()
+        head.bias.copy_(log_prior - log_prior.max())
 
 
 def _sample_categorical_inverse_cdf(probs: Tensor, uniforms: Tensor) -> Tensor:
@@ -69,21 +99,57 @@ class CombatActor(nn.Module):
 
 
 class CombatCritic(nn.Module):
-    """Independent combat value network predicting remaining run return."""
+    """Independent combat value network predicting remaining run return (scalar or HL-Gauss)."""
 
-    def __init__(self, width: int = 64, layers: int = 2, heads: int = 4) -> None:
+    def __init__(
+        self,
+        width: int = 64,
+        layers: int = 2,
+        heads: int = 4,
+        *,
+        hl_gauss: bool = False,
+        v_min: float = -2.0,
+        v_max: float = 46.0,
+        num_bins: int = 51,
+    ) -> None:
         super().__init__()
         self.backbone = CombatTransformer(width=width, layers=layers, heads=heads)
-        self.value_head = nn.Linear(width, 1)
-        nn.init.zeros_(self.value_head.weight)
-        nn.init.zeros_(self.value_head.bias)
+        self.hl_gauss = hl_gauss
+        if hl_gauss:
+            edges = hl_gauss_edges(v_min, v_max, num_bins)
+            bin_width = float((v_max - v_min) / num_bins)
+            self._hl_sigma = 0.75 * bin_width
+            self.register_buffer("_bin_edges", edges)
+            self.register_buffer("_bin_centers", 0.5 * (edges[:-1] + edges[1:]))
+            self.value_head = nn.Linear(width, num_bins)
+            _init_hl_gauss_head(self.value_head, edges)
+        else:
+            self._hl_sigma = 0.0
+            self.value_head = nn.Linear(width, 1)
+            nn.init.zeros_(self.value_head.weight)
+            nn.init.zeros_(self.value_head.bias)
+
+    def _raw_head(self, batch: CombatBatch[Tensor], *, check_finite: bool = True) -> Tensor:
+        state, _ = self.backbone(batch)
+        out = self.value_head(state)
+        if check_finite and not bool(torch.isfinite(out).all().item()):
+            raise ValueError("Non-finite combat critic output")
+        return out
 
     def forward(self, batch: CombatBatch[Tensor], *, check_finite: bool = True) -> Tensor:
-        state, _ = self.backbone(batch)
-        values = self.value_head(state).squeeze(-1)
-        if check_finite and not bool(torch.isfinite(values).all().item()):
-            raise ValueError("Non-finite combat critic values")
-        return values
+        out = self._raw_head(batch, check_finite=check_finite)
+        if self.hl_gauss:
+            centers = self.get_buffer("_bin_centers")
+            return (F.softmax(out, dim=-1) * centers).sum(dim=-1)
+        return out.squeeze(-1)
+
+    def value_loss(self, batch: CombatBatch[Tensor], targets: Tensor, *, check_finite: bool = False) -> Tensor:
+        out = self._raw_head(batch, check_finite=check_finite)
+        if self.hl_gauss:
+            edges = self.get_buffer("_bin_edges")
+            t_probs = hl_gauss_target_probs(targets, edges, self._hl_sigma)
+            return -(t_probs * F.log_softmax(out, dim=-1)).sum(dim=-1)
+        return (out.squeeze(-1) - targets).square()
 
 
 class _MacroBackbone(nn.Module):
@@ -111,8 +177,18 @@ class _MacroBackbone(nn.Module):
 class MacroActor(nn.Module):
     """Independent macro policy network with hierarchical campfire smithing and family-level entropy."""
 
-    def __init__(self, width: int = 64, layers: int = 2, heads: int = 4) -> None:
+    def __init__(
+        self,
+        width: int = 64,
+        layers: int = 2,
+        heads: int = 4,
+        *,
+        logit_cap: float | None = None,
+    ) -> None:
         super().__init__()
+        if logit_cap is not None and logit_cap <= 0.0:
+            raise ValueError(f"logit_cap must be > 0, got {logit_cap}")
+        self.logit_cap = logit_cap
         self.backbone = _MacroBackbone(width=width, layers=layers, heads=heads)
         self.policy_head = nn.Linear(width, 1)
         self.smith_card_head = nn.Linear(width, 1)
@@ -137,6 +213,8 @@ class MacroActor(nn.Module):
 
         z_smith = self.policy_head(torch.bmm(p_card.unsqueeze(1), h_c)).squeeze(-1)
         fam_logits = torch.cat((z_c, z_smith), dim=1)
+        if self.logit_cap is not None:
+            fam_logits = self.logit_cap * torch.tanh(fam_logits / self.logit_cap)
         fam_valid = torch.cat((batch.other_mask, batch.has_smith.unsqueeze(1)), dim=1)
         log_p_fam = F.log_softmax(fam_logits.masked_fill(~fam_valid, -torch.inf), dim=-1)
         zeros_f = torch.zeros_like(log_p_fam)
@@ -214,15 +292,45 @@ class MacroCritic(nn.Module):
         heads: int = 4,
         *,
         backbone: _MacroBackbone | None = None,
+        hl_gauss: bool = False,
+        v_min: float = -2.0,
+        v_max: float = 46.0,
+        num_bins: int = 51,
     ) -> None:
         super().__init__()
         self.backbone = _MacroBackbone(width=width, layers=layers, heads=heads) if backbone is None else backbone
-        self.value_head = nn.Linear(width, 1)
-        nn.init.zeros_(self.value_head.weight)
-        nn.init.zeros_(self.value_head.bias)
+        self.hl_gauss = hl_gauss
+        if hl_gauss:
+            edges = hl_gauss_edges(v_min, v_max, num_bins)
+            bin_width = float((v_max - v_min) / num_bins)
+            self._hl_sigma = 0.75 * bin_width
+            self.register_buffer("_bin_edges", edges)
+            self.register_buffer("_bin_centers", 0.5 * (edges[:-1] + edges[1:]))
+            self.value_head = nn.Linear(width, num_bins)
+            _init_hl_gauss_head(self.value_head, edges)
+        else:
+            self._hl_sigma = 0.0
+            self.value_head = nn.Linear(width, 1)
+            nn.init.zeros_(self.value_head.weight)
+            nn.init.zeros_(self.value_head.bias)
+
+    def _raw_head(self, batch: MacroBatch[Tensor], *, check_finite: bool = True) -> Tensor:
+        out = self.value_head(self.backbone(batch)[:, 0])
+        if check_finite and not bool(torch.isfinite(out).all().item()):
+            raise ValueError("Non-finite macro critic output")
+        return out
 
     def forward(self, batch: MacroBatch[Tensor], *, check_finite: bool = True) -> Tensor:
-        values = self.value_head(self.backbone(batch)[:, 0]).squeeze(-1)
-        if check_finite and not bool(torch.isfinite(values).all().item()):
-            raise ValueError("Non-finite macro critic values")
-        return values
+        out = self._raw_head(batch, check_finite=check_finite)
+        if self.hl_gauss:
+            centers = self.get_buffer("_bin_centers")
+            return (F.softmax(out, dim=-1) * centers).sum(dim=-1)
+        return out.squeeze(-1)
+
+    def value_loss(self, batch: MacroBatch[Tensor], targets: Tensor, *, check_finite: bool = False) -> Tensor:
+        out = self._raw_head(batch, check_finite=check_finite)
+        if self.hl_gauss:
+            edges = self.get_buffer("_bin_edges")
+            t_probs = hl_gauss_target_probs(targets, edges, self._hl_sigma)
+            return -(t_probs * F.log_softmax(out, dim=-1)).sum(dim=-1)
+        return (out.squeeze(-1) - targets).square()

@@ -34,7 +34,15 @@ from macro_encoder import (
     PolicyAction,
     pack_macro_inputs,
 )
-from models import CombatActor, CombatCritic, MacroActor, MacroCritic, _sample_categorical_inverse_cdf
+from models import (
+    CombatActor,
+    CombatCritic,
+    MacroActor,
+    MacroCritic,
+    _sample_categorical_inverse_cdf,
+    hl_gauss_edges,
+    hl_gauss_target_probs,
+)
 from ppo import PPOConfig, compute_unified_gae, ppo_update
 
 
@@ -315,6 +323,91 @@ class TestV1Correctness(unittest.TestCase):
         self.assertNotAlmostEqual(m95["combat/critic_target_r2"], m95["combat/critic_r2"], places=3)
         self.assertGreater(m95["combat/adv_std"], 0.0)
         self.assertGreater(m95["macro/adv_std"], 0.0)
+
+    def test_macro_logit_cap_bounds_probs_and_worker_parity(self) -> None:
+        torch.manual_seed(31)
+        cap = 2.5
+        uncapped = MacroActor(width=16, layers=1, heads=4)
+        capped = MacroActor(width=16, layers=1, heads=4, logit_cap=cap)
+        with torch.no_grad():
+            uncapped.policy_head.weight.normal_(0, 5.0)
+            uncapped.policy_head.bias.normal_(0, 2.0)
+            capped.load_state_dict(uncapped.state_dict())
+
+        # Binary campfire (1 heal + 5 smiths -> 2 families)
+        inp = _make_campfire_input(n_smith=5, n_other=1)
+        batch = pack_macro_inputs([inp], torch.device("cpu"))
+        with torch.no_grad():
+            p_unc = uncapped.full_action_probs(batch)[0]
+            p_cap = capped.full_action_probs(batch)[0]
+            fam_cap = torch.tensor([p_cap[0].item(), p_cap[1:].sum().item()])
+            # Theoretical binary floor with cap=2.5 is 1 / (1 + exp(5.0)) ~= 0.00669
+            self.assertGreaterEqual(float(fam_cap.min()), 1.0 / (1.0 + math.exp(2.0 * cap)) - 1e-6)
+            # Greedy family choice is strictly preserved (tanh is monotonic)
+            c_unc, _, _ = uncapped.act(batch, greedy=True)
+            c_cap, _, _ = capped.act(batch, greedy=True)
+            self.assertEqual(c_unc[0] in inp.smith_indices, c_cap[0] in inp.smith_indices)
+            # Uncapped extreme weights would crush one family below 1e-4, whereas cap keeps it alive
+            self.assertGreater(float(fam_cap.min()), 0.005)
+            self.assertLess(float(min(p_unc[0].item(), p_unc[1:].sum().item())), float(fam_cap.min()))
+
+        # Worker pool with macro_logit_cap matches GPU/main MacroActor log-probs to < 1e-4
+        ca = CombatActor(width=16, layers=1, heads=4)
+        cc = CombatCritic(width=16, layers=1, heads=4)
+        mc = MacroCritic(width=16, layers=1, heads=4)
+        with RolloutWorkerPool(1, width=16, layers=1, macro_logit_cap=cap) as pool:
+            b = pool.collect(["5001", "5002"], [51, 52], ca, capped, objective="act1", greedy=False)
+        opts = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, capped, mc)]
+        metrics = ppo_update(
+            b, ca, cc, capped, mc, *opts,
+            PPOConfig(epochs=1, critic_epochs=1, minibatch_size=32, gae_lambda=0.99),
+            np.random.default_rng(7), torch.device("cpu"),
+        )
+        self.assertLess(metrics["macro/epoch0_max_lp_err"], 1e-4)
+
+    def test_hl_gauss_targets_init_and_ppo_step(self) -> None:
+        edges = hl_gauss_edges(-2.0, 46.0, 51)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        sigma = 0.75 * float((46.0 - (-2.0)) / 51)
+        ys = torch.tensor([0.0, 0.5, 3.2, 9.0, 43.0], dtype=torch.float32)
+        probs = hl_gauss_target_probs(ys, edges, sigma)
+        np.testing.assert_allclose(probs.sum(dim=-1).numpy(), np.ones(len(ys)), atol=1e-6)
+        means = (probs * centers.unsqueeze(0)).sum(dim=-1)
+        # Left/right padding preserves unbiased expectation even at G=0.0 and G=43.0
+        np.testing.assert_allclose(means.numpy(), ys.numpy(), atol=0.05)
+
+        torch.manual_seed(61)
+        dev = torch.device("cpu")
+        ca = CombatActor(width=32, layers=1, heads=4).to(dev)
+        cc = CombatCritic(width=32, layers=1, heads=4, hl_gauss=True, v_min=-2.0, v_max=46.0, num_bins=51).to(dev)
+        ma = MacroActor(width=32, layers=1, heads=4).to(dev)
+        mc = MacroCritic(width=32, layers=1, heads=4, hl_gauss=True, v_min=-2.0, v_max=46.0, num_bins=51).to(dev)
+
+        # Gentle prior init: no absurdly negative tail logits and sensible initial E[V] near [0.3, 1.5]
+        for crit in (cc, mc):
+            bias = crit.value_head.bias.detach()
+            self.assertGreater(float(bias.min().item()), -10.0)
+            init_p = torch.softmax(bias, dim=-1)
+            init_v = float((init_p * centers).sum().item())
+            self.assertGreater(init_v, 0.3)
+            self.assertLess(init_v, 1.5)
+
+        b = collect_episodes(["6001", "6002", "6003", "6004"], [61, 62, 63, 64], ca, ma, device=dev, objective="heart", greedy=False)
+        cc_before = [p.detach().clone() for p in cc.parameters()]
+        mc_before = [p.detach().clone() for p in mc.parameters()]
+        opts = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
+        metrics = ppo_update(
+            b, ca, cc, ma, mc, *opts,
+            PPOConfig(epochs=2, critic_epochs=1, minibatch_size=64, gae_lambda=0.99),
+            np.random.default_rng(17), dev,
+        )
+        self.assertLess(metrics["combat/epoch0_max_lp_err"], 1e-4)
+        self.assertLess(metrics["macro/epoch0_max_lp_err"], 1e-4)
+        self.assertTrue(any(not torch.equal(p, q) for p, q in zip(cc.parameters(), cc_before, strict=True)))
+        self.assertTrue(any(not torch.equal(p, q) for p, q in zip(mc.parameters(), mc_before, strict=True)))
+        for k, v in metrics.items():
+            if not math.isnan(v):
+                self.assertTrue(math.isfinite(v), f"Non-finite HL-Gauss metric {k}={v}")
 
     def test_combat_batch_collate_shuffle_equivalence(self) -> None:
         """Collating real simulator CombatBatch rows in reversed order matches direct forward."""

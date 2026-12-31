@@ -181,6 +181,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--shared-macro-backbone", action="store_true", help="Share transformer backbone between MacroActor and MacroCritic")
     p.add_argument("--vf-coef", type=float, default=0.5, help="Value loss weight when sharing a backbone")
     p.add_argument("--gae-lambda", type=float, default=1.0, help="Unified cross-domain GAE lambda in [0, 1] (1.0 = undiscounted MC)")
+    p.add_argument("--macro-logit-cap", type=float, default=None, help="Soft-cap MacroActor family logits via cap * tanh(z / cap)")
+    p.add_argument("--hl-gauss", action="store_true", help="Use HL-Gauss distributional cross-entropy critics")
+    p.add_argument("--hl-gauss-bins", type=int, default=51, help="Number of HL-Gauss value bins")
+    p.add_argument("--hl-gauss-vmin", type=float, default=None, help="HL-Gauss support min (default: -2.0 heart, -1.0 act1)")
+    p.add_argument("--hl-gauss-vmax", type=float, default=None, help="HL-Gauss support max (default: 46.0 heart, 8.0 act1)")
     p.add_argument("--minibatch-size", type=int, default=512)
     p.add_argument("--issue", type=int, default=None, help="GitHub issue number (derives W&B group issue-<N>)")
     p.add_argument("--wandb-project", default=DEFAULT_WANDB_PROJECT)
@@ -197,11 +202,15 @@ def main(argv: list[str] | None = None) -> None:
 
     if not (0.0 <= args.gae_lambda <= 1.0):
         raise ValueError(f"--gae-lambda must be in [0, 1], got {args.gae_lambda}")
+    if args.macro_logit_cap is not None and args.macro_logit_cap <= 0.0:
+        raise ValueError(f"--macro-logit-cap must be > 0, got {args.macro_logit_cap}")
 
     if args.collect_workers is None:
         args.collect_workers = min(12, max(0, (os.cpu_count() or 1) // 2)) if args.batch_size >= 16 else 0
 
     objective: Objective = args.objective
+    hl_vmin = (-2.0 if objective == "heart" else -1.0) if args.hl_gauss_vmin is None else args.hl_gauss_vmin
+    hl_vmax = (46.0 if objective == "heart" else 8.0) if args.hl_gauss_vmax is None else args.hl_gauss_vmax
     max_actions = (
         (MAX_ACTIONS_HEART if objective == "heart" else MAX_ACTIONS_ACT1)
         if args.max_actions is None
@@ -227,6 +236,8 @@ def main(argv: list[str] | None = None) -> None:
         args.entropy_coef if args.macro_entropy_coef is None else args.macro_entropy_coef
     )
     cli_config["effective_critic_epochs"] = args.ppo_epochs if args.critic_epochs is None else args.critic_epochs
+    cli_config["effective_hl_gauss_vmin"] = hl_vmin
+    cli_config["effective_hl_gauss_vmax"] = hl_vmax
     config = collect_run_metadata(
         cli_config=cli_config,
         out_dir=out_dir,
@@ -258,12 +269,23 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
-    combat_critic = CombatCritic(width=args.width, layers=args.layers).to(device)
-    macro_actor = MacroActor(width=args.width, layers=args.layers).to(device)
+    combat_critic = CombatCritic(
+        width=args.width,
+        layers=args.layers,
+        hl_gauss=args.hl_gauss,
+        v_min=hl_vmin,
+        v_max=hl_vmax,
+        num_bins=args.hl_gauss_bins,
+    ).to(device)
+    macro_actor = MacroActor(width=args.width, layers=args.layers, logit_cap=args.macro_logit_cap).to(device)
     macro_critic = MacroCritic(
         width=args.width,
         layers=args.layers,
         backbone=macro_actor.backbone if args.shared_macro_backbone else None,
+        hl_gauss=args.hl_gauss,
+        v_min=hl_vmin,
+        v_max=hl_vmax,
+        num_bins=args.hl_gauss_bins,
     ).to(device)
     if device.type == "cuda" and not args.no_compile:
         combat_actor.backbone.compile_encoder()
@@ -309,7 +331,13 @@ def main(argv: list[str] | None = None) -> None:
     last_iteration = 0
 
     pool = (
-        RolloutWorkerPool(args.collect_workers, width=args.width, layers=args.layers, hang_dump_dir=out_dir)
+        RolloutWorkerPool(
+            args.collect_workers,
+            width=args.width,
+            layers=args.layers,
+            macro_logit_cap=args.macro_logit_cap,
+            hang_dump_dir=out_dir,
+        )
         if args.collect_workers > 0
         else None
     )

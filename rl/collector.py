@@ -664,13 +664,14 @@ def collect_episodes(
     return _pack_collected_batch([r.done for r in runners if r.done is not None], record_steps)
 
 
-def _rollout_worker_loop(conn, width: int, layers: int) -> None:
+def _rollout_worker_loop(conn, width: int, layers: int, macro_logit_cap: float | None = None) -> None:
     os.environ["STS_NUMERIC_THREADS"] = "1"
     torch.set_num_threads(1)
     if hasattr(signal, "SIGUSR1"):
         faulthandler.register(signal.SIGUSR1, all_threads=True)
     device = torch.device("cpu")
-    ca, ma = CombatActor(width=width, layers=layers), MacroActor(width=width, layers=layers)
+    ca = CombatActor(width=width, layers=layers)
+    ma = MacroActor(width=width, layers=layers, logit_cap=macro_logit_cap)
     ca.eval()
     ma.eval()
 
@@ -703,6 +704,7 @@ class RolloutWorkerPool:
         *,
         width: int = 64,
         layers: int = 2,
+        macro_logit_cap: float | None = None,
         batch_timeout_s: float = 180.0,
         hang_dump_dir: Path | None = None,
     ) -> None:
@@ -711,6 +713,7 @@ class RolloutWorkerPool:
         self.num_workers = num_workers
         self._width = width
         self._layers = layers
+        self._macro_logit_cap = macro_logit_cap
         self.batch_timeout_s = batch_timeout_s
         self.hang_dump_dir = hang_dump_dir
         self._ctx = mp.get_context("spawn")
@@ -723,7 +726,11 @@ class RolloutWorkerPool:
 
     def _spawn_worker(self) -> tuple[Any, Any]:
         p_conn, c_conn = self._ctx.Pipe()
-        proc = self._ctx.Process(target=_rollout_worker_loop, args=(c_conn, self._width, self._layers), daemon=True)
+        proc = self._ctx.Process(
+            target=_rollout_worker_loop,
+            args=(c_conn, self._width, self._layers, self._macro_logit_cap),
+            daemon=True,
+        )
         proc.start()
         c_conn.close()
         return p_conn, proc

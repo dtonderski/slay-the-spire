@@ -171,6 +171,7 @@ def _update_domain(
     critic_opt: torch.optim.Optimizer | None,
     actor_eval: Callable[[Any, Tensor, bool], tuple[Tensor, Tensor]],
     critic_eval: Callable[[Any, bool], Tensor],
+    critic_loss_eval: Callable[[Any, Tensor, bool], Tensor],
     entropy_coef: float,
     cfg: PPOConfig,
     rng: np.random.Generator,
@@ -274,8 +275,7 @@ def _update_domain(
 
                 if do_critic:
                     ret_t = target_returns_gpu.index_select(0, sub_gpu)
-                    pred_v = critic_eval(mbatch, False)
-                    ((pred_v - ret_t).square().sum() * v_scale).backward()
+                    (critic_loss_eval(mbatch, ret_t, False).sum() * v_scale).backward()
 
             if shared_opt:
                 gn = torch.nn.utils.clip_grad_norm_(shared_params, cfg.max_grad_norm, error_if_nonfinite=True)
@@ -384,8 +384,10 @@ def ppo_update(
 
     c_actor_eval = lambda b, a, chk: combat_actor.evaluate(b, a, check_finite=chk)
     c_critic_eval = lambda b, chk: combat_critic(b, check_finite=chk)
+    c_critic_loss_eval = lambda b, t, chk: combat_critic.value_loss(b, t, check_finite=chk)
     m_actor_eval = lambda b, a, chk: macro_actor.evaluate(b, a, check_valid=chk, check_finite=chk)
     m_critic_eval = lambda b, chk: macro_critic(b, check_finite=chk)
+    m_critic_loss_eval = lambda b, t, chk: macro_critic.value_loss(b, t, check_finite=chk)
 
     # 1. Freeze both critics' pre-update V(s) and check epoch-0 ratios BEFORE any optimizer step.
     if c_full is not None:
@@ -454,6 +456,7 @@ def ppo_update(
             combat_critic_opt,
             c_actor_eval,
             c_critic_eval,
+            c_critic_loss_eval,
             cfg.entropy_coef,
             cfg,
             rng,
@@ -480,6 +483,7 @@ def ppo_update(
             macro_critic_opt,
             m_actor_eval,
             m_critic_eval,
+            m_critic_loss_eval,
             cfg.effective_macro_entropy_coef,
             cfg,
             rng,
