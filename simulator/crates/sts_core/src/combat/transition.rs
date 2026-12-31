@@ -37,7 +37,8 @@ use crate::{
         upgrade_card_instance, BLOOD_FOR_BLOOD_ID, BLOOD_FOR_BLOOD_PLUS_ID, CLASH_ID,
         CLASH_PLUS_ID, CORRUPTION_ID, CORRUPTION_PLUS_ID, DAZED_ID, DUAL_WIELD_ID,
         DUAL_WIELD_PLUS_ID, EXHUME_ID, EXHUME_PLUS_ID, NECRONOMICURSE_ID, NORMALITY_ID, PAIN_ID,
-        PURITY_PLUS_ID, SENTINEL_ID, SENTINEL_PLUS_ID, WHIRLWIND_ID, WHIRLWIND_PLUS_ID,
+        PURITY_PLUS_ID, SENTINEL_ID, SENTINEL_PLUS_ID, SPOT_WEAKNESS_ID, SPOT_WEAKNESS_PLUS_ID,
+        WHIRLWIND_ID, WHIRLWIND_PLUS_ID,
     },
     content::monsters::{
         apply_bronze_automaton_death_escape, apply_collector_death_escape,
@@ -347,6 +348,34 @@ fn is_post_lethal_cancelled_action(action: &InternalAction) -> bool {
     )
 }
 
+pub(crate) fn clear_card_queue_on_awakened_one_half_death(
+    state: &mut CombatState,
+    queue: &mut VecDeque<InternalAction>,
+) {
+    let mut retained = VecDeque::with_capacity(queue.len());
+    let mut skipping_copy = false;
+    while let Some(action) = queue.pop_front() {
+        if skipping_copy {
+            if matches!(action, InternalAction::EndCopiedCardEffects) {
+                skipping_copy = false;
+            }
+            continue;
+        }
+        match action {
+            InternalAction::ResolveTopDrawCard { card_id, .. } => {
+                state.piles.limbo.retain(|card| card.id != card_id);
+            }
+            InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
+            | InternalAction::SkipCopiedCardEffectsIfCombatDone
+            | InternalAction::PlayCardCopy { .. } => {
+                skipping_copy = true;
+            }
+            other => retained.push_back(other),
+        }
+    }
+    *queue = retained;
+}
+
 pub(crate) fn process_internal_queue(
     state: &CombatState,
     queue: VecDeque<InternalAction>,
@@ -503,6 +532,7 @@ fn process_internal_queue_owned(
             .monsters
             .iter()
             .any(|monster| monster.alive || awakened_one_is_half_dead(monster));
+        let awakened_was_half_dead = next.monsters.iter().any(awakened_one_is_half_dead);
         let had_hand_select = matches!(next.decision, Some(CombatDecisionState::HandSelect { .. }));
         let pain_before_reaper = matches!(
             internal_action,
@@ -661,6 +691,12 @@ fn process_internal_queue_owned(
             // actions. Heal/Block/UseCard settlement stay in their FIFO lane.
             queue.retain(|action| !is_post_lethal_cancelled_action(action));
             follow_ups.retain(|action| !is_post_lethal_cancelled_action(action));
+        }
+        // AwakenedOne.damage() queues ClearCardQueueAction via addToTop when
+        // entering phase-1 halfDead, clearing cardQueue (parked PlayTop cards
+        // and copied cardQueue items) and removing queued cards from limbo.
+        if !awakened_was_half_dead && next.monsters.iter().any(awakened_one_is_half_dead) {
+            clear_card_queue_on_awakened_one_half_death(&mut next, &mut queue);
         }
         if matches!(
             internal_action,
@@ -4472,25 +4508,34 @@ fn resolve_top_draw_card(
                 )
             })
         });
-    let missing_enemy_target = definition.target == TargetRequirement::Enemy && target.is_none();
-    if missing_enemy_target {
-        // NewQueueCardAction can enqueue a targeted card with a null monster,
-        // but GameActionManager rejects canUse before AbstractPlayer.useCard.
-        // UnlimboAction has already removed the card, so no UseCardAction
-        // destination or onExhaust callbacks run and the instance disappears.
-        return Ok(Vec::new());
-    }
-    // GameActionManager skips use() when the queued card's monster is
-    // isDeadOrEscaped, but autoplay still constructs UseCardAction with
-    // dontTriggerOnUseCard. Mayhem PlayTop of Pommel therefore discards
-    // without drawing if Fire Breathing already killed its target (FIDL02199).
-    let target_is_dead_or_escaped = target.is_some_and(|monster_id| {
-        !state.monsters.iter().any(|monster| {
-            monster.id == monster_id
-                && !monster.escaped
-                && (monster.alive || awakened_one_is_half_dead(monster))
-        })
-    });
+    // AbstractCard.cardPlayable(m) only rejects target == ENEMY (or
+    // SELF_AND_ENEMY) when m != null && m.isDying, or when
+    // areMonstersBasicallyDead() is true. Half-dead and escaped monsters have
+    // isDying == false, so canUse() still returns true; GameActionManager then
+    // hits its post-canUse ENEMY guard (monster == null || isDeadOrEscaped()),
+    // records the card in cardsPlayedThisCombat / cardsPlayedThisTurn, removes
+    // the card from limbo, and skips both player.useCard() and the !canPlayCard
+    // autoplay UseCardAction fallback (FIDL00870 Darkling half-dead Strike).
+    // Spot Weakness has CardTarget.SELF_AND_ENEMY in vanilla, so cardPlayable
+    // still rejects isDying targets, but GameActionManager's ENEMY-only guard
+    // does not drop it.
+    let target_is_dying = definition.target == TargetRequirement::Enemy
+        && target.is_some_and(|monster_id| {
+            !state.monsters.iter().any(|monster| {
+                monster.id == monster_id
+                    && (monster.alive || monster.escaped || awakened_one_is_half_dead(monster))
+            })
+        });
+    let target_is_missing_or_half_dead_or_escaped = definition.target == TargetRequirement::Enemy
+        && !matches!(definition.id, SPOT_WEAKNESS_ID | SPOT_WEAKNESS_PLUS_ID)
+        && (target.is_none()
+            || target.is_some_and(|monster_id| {
+                state.monsters.iter().any(|monster| {
+                    monster.id == monster_id
+                        && !monster.alive
+                        && (monster.escaped || awakened_one_is_half_dead(monster))
+                })
+            }));
     let combat_is_done = state
         .monsters
         .iter()
@@ -4512,7 +4557,7 @@ fn resolve_top_draw_card(
     if unplayable_blocked
         || clash_is_unplayable
         || dual_wield_is_unplayable
-        || target_is_dead_or_escaped
+        || target_is_dying
         || combat_is_done
         || entangled_blocks_attack
         || normality_blocks_play
@@ -4575,6 +4620,19 @@ fn resolve_top_draw_card(
             state.piles.discard_pile.push(card);
         }
         return Ok(follow_ups);
+    }
+    if target_is_missing_or_half_dead_or_escaped {
+        // canUse() passed (canPlayCard = true), GameActionManager recorded the
+        // card in cardsPlayedThisCombat and cardsPlayedThisTurn, and then the
+        // post-canUse ENEMY guard (monster == null || monster.isDeadOrEscaped())
+        // skipped useCard() without constructing UseCardAction, so the
+        // unlimboed card vanishes.
+        state.relic_counters.cards_played_this_turn = state
+            .relic_counters
+            .cards_played_this_turn
+            .saturating_add(1);
+        state.last_played_card_type = Some(definition.card_type);
+        return Ok(Vec::new());
     }
 
     let previous_in_use = state.card_in_use;
@@ -19825,5 +19883,279 @@ mod tests {
         assert_eq!(next.monsters[0].hp, 76);
         assert_eq!(next.player.powers.strength, 4);
         assert_eq!(next.player.hp, 48);
+    }
+
+    #[test]
+    fn mayhem_strike_targeting_half_dead_darkling_vanishes_without_discarding() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        let mut darkling_half_dead = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::DARKLING_A0,
+            MonsterId::new(1),
+            0,
+        );
+        darkling_half_dead.hp = 0;
+        darkling_half_dead.alive = false;
+        darkling_half_dead.escaped = true;
+        let darkling_alive = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::DARKLING_A0,
+            MonsterId::new(2),
+            0,
+        );
+        state.monsters = vec![darkling_half_dead, darkling_alive];
+        state.piles.hand.clear();
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+        state.piles.limbo = vec![CardInstance::new(CardId::new(10), STRIKE_R_ID)];
+
+        let transition = process_internal_queue(
+            &state,
+            VecDeque::from([InternalAction::ResolveTopDrawCard {
+                card_id: CardId::new(10),
+                target: Some(MonsterId::new(1)),
+                exhaust_played_card: false,
+                energy_on_use: Some(3),
+            }]),
+        )
+        .expect("ResolveTopDrawCard targeting half-dead Darkling");
+        let next = transition.state;
+
+        // canUse() passed (halfDead has isDying == false), then GameActionManager's
+        // ENEMY isDeadOrEscaped() guard skipped useCard() without constructing
+        // UseCardAction, so Strike vanishes from combat while cards_played_this_turn
+        // and last_played_card_type still record the attempt.
+        assert!(next.piles.limbo.is_empty());
+        assert!(next.piles.discard_pile.is_empty());
+        assert!(next.piles.exhaust_pile.is_empty());
+        assert_eq!(next.relic_counters.cards_played_this_turn, 1);
+        assert_eq!(next.last_played_card_type, Some(CardType::Attack));
+    }
+
+    #[test]
+    fn mayhem_spot_weakness_on_half_dead_target_or_none_still_executes_and_discards() {
+        // Spot Weakness has CardTarget.SELF_AND_ENEMY in vanilla, so
+        // GameActionManager's post-canUse ENEMY guard does not drop it.
+        let mut darkling_state = CombatState::initial_fixture();
+        darkling_state.player.energy = 3;
+        let mut darkling_half_dead = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::DARKLING_A0,
+            MonsterId::new(1),
+            0,
+        );
+        darkling_half_dead.hp = 0;
+        darkling_half_dead.alive = false;
+        darkling_half_dead.escaped = true;
+        let darkling_alive = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::DARKLING_A0,
+            MonsterId::new(2),
+            0,
+        );
+        darkling_state.monsters = vec![darkling_half_dead, darkling_alive];
+        darkling_state.piles.hand.clear();
+        darkling_state.piles.draw_pile.clear();
+        darkling_state.piles.discard_pile.clear();
+        darkling_state.piles.limbo = vec![CardInstance::new(CardId::new(10), SPOT_WEAKNESS_ID)];
+
+        let next_darkling = process_internal_queue(
+            &darkling_state,
+            VecDeque::from([InternalAction::ResolveTopDrawCard {
+                card_id: CardId::new(10),
+                target: Some(MonsterId::new(1)),
+                exhaust_played_card: false,
+                energy_on_use: Some(3),
+            }]),
+        )
+        .expect("ResolveTopDrawCard Spot Weakness targeting half-dead Darkling")
+        .state;
+
+        assert!(next_darkling.piles.limbo.is_empty());
+        assert_eq!(
+            next_darkling
+                .piles
+                .discard_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(10)]
+        );
+        assert_eq!(next_darkling.player.powers.strength, 0);
+        assert_eq!(next_darkling.relic_counters.cards_played_this_turn, 1);
+        assert_eq!(next_darkling.last_played_card_type, Some(CardType::Skill));
+
+        // With only a half-dead Awakened One, PlayTopCardAction passes target == None.
+        let mut awakened_state = CombatState::initial_fixture();
+        awakened_state.player.energy = 3;
+        let mut awakened = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::AWAKENED_ONE_A0,
+            MonsterId::new(1),
+            0,
+        );
+        awakened.hp = 0;
+        awakened.alive = false;
+        awakened.mode_shift = -1;
+        awakened_state.monsters = vec![awakened];
+        awakened_state.piles.hand.clear();
+        awakened_state.piles.draw_pile.clear();
+        awakened_state.piles.discard_pile.clear();
+        awakened_state.piles.limbo = vec![CardInstance::new(CardId::new(20), SPOT_WEAKNESS_ID)];
+
+        let next_awakened = process_internal_queue(
+            &awakened_state,
+            VecDeque::from([InternalAction::ResolveTopDrawCard {
+                card_id: CardId::new(20),
+                target: None,
+                exhaust_played_card: false,
+                energy_on_use: Some(3),
+            }]),
+        )
+        .expect("ResolveTopDrawCard Spot Weakness with None target against half-dead Awakened One")
+        .state;
+
+        assert!(next_awakened.piles.limbo.is_empty());
+        assert_eq!(
+            next_awakened
+                .piles
+                .discard_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(20)]
+        );
+        assert_eq!(next_awakened.player.powers.strength, 0);
+        assert_eq!(next_awakened.relic_counters.cards_played_this_turn, 1);
+        assert_eq!(next_awakened.last_played_card_type, Some(CardType::Skill));
+    }
+
+    #[test]
+    fn mayhem_pommel_targeting_dying_monster_still_discards_without_drawing() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        let mut dead_monster = state.monsters[0].clone();
+        dead_monster.id = MonsterId::new(1);
+        dead_monster.hp = 0;
+        dead_monster.alive = false;
+        dead_monster.escaped = false;
+        let mut live_monster = state.monsters[0].clone();
+        live_monster.id = MonsterId::new(2);
+        live_monster.hp = 30;
+        live_monster.alive = true;
+        state.monsters = vec![dead_monster, live_monster];
+        state.piles.hand.clear();
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(11), DEFEND_R_ID)];
+        state.piles.discard_pile.clear();
+        state.piles.limbo = vec![CardInstance::new(CardId::new(10), POMMEL_STRIKE_ID)];
+
+        let transition = process_internal_queue(
+            &state,
+            VecDeque::from([InternalAction::ResolveTopDrawCard {
+                card_id: CardId::new(10),
+                target: Some(MonsterId::new(1)),
+                exhaust_played_card: false,
+                energy_on_use: Some(3),
+            }]),
+        )
+        .expect("ResolveTopDrawCard targeting dying monster");
+        let next = transition.state;
+
+        // isDying == true makes canUse() return false, so autoplay constructs
+        // UseCardAction(dontTriggerOnUseCard) and discards Pommel without drawing.
+        assert!(next.piles.limbo.is_empty());
+        assert!(next.piles.hand.is_empty());
+        assert_eq!(next.piles.draw_pile.len(), 1);
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(10)]
+        );
+    }
+
+    #[test]
+    fn mayhem_defend_cleared_when_fire_breathing_knocks_awakened_one_half_dead() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.block = 0;
+        state.player.powers.mayhem = 1;
+        state.player.powers.fire_breathing = 20;
+        let mut awakened = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::AWAKENED_ONE_A0,
+            MonsterId::new(1),
+            0,
+        );
+        awakened.hp = 10;
+        awakened.alive = true;
+        awakened.mode_shift = 0;
+        state.monsters = vec![awakened];
+        state.piles.hand.clear();
+        state.piles.discard_pile.clear();
+        // Top of draw pile is back of Vec: 5-card draw takes Parasite + 4 Strikes,
+        // leaving Defend on top for Mayhem.
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(1), DEFEND_R_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), STRIKE_R_ID),
+            CardInstance::new(CardId::new(5), STRIKE_R_ID),
+            CardInstance::new(CardId::new(6), PARASITE_ID),
+        ];
+
+        crate::combat::turn::start_player_turn(&mut state).expect(
+            "start_player_turn with Mayhem + Fire Breathing knocking Awakened One half-dead",
+        );
+
+        assert!(crate::content::monsters::awakened_one_is_half_dead(
+            &state.monsters[0]
+        ));
+        // AwakenedOne.damage() queued ClearCardQueueAction, clearing Mayhem's
+        // parked Defend from limbo/cardQueue so no block is gained and Defend vanishes.
+        assert_eq!(state.player.block, 0);
+        assert!(state.piles.limbo.is_empty());
+        assert!(state.piles.discard_pile.is_empty());
+        assert!(state.piles.draw_pile.is_empty());
+    }
+
+    #[test]
+    fn double_tap_cleave_killing_awakened_one_phase_one_clears_copied_card_queue_item() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.double_tap_pending = 1;
+        let mut awakened = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::AWAKENED_ONE_A0,
+            MonsterId::new(1),
+            0,
+        );
+        awakened.hp = 5;
+        awakened.alive = true;
+        awakened.mode_shift = 0;
+        let mut cultist = crate::content::monsters::monster_state_for_ascension(
+            &crate::content::monsters::CULTIST_A0,
+            MonsterId::new(2),
+            0,
+        );
+        cultist.hp = 50;
+        cultist.alive = true;
+        state.monsters = vec![awakened, cultist];
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), CLEAVE_ID)];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Double Tap Cleave knocking Awakened One into phase-1 half-dead");
+
+        assert!(crate::content::monsters::awakened_one_is_half_dead(
+            &next.monsters[0]
+        ));
+        // ClearCardQueueAction cleared the Double Tap Cleave copy before it ran,
+        // so Cultist takes only the original Cleave hit (8 dmg: 50 -> 42).
+        assert_eq!(next.monsters[1].hp, 42);
     }
 }

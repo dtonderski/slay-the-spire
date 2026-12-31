@@ -724,7 +724,8 @@ pub(super) fn play_top_draw_card_queue(
 ) -> SimResult<(CombatState, VecDeque<InternalAction>)> {
     let definition =
         get_card_definition(card.content_id).ok_or(SimError::UnknownContent(card.content_id))?;
-    validate_havoc_target(definition, target, false)?;
+    let allow_missing_target = matches!(definition.id, SPOT_WEAKNESS_ID | SPOT_WEAKNESS_PLUS_ID);
+    validate_havoc_target(definition, target, allow_missing_target)?;
 
     // Card effect builders operate on the authoritative hand-play shape. A
     // top-draw play stages its extracted card in that slot while the shared
