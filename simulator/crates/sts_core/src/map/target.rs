@@ -146,19 +146,38 @@ struct TopologyEdge {
 
 #[must_use]
 pub fn generate_target_map_topology(seed: i64, act: TargetMapAct) -> TargetMapTopology {
+    generate_target_map_topology_for_ascension(seed, act, 0)
+}
+
+#[must_use]
+pub fn generate_target_map_topology_for_ascension(
+    seed: i64,
+    act: TargetMapAct,
+    ascension: u8,
+) -> TargetMapTopology {
     let config = act.config();
-    let mut generator = TargetMapGenerator::new(seed + config.seed_offset, config);
+    let mut generator = TargetMapGenerator::new(seed + config.seed_offset, config, ascension);
     generator.create_paths(config.paths);
     generator.filter_redundant_edges_from_first_row();
     generator.topology()
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
+#[allow(dead_code)]
 pub(crate) fn generate_target_fixed_map_with_rng(
     seed: i64,
     act: TargetMapAct,
 ) -> (MapRunState, StsRng) {
+    generate_target_fixed_map_with_rng_for_ascension(seed, act, 0)
+}
+
+pub(crate) fn generate_target_fixed_map_with_rng_for_ascension(
+    seed: i64,
+    act: TargetMapAct,
+    ascension: u8,
+) -> (MapRunState, StsRng) {
     let config = act.config();
-    let topology = generate_target_map_topology(seed, act);
+    let topology = generate_target_map_topology_for_ascension(seed, act, ascension);
     let map_rng = topology.map_rng.clone();
     let boss_id = target_boss_node_id(config);
     let mut nodes = Vec::with_capacity(topology.assigned_rooms.len() + 2);
@@ -214,11 +233,12 @@ pub(crate) fn generate_target_fixed_map_with_rng(
 struct TargetMapGenerator {
     rng: StsRng,
     config: TargetMapConfig,
+    ascension: u8,
     grid: Vec<Vec<TopologyNode>>,
 }
 
 impl TargetMapGenerator {
-    fn new(map_seed: i64, config: TargetMapConfig) -> Self {
+    fn new(map_seed: i64, config: TargetMapConfig, ascension: u8) -> Self {
         let grid = (0..config.rows)
             .map(|y| {
                 (0..config.width)
@@ -235,6 +255,7 @@ impl TargetMapGenerator {
         Self {
             rng: StsRng::new(map_seed),
             config,
+            ascension,
             grid,
         }
     }
@@ -487,7 +508,14 @@ impl TargetMapGenerator {
         let rests = java_round(assignable_connected_nodes as f32 * self.config.rest_room_chance);
         let treasures =
             java_round(assignable_connected_nodes as f32 * self.config.treasure_room_chance);
-        let elites = java_round(assignable_connected_nodes as f32 * self.config.elite_room_chance);
+        // AbstractDungeon.generateRoomTypes: A1+ multiplies eliteRoomChance by 1.6f.
+        let elites = if self.ascension >= 1 {
+            java_round(
+                (assignable_connected_nodes as f32 * self.config.elite_room_chance) * 1.6_f32,
+            )
+        } else {
+            java_round(assignable_connected_nodes as f32 * self.config.elite_room_chance)
+        };
         let events = java_round(assignable_connected_nodes as f32 * self.config.event_room_chance);
         let combats = assignable_connected_nodes
             .saturating_sub(shops)
@@ -691,7 +719,7 @@ impl TopologyNode {
 }
 
 fn java_round(value: f32) -> usize {
-    value.round() as usize
+    (value + 0.5_f32).floor() as usize
 }
 
 fn pre_shuffle_room_list(counts: TargetRoomTypeCounts) -> Vec<RoomKind> {
@@ -709,5 +737,27 @@ fn shuffle_room_list(rng: &mut StsRng, rooms: &mut [RoomKind]) {
     for i in (2..=rooms.len()).rev() {
         let j = rng.raw_next_int(i as i32) as usize;
         rooms.swap(i - 1, j);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a1_multiplies_elite_room_count_by_1_6_with_java_float_order() {
+        let a0 = generate_target_map_topology_for_ascension(42, TargetMapAct::Exordium, 0);
+        let a1 = generate_target_map_topology_for_ascension(42, TargetMapAct::Exordium, 1);
+        let n = a0.room_type_counts.assignable_connected_nodes;
+        assert_eq!(n, a1.room_type_counts.assignable_connected_nodes);
+        assert_eq!(
+            a0.room_type_counts.elites,
+            java_round(n as f32 * EXORDIUM_ELITE_ROOM_CHANCE)
+        );
+        assert_eq!(
+            a1.room_type_counts.elites,
+            java_round((n as f32 * EXORDIUM_ELITE_ROOM_CHANCE) * 1.6_f32)
+        );
+        assert!(a1.room_type_counts.elites > a0.room_type_counts.elites);
     }
 }

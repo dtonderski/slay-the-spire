@@ -195,6 +195,31 @@ fn apply_discount_to_shop(shop: &mut ShopScreen, numerator: i32, denominator: i3
     }
 }
 
+fn round_shop_multiplier(price: i32, multiplier: f32) -> i32 {
+    (price as f32 * multiplier + 0.5_f32).floor() as i32
+}
+
+/// ShopScreen.init applies applyDiscount(1.1f, false) at A16+ before Courier
+/// (0.8f) and Membership Card (0.5f). affectPurge is false so remove_cost is
+/// NOT scaled, and Courier restocks omit the 1.1f markup.
+fn apply_a16_markup_to_shop(shop: &mut ShopScreen) {
+    for offer in &mut shop.cards {
+        if !offer.sold {
+            offer.price = round_shop_multiplier(offer.price, 1.1_f32);
+        }
+    }
+    for offer in &mut shop.relics {
+        if !offer.sold {
+            offer.price = round_shop_multiplier(offer.price, 1.1_f32);
+        }
+    }
+    for offer in &mut shop.potions {
+        if !offer.sold {
+            offer.price = round_shop_multiplier(offer.price, 1.1_f32);
+        }
+    }
+}
+
 fn apply_courier_discount_to_shop(shop: &mut ShopScreen) {
     apply_discount_to_shop(shop, 4, 5);
     shop.remove_cost = round_discount(shop.remove_cost, 4, 5);
@@ -507,6 +532,9 @@ pub fn generate_shop_screen(run: &mut RunState) -> SimResult<ShopScreen> {
         remove_available: true,
         sale_slot: Some(sale_slot),
     };
+    if run.ascension >= 16 {
+        apply_a16_markup_to_shop(&mut shop);
+    }
     if has_the_courier(run) {
         apply_courier_discount_to_shop(&mut shop);
     }
@@ -1375,5 +1403,46 @@ mod tests {
                 .expect("confirm card removal");
         assert_eq!(removed.gold, gold_before_remove - 50);
         assert_eq!(removed.shop.as_ref().expect("shop").remove_cost, 50);
+    }
+
+    #[test]
+    fn a16_scales_shop_items_by_1_1_before_discounts_without_scaling_purge_or_restocks() {
+        let mut a15 = RunState::try_seeded_ironclad(42, 15).expect("A15 run");
+        a15.relics.push(Relic::MembershipCard);
+        let shop_a15 = generate_shop_screen(&mut a15).expect("A15 shop");
+
+        let mut a16_plain = RunState::try_seeded_ironclad(42, 16).expect("A16 plain run");
+        let mut a15_plain = RunState::try_seeded_ironclad(42, 15).expect("A15 plain run");
+        let shop_a15_plain = generate_shop_screen(&mut a15_plain).expect("A15 plain shop");
+        let shop_a16_plain = generate_shop_screen(&mut a16_plain).expect("A16 plain shop");
+        for (low, high) in shop_a15_plain.cards.iter().zip(&shop_a16_plain.cards) {
+            assert_eq!(high.price, round_shop_multiplier(low.price, 1.1_f32));
+        }
+        for (low, high) in shop_a15_plain.relics.iter().zip(&shop_a16_plain.relics) {
+            assert_eq!(high.price, round_shop_multiplier(low.price, 1.1_f32));
+        }
+        for (low, high) in shop_a15_plain.potions.iter().zip(&shop_a16_plain.potions) {
+            assert_eq!(high.price, round_shop_multiplier(low.price, 1.1_f32));
+        }
+        assert_eq!(shop_a16_plain.remove_cost, shop_a15_plain.remove_cost);
+
+        let mut a16 = RunState::try_seeded_ironclad(42, 16).expect("A16 run");
+        a16.relics.push(Relic::MembershipCard);
+        let shop_a16 = generate_shop_screen(&mut a16).expect("A16 shop");
+        assert_eq!(shop_a16.remove_cost, shop_a15.remove_cost);
+        for (plain, mem) in shop_a16_plain.cards.iter().zip(&shop_a16.cards) {
+            assert_eq!(mem.price, round_discount(plain.price, 1, 2));
+        }
+        // Courier restock prices do not apply A16 1.1f markup.
+        a15_plain.relics.push(Relic::TheCourier);
+        a16_plain.relics.push(Relic::TheCourier);
+        a15_plain.shop = Some(shop_a15_plain);
+        a16_plain.shop = Some(shop_a16_plain);
+        restock_courier_relic_slot(&mut a15_plain, 0);
+        restock_courier_relic_slot(&mut a16_plain, 0);
+        assert_eq!(
+            a15_plain.shop.as_ref().expect("shop").relics[0].price,
+            a16_plain.shop.as_ref().expect("shop").relics[0].price
+        );
     }
 }

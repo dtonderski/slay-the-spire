@@ -3235,6 +3235,18 @@ impl RunState {
     }
 
     fn ironclad_run_base(ascension: u8) -> Self {
+        let max_hp = if ascension >= 14 {
+            IRONCLAD_A0_BASE_HP - 5
+        } else {
+            IRONCLAD_A0_BASE_HP
+        };
+        // AbstractDungeon.dungeonTransitionSetup: A14 reduces maxHealth first,
+        // then A6 sets currentHealth = MathUtils.round(maxHealth * 0.9f) (68/75 on A14+).
+        let hp = if ascension >= 6 {
+            (max_hp as f32 * 0.9_f32 + 0.5_f32).floor() as i32
+        } else {
+            max_hp
+        };
         Self {
             #[cfg(test)]
             clone_probe: RunCloneProbe,
@@ -3242,8 +3254,8 @@ impl RunState {
             training_external_rng: None,
             deck: crate::content::deck::ironclad_starter_deck_for_ascension(ascension),
             run_player: Some(PlayerAuthorityState {
-                hp: IRONCLAD_A0_BASE_HP,
-                max_hp: IRONCLAD_A0_BASE_HP,
+                hp,
+                max_hp,
                 relics: Vec::new(),
                 ..PlayerAuthorityState::default()
             }),
@@ -3408,9 +3420,10 @@ impl RunState {
         boss_unlocks: crate::content::encounters::BossUnlockState,
     ) -> SimResult<Self> {
         let mut run = Self::ironclad_run_base(ascension);
-        let (map, map_rng) = crate::map::target::generate_target_fixed_map_with_rng(
+        let (map, map_rng) = crate::map::target::generate_target_fixed_map_with_rng_for_ascension(
             seed as i64,
             TargetMapAct::Exordium,
+            ascension,
         );
         run.map = Some(map);
         run.map_rng = Some(map_rng);
@@ -4696,5 +4709,28 @@ impl RunState {
             .iter()
             .filter(|card| card.content_id == content_id)
             .count()
+    }
+}
+
+#[cfg(test)]
+mod ascension_hp_tests {
+    use super::*;
+
+    #[test]
+    fn a6_and_a14_starting_hp_and_max_hp_match_dungeon_transition_setup() {
+        let a5 = RunState::try_seeded_ironclad(1, 5).expect("A5 run");
+        assert_eq!((a5.hp, a5.max_hp), (80, 80));
+
+        let a6 = RunState::try_seeded_ironclad(1, 6).expect("A6 run");
+        assert_eq!((a6.hp, a6.max_hp), (72, 80));
+
+        let a13 = RunState::try_seeded_ironclad(1, 13).expect("A13 run");
+        assert_eq!((a13.hp, a13.max_hp), (72, 80));
+
+        let a14 = RunState::try_seeded_ironclad(1, 14).expect("A14 run");
+        assert_eq!((a14.hp, a14.max_hp), (68, 75));
+
+        let a20 = RunState::try_seeded_ironclad(1, 20).expect("A20 run");
+        assert_eq!((a20.hp, a20.max_hp), (68, 75));
     }
 }

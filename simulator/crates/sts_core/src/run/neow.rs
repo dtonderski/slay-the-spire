@@ -100,9 +100,17 @@ pub struct NeowCurseDrawback {
 }
 
 pub fn generate_neow_options(numeric_seed: i64, player_max_hp: i32) -> Vec<GeneratedNeowOption> {
+    generate_neow_options_with_hp(numeric_seed, player_max_hp, player_max_hp)
+}
+
+pub fn generate_neow_options_with_hp(
+    numeric_seed: i64,
+    player_max_hp: i32,
+    player_hp: i32,
+) -> Vec<GeneratedNeowOption> {
     let mut rng = StsRng::new(numeric_seed);
     (0..4)
-        .map(|slot| generate_neow_option(slot, player_max_hp, &mut rng))
+        .map(|slot| generate_neow_option_with_hp(slot, player_max_hp, player_hp, &mut rng))
         .collect()
 }
 
@@ -350,7 +358,7 @@ pub fn apply_neow_simple_drawback(run: &mut RunState, drawback: NeowDrawback) ->
             NeowDrawback::PercentDamage => {
                 next.hp = next
                     .hp
-                    .checked_sub(percent_damage(next.max_hp))
+                    .checked_sub(percent_damage(next.hp))
                     .ok_or(crate::SimError::InvalidState(
                         "Neow damage subtraction overflows i32",
                     ))?
@@ -410,12 +418,21 @@ fn lose_max_hp(run: &mut RunState, amount: i32) -> SimResult<()> {
 }
 
 fn generate_neow_option(slot: usize, player_max_hp: i32, rng: &mut StsRng) -> GeneratedNeowOption {
+    generate_neow_option_with_hp(slot, player_max_hp, player_max_hp, rng)
+}
+
+fn generate_neow_option_with_hp(
+    slot: usize,
+    player_max_hp: i32,
+    player_hp: i32,
+    rng: &mut StsRng,
+) -> GeneratedNeowOption {
     let (drawback, rewards) = neow_reward_options(slot, rng);
     let reward_index = rng.random_int((rewards.len() - 1) as i32) as usize;
     let reward = rewards[reward_index];
     let label = format!(
         "{}{}",
-        drawback_label(drawback, player_max_hp),
+        drawback_label(drawback, player_max_hp, player_hp),
         reward_label(reward, player_max_hp)
     );
 
@@ -478,13 +495,13 @@ fn neow_reward_options(slot: usize, rng: &mut StsRng) -> (NeowDrawback, Vec<Neow
     }
 }
 
-fn drawback_label(drawback: NeowDrawback, player_max_hp: i32) -> String {
+fn drawback_label(drawback: NeowDrawback, player_max_hp: i32, player_hp: i32) -> String {
     match drawback {
         NeowDrawback::None => String::new(),
         NeowDrawback::TenPercentHpLoss => format!("lose {} max hp ", ten_percent(player_max_hp)),
         NeowDrawback::NoGold => "lose all gold ".to_owned(),
         NeowDrawback::Curse => "obtain a curse ".to_owned(),
-        NeowDrawback::PercentDamage => format!("take {} damage ", percent_damage(player_max_hp)),
+        NeowDrawback::PercentDamage => format!("take {} damage ", percent_damage(player_hp)),
     }
 }
 
@@ -526,8 +543,9 @@ fn twenty_percent(player_max_hp: i32) -> i32 {
     player_max_hp / 5
 }
 
-fn percent_damage(player_max_hp: i32) -> i32 {
-    ((i64::from(player_max_hp) * 3) / 10) as i32
+/// NeowReward bytecode computes `(player.currentHealth / 10) * 3` using integer division.
+fn percent_damage(player_hp: i32) -> i32 {
+    (player_hp / 10) * 3
 }
 
 fn neow_random_ironclad_card(rng: &mut StsRng, rarity: CardRarity) -> ContentId {
@@ -693,18 +711,24 @@ mod tests {
     }
 
     #[test]
-    fn neow_drawback_arithmetic_failure_rolls_back_exactly() {
-        let mut run = RunState::map_fixture();
-        run.max_hp = i32::MIN;
-        run.hp = i32::MAX;
-        let before = run.clone();
+    fn neow_percent_damage_uses_current_hp_integer_division() {
+        assert_eq!(percent_damage(80), 24);
+        assert_eq!(percent_damage(72), 21);
+        assert_eq!(percent_damage(68), 18);
+        assert_eq!(percent_damage(75), 21);
 
-        assert_eq!(
-            apply_neow_simple_drawback(&mut run, NeowDrawback::PercentDamage),
-            Err(SimError::InvalidState(
-                "Neow damage subtraction overflows i32"
-            ))
-        );
-        assert_eq!(run, before);
+        let mut a14_run = RunState::try_seeded_ironclad(1, 14).expect("A14 run");
+        assert_eq!(a14_run.max_hp, 75);
+        assert_eq!(a14_run.hp, 68);
+        apply_neow_simple_drawback(&mut a14_run, NeowDrawback::PercentDamage)
+            .expect("PercentDamage succeeds");
+        assert_eq!(a14_run.hp, 50);
+
+        let mut low_hp = RunState::map_fixture();
+        low_hp.max_hp = 80;
+        low_hp.hp = 10;
+        apply_neow_simple_drawback(&mut low_hp, NeowDrawback::PercentDamage)
+            .expect("PercentDamage succeeds at low HP");
+        assert_eq!(low_hp.hp, 7);
     }
 }

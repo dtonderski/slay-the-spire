@@ -11,7 +11,8 @@ pub(super) fn apply_lifecycle_event_action(
                 next.event = Some(neow_screen_for_stage(next, 1));
             }
             1 => {
-                let options = generate_neow_options(next.event_rng_seed as i64, next.max_hp);
+                let options =
+                    generate_neow_options_with_hp(next.event_rng_seed as i64, next.max_hp, next.hp);
                 let option = options
                     .into_iter()
                     .find(|option| option.slot == choice_index)

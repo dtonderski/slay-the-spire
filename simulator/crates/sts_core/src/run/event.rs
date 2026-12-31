@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::run::neow::generate_neow_options;
 use crate::{
     card::{CardRarity, CardType},
     combat::{
@@ -45,7 +47,7 @@ use crate::{
             apply_neow_boss_swap, apply_neow_curse_drawback, apply_neow_lament_reward,
             apply_neow_relic_reward, apply_neow_simple_drawback, apply_neow_simple_reward,
             generate_neow_card_reward, generate_neow_colorless_reward_with_card_rng_counter,
-            generate_neow_options, generate_neow_three_potions, open_neow_reward_grid,
+            generate_neow_options_with_hp, generate_neow_three_potions, open_neow_reward_grid,
             GeneratedNeowOption, NeowDrawback, NeowRewardType,
         },
         reward::{
@@ -3479,7 +3481,7 @@ fn neow_leave_choices() -> Vec<EventChoice> {
 }
 
 fn neow_option_choices(run: &RunState) -> Vec<EventChoice> {
-    generate_neow_options(run.event_rng_seed as i64, run.max_hp)
+    generate_neow_options_with_hp(run.event_rng_seed as i64, run.max_hp, run.hp)
         .into_iter()
         .map(|option| EventChoice {
             label: option.label,
@@ -4310,9 +4312,10 @@ pub(crate) fn enter_act4_map(run: &mut RunState) -> SimResult<()> {
     });
     run.map_rng = None;
     run.emerald_key_node = None;
-    // Entering The Ending heals the player to full before the fixed Act 4 map
-    // is published. Mark of the Bloom still blocks this through heal_player.
-    run.heal_player(run.max_hp)?;
+    // Entering The Ending runs AbstractDungeon.dungeonTransitionSetup(), which
+    // heals to full on A0-A4 and MathUtils.round((maxHp - hp) * 0.75f) on A5+.
+    // Mark of the Bloom still blocks this through heal_player.
+    crate::run::reward::apply_inter_act_heal(run)?;
     run.current_act = 4;
     run.current_room_override = None;
     run.phase = RunPhase::Idle;
