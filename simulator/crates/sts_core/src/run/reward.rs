@@ -2529,6 +2529,16 @@ fn apply_final_boss_victory_proceed(mut next: RunState) -> SimResult<RunState> {
         next.reward = None;
         next.event = None;
         next.card_grid = None;
+    } else if next.current_act == 3 && next.ascension >= 20 {
+        if let Some(second_boss) = next.act3_second_boss.take() {
+            next.act3_boss = second_boss;
+            next.advance_floor()?;
+            next.reinit_room_rngs_for_floor();
+            next.apply_floor_entry_relics()?;
+            super::map::enter_double_boss_combat(&mut next)?;
+        } else {
+            enter_spire_heart_event(&mut next)?;
+        }
     } else {
         enter_spire_heart_event(&mut next)?;
     }
@@ -3557,6 +3567,111 @@ mod tests {
         assert!(next.reward.is_none());
         assert_eq!(
             next.event.as_ref().map(|event| event.event),
+            Some(Event::SpireHeart)
+        );
+    }
+
+    #[test]
+    fn a20_act3_double_boss_transitions_via_proceed_and_a19_skips_it() {
+        use crate::relic::{Relic, MAW_BANK_GOLD, PANTOGRAPH_HEAL};
+
+        let mut run = RunState::seeded_ironclad(7, 20);
+        let first_boss = run.act3_boss;
+        let second_boss = run
+            .act3_second_boss
+            .expect("A20 seeded run must schedule a second Act 3 boss");
+        assert_ne!(first_boss, second_boss);
+
+        run.current_act = 3;
+        run.current_floor = 50;
+        run.gold = 100;
+        run.hp = 30;
+        run.max_hp = 75;
+        run.maw_bank_broken = false;
+        run.relics = vec![Relic::MawBank, Relic::Pantograph];
+        run.potion_rng_counter = 11;
+        run.misc_rng_counter = 5;
+        run.shuffle_rng_counter = 9;
+        run.card_random_rng_counter = 13;
+        prepare_won_combat_reward_fixture(&mut run);
+        run.current_room_override = Some(RoomKind::Boss);
+
+        enter_final_boss_victory(&mut run).expect("A20 Boss #1 win enters COMPLETE boundary");
+        assert_eq!(run.phase, RunPhase::Victory);
+        assert!(run.reward.is_none());
+        assert_eq!(run.act3_boss, first_boss);
+        assert_eq!(run.act3_second_boss, Some(second_boss));
+
+        let boss2 =
+            apply_run_action(&run, RunAction::Proceed).expect("Boss #1 PROCEED enters Boss #2");
+        assert_eq!(boss2.phase, RunPhase::Combat);
+        assert_eq!(boss2.current_floor, 51);
+        assert_eq!(boss2.current_room_kind(), Some(RoomKind::Boss));
+        assert_eq!(boss2.act3_boss, second_boss);
+        assert_eq!(boss2.act3_second_boss, None);
+        assert_eq!(
+            boss2.gold,
+            100 + MAW_BANK_GOLD,
+            "Maw Bank fires on Boss #2 floor entry"
+        );
+        assert_eq!(
+            boss2.hp,
+            30 + PANTOGRAPH_HEAL,
+            "Pantograph heals 25 HP on Boss #2 entry"
+        );
+        assert_eq!(
+            boss2.potion_rng_counter, 11,
+            "potionRng must NOT be re-seeded on double-boss transition"
+        );
+        assert_eq!(
+            boss2.misc_rng_seed,
+            boss2.reward_rng_seed.wrapping_add(51),
+            "miscRng must re-seed for floor 51"
+        );
+        assert_eq!(boss2.misc_rng_counter, 0);
+        assert!(boss2.reward.is_none());
+        let expected_boss2_content = match second_boss {
+            crate::run::Act3Boss::AwakenedOne => crate::content::monsters::AWAKENED_ONE_ID,
+            crate::run::Act3Boss::TimeEater => crate::content::monsters::TIME_EATER_ID,
+            crate::run::Act3Boss::DonuAndDeca => crate::content::monsters::DONU_ID,
+        };
+        assert!(boss2
+            .combat
+            .as_ref()
+            .expect("Boss #2 combat")
+            .monsters
+            .iter()
+            .any(|m| m.content_id == expected_boss2_content));
+
+        // Complete Boss #2 and PROCEED into Spire Heart event at floor 52.
+        let mut boss2_won = boss2;
+        boss2_won.combat.as_mut().expect("Boss #2 combat").phase = CombatPhase::Won;
+        enter_final_boss_victory(&mut boss2_won).expect("A20 Boss #2 win enters COMPLETE boundary");
+        assert_eq!(boss2_won.phase, RunPhase::Victory);
+        let heart = apply_run_action(&boss2_won, RunAction::Proceed)
+            .expect("Boss #2 PROCEED enters Spire Heart");
+        assert_eq!(heart.phase, RunPhase::Event);
+        assert_eq!(heart.current_floor, 52);
+        assert_eq!(
+            heart.event.as_ref().map(|event| event.event),
+            Some(Event::SpireHeart)
+        );
+
+        // Same seed at A19 has no second boss and goes straight to Spire Heart.
+        let mut a19 = RunState::seeded_ironclad(7, 19);
+        assert_eq!(a19.act3_boss, first_boss);
+        assert_eq!(a19.act3_second_boss, None);
+        a19.current_act = 3;
+        a19.current_floor = 50;
+        prepare_won_combat_reward_fixture(&mut a19);
+        a19.current_room_override = Some(RoomKind::Boss);
+        enter_final_boss_victory(&mut a19).expect("A19 Boss #1 win");
+        let a19_heart = apply_run_action(&a19, RunAction::Proceed)
+            .expect("A19 Boss #1 PROCEED enters Spire Heart directly");
+        assert_eq!(a19_heart.phase, RunPhase::Event);
+        assert_eq!(a19_heart.current_floor, 51);
+        assert_eq!(
+            a19_heart.event.as_ref().map(|event| event.event),
             Some(Event::SpireHeart)
         );
     }

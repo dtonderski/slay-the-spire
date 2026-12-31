@@ -374,6 +374,10 @@ pub(crate) fn enter_secret_portal_boss_combat(run: &mut RunState) -> SimResult<(
     enter_boss_combat(run)
 }
 
+pub(crate) fn enter_double_boss_combat(run: &mut RunState) -> SimResult<()> {
+    enter_boss_combat(run)
+}
+
 fn enter_combat_with_monsters(run: &mut RunState, monsters: Vec<MonsterState>) -> SimResult<()> {
     run.reset_card_random_rng_for_combat();
     let mut shuffle_rng = StsRng::new(seed_for_floor(run.event_rng_seed as i64, run.current_floor));

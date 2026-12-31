@@ -294,14 +294,29 @@ pub fn target_beyond_act_three_boss_kind_with_unlocks(
     seed: i64,
     unlocks: BossUnlockState,
 ) -> SimResult<Act3Boss> {
+    target_beyond_act_three_bosses_with_unlocks(seed, unlocks).map(|(first, _)| first)
+}
+
+/// Returns `(first_boss, second_boss)` matching `TheBeyond.initializeBoss()`.
+///
+/// When any Act 3 boss is unseen, vanilla pushes that same boss twice
+/// (`bossList.size() == 2`), so after Boss #1 `remove(0)` leaves `size() == 1`
+/// and `ProceedButton.update()` does NOT trigger `goToDoubleBoss()` — hence
+/// `second_boss` is `None`. When all 3 bosses are unlocked, vanilla shuffles
+/// all 3 with `new Random(monsterRng.randomLong())` and pushes them, so A20
+/// fights `bosses[0]` followed by `bosses[1]`.
+pub fn target_beyond_act_three_bosses_with_unlocks(
+    seed: i64,
+    unlocks: BossUnlockState,
+) -> SimResult<(Act3Boss, Option<Act3Boss>)> {
     if !unlocks.awakened_one_seen {
-        return Ok(Act3Boss::AwakenedOne);
+        return Ok((Act3Boss::AwakenedOne, None));
     }
     if !unlocks.donu_deca_seen {
-        return Ok(Act3Boss::DonuAndDeca);
+        return Ok((Act3Boss::DonuAndDeca, None));
     }
     if !unlocks.time_eater_seen {
-        return Ok(Act3Boss::TimeEater);
+        return Ok((Act3Boss::TimeEater, None));
     }
     let mut rng = StsRng::new(seed);
     advance_exordium_content_generation_rng(&mut rng)?;
@@ -315,7 +330,7 @@ pub fn target_beyond_act_three_boss_kind_with_unlocks(
         Act3Boss::DonuAndDeca,
     ];
     JavaRng::new(rng.random_long()).collections_shuffle(&mut bosses);
-    Ok(bosses[0])
+    Ok((bosses[0], Some(bosses[1])))
 }
 
 #[must_use]
@@ -676,13 +691,13 @@ mod tests {
     use super::{
         generate_beyond_normal_encounters, normalized_monster_weights, roll_monster_info,
         target_beyond_act_three_boss, target_beyond_act_three_boss_kind_with_unlocks,
-        target_beyond_act_three_boss_with_unlocks, target_city_act_two_boss,
-        target_city_act_two_boss_with_unlocks, target_exordium_act_one_boss,
-        target_exordium_act_one_boss_kind_with_unlocks, target_exordium_act_one_boss_with_unlocks,
-        Act1Boss, Act3Boss, BossUnlockState, BEYOND_ELITE_ENCOUNTERS, BEYOND_STRONG_ENCOUNTERS,
-        BEYOND_WEAK_ENCOUNTERS, CITY_ELITE_ENCOUNTERS, CITY_STRONG_ENCOUNTERS,
-        CITY_WEAK_ENCOUNTERS, EXORDIUM_ELITE_ENCOUNTERS, EXORDIUM_STRONG_ENCOUNTERS,
-        EXORDIUM_WEAK_ENCOUNTERS,
+        target_beyond_act_three_boss_with_unlocks, target_beyond_act_three_bosses_with_unlocks,
+        target_city_act_two_boss, target_city_act_two_boss_with_unlocks,
+        target_exordium_act_one_boss, target_exordium_act_one_boss_kind_with_unlocks,
+        target_exordium_act_one_boss_with_unlocks, Act1Boss, Act3Boss, BossUnlockState,
+        BEYOND_ELITE_ENCOUNTERS, BEYOND_STRONG_ENCOUNTERS, BEYOND_WEAK_ENCOUNTERS,
+        CITY_ELITE_ENCOUNTERS, CITY_STRONG_ENCOUNTERS, CITY_WEAK_ENCOUNTERS,
+        EXORDIUM_ELITE_ENCOUNTERS, EXORDIUM_STRONG_ENCOUNTERS, EXORDIUM_WEAK_ENCOUNTERS,
     };
 
     #[test]
@@ -720,6 +735,20 @@ mod tests {
         assert_eq!(
             target_beyond_act_three_boss_kind_with_unlocks(1, unlocks),
             Ok(Act3Boss::AwakenedOne)
+        );
+        assert_eq!(
+            target_beyond_act_three_bosses_with_unlocks(1, unlocks),
+            Ok((Act3Boss::AwakenedOne, None)),
+            "incomplete unlocks push the unseen boss twice, failing ProceedButton's size==2 check"
+        );
+        let (first, second) =
+            target_beyond_act_three_bosses_with_unlocks(7, BossUnlockState::default())
+                .expect("all-unlocked Act 3 bosses");
+        let second = second.expect("all-unlocked A20 must schedule a second Act 3 boss");
+        assert_ne!(first, second);
+        assert_eq!(
+            target_beyond_act_three_boss_kind_with_unlocks(7, BossUnlockState::default()),
+            Ok(first)
         );
     }
 
