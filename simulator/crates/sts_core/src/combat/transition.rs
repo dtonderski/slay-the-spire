@@ -4488,7 +4488,7 @@ fn resolve_top_draw_card(
         .iter()
         .position(|card| card.id == card_id)
         .ok_or(SimError::UnknownCard(card_id))?;
-    let card = state.piles.limbo.remove(limbo_index);
+    let mut card = state.piles.limbo.remove(limbo_index);
     let definition =
         get_card_definition(card.content_id).ok_or(SimError::UnknownContent(card.content_id))?;
 
@@ -4496,6 +4496,9 @@ fn resolve_top_draw_card(
     // Warp's onUseCard increment arms the forced end. The leftover resolve must
     // still settle/exhaust without calling use() (FIDL01285 True Grit).
     if state.time_warp_end_turn {
+        // callEndTurnEarlySequence queues UseCardAction, whose update() always
+        // clears targetCard.freeToPlayOnce before moving the card.
+        card.free_to_play_once = false;
         let mut follow_ups = Vec::new();
         if exhaust_played_card || definition.keywords.exhaust {
             state.piles.push_exhaust(card);
@@ -4581,7 +4584,9 @@ fn resolve_top_draw_card(
         // GameActionManager skips use() when canUse is false, but autoplay
         // PlayTop still queues UseCardAction with dontTriggerOnUseCard. Havoc
         // already set exhaustOnUseOnce, so the card exhausts and onExhaust
-        // (Feel No Pain) still fires (FIDL02388).
+        // (Feel No Pain) still fires (FIDL02388). UseCardAction.update() also
+        // unconditionally clears targetCard.freeToPlayOnce.
+        card.free_to_play_once = false;
         let mut follow_ups = Vec::new();
         if dual_wield_is_unplayable {
             // Dual Wield has no custom canUse. Its action no-ops with no
@@ -5083,6 +5088,16 @@ fn settle_delayed_source_without_bot_exhaust_powers(
             state.piles.hand.push(card);
         }
     }
+    if let Some(card) = state
+        .piles
+        .hand
+        .iter_mut()
+        .find(|card| card.id == source_card_id)
+    {
+        // UseCardAction.update() unconditionally clears targetCard.freeToPlayOnce
+        // even when SpendEnergy was skipped (e.g. Mayhem/Havoc autoplay).
+        card.free_to_play_once = false;
+    }
     move_card(state, source_card_id, CardPile::Hand, destination)?;
     if destination == CardPile::ExhaustPile {
         apply_on_exhaust_effects_except_bot_queued_powers(state, source_card_id)?;
@@ -5500,7 +5515,8 @@ pub(super) fn confirm_prepared_discard(
             .iter()
             .position(|card| card.id == source_card_id)
             .ok_or(SimError::IllegalAction("Prepared source card is missing"))?;
-        let source = state.piles.limbo.remove(position);
+        let mut source = state.piles.limbo.remove(position);
+        source.free_to_play_once = false;
         clear_card_in_use_if_matches(state, source_card_id);
         match forced_source_card_destination(state, source_definition) {
             CardPile::ExhaustPile => {
@@ -5700,13 +5716,14 @@ fn confirm_scry_select(
         card.id == source_card_id
             && card.content_id == crate::content::cards::JUST_LUCKY_ANY_COLOR_ID
     }) {
-        let source = state
+        let mut source = state
             .piles
             .limbo
             .iter()
             .position(|card| card.id == source_card_id)
             .map(|index| state.piles.limbo.remove(index))
             .ok_or(SimError::IllegalAction("scry source card missing"))?;
+        source.free_to_play_once = false;
         state.piles.push_discard(source);
         clear_card_in_use_if_matches(state, source_card_id);
     } else {
@@ -5744,7 +5761,8 @@ fn move_draw_select_source_card(
         .iter()
         .position(|card| card.id == source_card_id)
     {
-        let card = state.piles.limbo.remove(index);
+        let mut card = state.piles.limbo.remove(index);
+        card.free_to_play_once = false;
         clear_card_in_use_if_matches(state, source_card_id);
         let destination = delayed_source_card_destination(state, source_definition);
         match destination {
@@ -6002,6 +6020,16 @@ fn move_delayed_played_source(
             state.piles.hand.push(card);
         }
     }
+    if let Some(card) = state
+        .piles
+        .hand
+        .iter_mut()
+        .find(|card| card.id == source_card_id)
+    {
+        // UseCardAction.update() unconditionally clears targetCard.freeToPlayOnce
+        // even when SpendEnergy was skipped (e.g. Mayhem/Havoc autoplay).
+        card.free_to_play_once = false;
+    }
     move_card(state, source_card_id, CardPile::Hand, destination)?;
     if force_exhaust {
         state.play_top_force_exhaust_active = false;
@@ -6030,9 +6058,10 @@ pub fn close_discovery_source_card_with_force_exhaust(
     source: Option<CardInstance>,
     force_exhaust: bool,
 ) -> SimResult<()> {
-    let Some(source) = source else {
+    let Some(mut source) = source else {
         return Ok(());
     };
+    source.free_to_play_once = false;
     let source_card_id = source.id;
     let definition = get_card_definition(source.content_id)
         .ok_or(SimError::UnknownContent(source.content_id))?;
@@ -6377,7 +6406,8 @@ pub(super) fn confirm_dual_wield_select(
             .iter()
             .position(|card| card.id == source_card_id)
         {
-            let source = state.piles.limbo.remove(position);
+            let mut source = state.piles.limbo.remove(position);
+            source.free_to_play_once = false;
             state.piles.push_exhaust(source);
             if state.card_in_use == Some(source_card_id) {
                 state.card_in_use = None;
@@ -6479,7 +6509,8 @@ fn confirm_dual_wield_select_skipped_retrieval_with_restore(
             .iter()
             .position(|card| card.id == hand_select.source_card_id)
         {
-            let source = state.piles.hand.remove(position);
+            let mut source = state.piles.hand.remove(position);
+            source.free_to_play_once = false;
             state.piles.push_exhaust(source);
             clear_card_in_use_if_matches(state, hand_select.source_card_id);
             apply_on_exhaust_effects(state, hand_select.source_card_id)?;
@@ -6783,6 +6814,7 @@ pub fn confirm_headbutt_select(state: &mut CombatState) -> SimResult<usize> {
                         settle_headbutt_source_after_discard_select(state, Some(source), true)?;
                 }
             } else {
+                clear_hand_card_free_to_play_once(state, source_card_id);
                 move_card(state, source_card_id, CardPile::Hand, CardPile::DiscardPile)?;
             }
         }
@@ -6811,9 +6843,10 @@ pub(super) fn settle_headbutt_source_after_discard_select(
     source_card: Option<CardInstance>,
     force_exhaust: bool,
 ) -> SimResult<usize> {
-    let Some(source) = source_card else {
+    let Some(mut source) = source_card else {
         return Ok(0);
     };
+    source.free_to_play_once = false;
     let source_id = source.id;
     clear_card_in_use_if_matches(state, source_id);
     if force_exhaust {
@@ -7390,7 +7423,8 @@ fn confirm_true_grit_select(
             .iter()
             .position(|card| card.id == source_id)
             .ok_or(SimError::UnknownCard(source_id))?;
-        let source_card = state.piles.limbo.remove(source_index);
+        let mut source_card = state.piles.limbo.remove(source_index);
+        source_card.free_to_play_once = false;
         clear_card_in_use_if_matches(state, source_id);
         let definition = get_card_definition(source_card.content_id)
             .ok_or(SimError::UnknownContent(source_card.content_id))?;
@@ -7413,6 +7447,7 @@ fn confirm_true_grit_select(
         }
     } else if let Some(source_card_id) = source_card_id {
         if !state
+            .piles
             .exhaust_pile
             .iter()
             .any(|card| card.id == source_card_id)
@@ -7530,7 +7565,8 @@ fn confirm_recycle_select(
     // The selected source is held outside the piles on ordinary hand play.
     // Forced top-deck play may already have settled it before this screen;
     // source_card == None then means there is nothing left to move.
-    if let Some(source) = exhaust_select.source_card {
+    if let Some(mut source) = exhaust_select.source_card {
+        source.free_to_play_once = false;
         if state.card_in_use == Some(source.id) {
             state.card_in_use = None;
         }
@@ -7588,7 +7624,8 @@ fn confirm_true_grit_select_skipped_retrieval(state: &mut CombatState) -> SimRes
     state.pending_hidden_hand_card_until_end_turn = vec![selected_card];
 
     let mut follow_ups = exhaust_select.pending_actions;
-    if let Some(source_card) = exhaust_select.source_card {
+    if let Some(mut source_card) = exhaust_select.source_card {
+        source_card.free_to_play_once = false;
         let source_id = source_card.id;
         state.piles.push_exhaust(source_card);
         // Use CardExhausted so Feel No Pain / Dark Embrace / Dead Branch all
@@ -7741,7 +7778,8 @@ fn confirm_burning_pact_select(
             .iter()
             .position(|card| card.id == source_card.id)
             .ok_or(SimError::UnknownCard(source_card.id))?;
-        let source_card = state.piles.limbo.remove(source_index);
+        let mut source_card = state.piles.limbo.remove(source_index);
+        source_card.free_to_play_once = false;
         let definition = get_card_definition(source_card.content_id)
             .ok_or(SimError::UnknownContent(source_card.content_id))?;
         let destination = if exhaust_select.source_card_force_exhaust {
@@ -7894,7 +7932,8 @@ fn confirm_burning_pact_select_skipped_retrieval_with_time_warp_policy(
     // (FIDL00221).
     let mut deferred_bot_on_exhaust = Vec::new();
     if !force_exhausted_source {
-        if let Some(source_card) = source_card {
+        if let Some(mut source_card) = source_card {
+            source_card.free_to_play_once = false;
             let destination = if exhaust_select.source_card_force_exhaust {
                 forced_source_card_destination(state, source_definition)
             } else {
@@ -8030,7 +8069,8 @@ fn confirm_purity_select(
         .iter()
         .position(|card| card.id == source_card_id)
     {
-        let source_card = state.piles.limbo.remove(source_index);
+        let mut source_card = state.piles.limbo.remove(source_index);
+        source_card.free_to_play_once = false;
         clear_card_in_use_if_matches(state, source_card_id);
         let source_destination = purity_source_destination(state);
         push_card_to_pile(state, source_card, source_destination);
@@ -8043,6 +8083,7 @@ fn confirm_purity_select(
         .iter()
         .any(|card| card.id == source_card_id)
     {
+        clear_hand_card_free_to_play_once(state, source_card_id);
         let source_destination = purity_source_destination(state);
         move_card(state, source_card_id, CardPile::Hand, source_destination)?;
         clear_card_in_use_if_matches(state, source_card_id);
@@ -8118,7 +8159,8 @@ fn confirm_purity_select_skipped_retrieval(state: &mut CombatState) -> SimResult
     state.pending_hidden_hand_card_until_end_turn = hidden;
 
     let mut follow_ups = exhaust_select.pending_actions;
-    if let Some(source_card) = exhaust_select.source_card {
+    if let Some(mut source_card) = exhaust_select.source_card {
+        source_card.free_to_play_once = false;
         let source_destination = purity_source_destination(state);
         let source_id = source_card.id;
         push_card_to_pile(state, source_card, source_destination);
@@ -8131,6 +8173,7 @@ fn confirm_purity_select_skipped_retrieval(state: &mut CombatState) -> SimResult
         .iter()
         .any(|card| card.id == source_card_id)
     {
+        clear_hand_card_free_to_play_once(state, source_card_id);
         let source_destination = purity_source_destination(state);
         move_card(state, source_card_id, CardPile::Hand, source_destination)?;
         if source_destination == CardPile::ExhaustPile {
@@ -8311,7 +8354,8 @@ fn move_exhume_source_to_exhaust(
     exhaust_select: crate::combat::ExhaustSelectState,
     source_card_id: CardId,
 ) -> SimResult<bool> {
-    if let Some(source_card) = exhaust_select.source_card {
+    if let Some(mut source_card) = exhaust_select.source_card {
+        source_card.free_to_play_once = false;
         state.piles.push_exhaust(source_card);
         clear_card_in_use_if_matches(state, source_card_id);
     } else if state
@@ -8323,6 +8367,7 @@ fn move_exhume_source_to_exhaust(
         clear_card_in_use_if_matches(state, source_card_id);
         return Ok(false);
     } else {
+        clear_hand_card_free_to_play_once(state, source_card_id);
         move_card(state, source_card_id, CardPile::Hand, CardPile::ExhaustPile)?;
         clear_card_in_use_if_matches(state, source_card_id);
     }
@@ -8491,13 +8536,19 @@ fn remove_card_from_hand(state: &mut CombatState, card_id: CardId) -> SimResult<
     Ok(state.piles.hand.remove(index))
 }
 
+fn clear_hand_card_free_to_play_once(state: &mut CombatState, card_id: CardId) {
+    if let Some(card) = state.piles.hand.iter_mut().find(|card| card.id == card_id) {
+        card.free_to_play_once = false;
+    }
+}
+
 fn move_card(
     state: &mut CombatState,
     card_id: CardId,
     from: CardPile,
     to: CardPile,
 ) -> SimResult<()> {
-    let card = match from {
+    let mut card = match from {
         CardPile::Hand => remove_card_from_hand(state, card_id)?,
         CardPile::DrawPile => {
             let index = state
@@ -8514,6 +8565,13 @@ fn move_card(
             ));
         }
     };
+
+    if state.card_in_use == Some(card_id) {
+        // UseCardAction.update() unconditionally clears targetCard.freeToPlayOnce
+        // when settling a played card, including Mayhem/Havoc autoplays that
+        // bypass SpendEnergy / SpendCardEnergy.
+        card.free_to_play_once = false;
+    }
 
     match to {
         CardPile::DiscardPile => {
@@ -20687,6 +20745,229 @@ mod tests {
         assert_eq!(
             state.piles.draw_pile[0].combat_cost_under_turn_override,
             None
+        );
+    }
+
+    #[test]
+    fn mayhem_autoplay_clears_forethought_free_to_play_once() {
+        // QLFQ00052: Forethought sets freeToPlayOnce on Defend_R; Mayhem later
+        // autoplays it without SpendEnergy. UseCardAction.update() still clears
+        // freeToPlayOnce so a subsequent manual play costs 1 energy.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.powers.mayhem = 1;
+        let mut defend = CardInstance::new(CardId::new(10), DEFEND_R_ID);
+        defend.free_to_play_once = true;
+        state.piles.hand.clear();
+        state.piles.draw_pile = vec![defend];
+        state.piles.discard_pile.clear();
+
+        let transition = process_internal_queue(
+            &state,
+            VecDeque::from([InternalAction::PlayTopDrawCard {
+                target: None,
+                exhaust_played_card: false,
+                random_living_target: true,
+            }]),
+        )
+        .expect("Mayhem autoplays Defend_R");
+        let mut next = transition.state;
+        assert_eq!(next.player.block, 5);
+        assert_eq!(next.piles.discard_pile.len(), 1);
+        assert!(
+            !next.piles.discard_pile[0].free_to_play_once,
+            "UseCardAction must clear free_to_play_once after Mayhem autoplay"
+        );
+
+        // Move the card back to hand as if redrawn on a later cycle and play it.
+        let redrawn = next.piles.discard_pile.remove(0);
+        next.piles.hand.push(redrawn);
+        next.player.energy = 2;
+        let after_manual = apply_combat_action(
+            &next,
+            CombatAction::PlayCard {
+                card_id: CardId::new(10),
+                target: None,
+            },
+        )
+        .expect("manual Defend_R play");
+        assert_eq!(after_manual.player.energy, 1);
+    }
+
+    #[test]
+    fn failed_autoplay_and_time_warp_abort_clear_free_to_play_once() {
+        // Unplayable autoplay (Clash with a non-Attack in hand) still runs
+        // UseCardAction.update(), clearing free_to_play_once.
+        let mut state = CombatState::initial_fixture();
+        let mut clash = CardInstance::new(CardId::new(20), CLASH_ID);
+        clash.free_to_play_once = true;
+        state.piles.hand = vec![CardInstance::new(CardId::new(21), DEFEND_R_ID)];
+        state.piles.limbo = vec![clash];
+        state.piles.discard_pile.clear();
+        let monster_id = state.monsters[0].id;
+        let _ = resolve_top_draw_card(
+            &mut state,
+            CardId::new(20),
+            Some(monster_id),
+            false,
+            Some(0),
+        )
+        .expect("unplayable Clash settles");
+        assert_eq!(state.piles.discard_pile.len(), 1);
+        assert!(!state.piles.discard_pile[0].free_to_play_once);
+
+        // Time Warp abort path also queues UseCardAction, clearing free_to_play_once.
+        let mut tw_state = CombatState::initial_fixture();
+        tw_state.time_warp_end_turn = true;
+        let mut strike = CardInstance::new(CardId::new(22), STRIKE_R_ID);
+        strike.free_to_play_once = true;
+        tw_state.piles.limbo = vec![strike];
+        tw_state.piles.discard_pile.clear();
+        let tw_monster_id = tw_state.monsters[0].id;
+        let _ = resolve_top_draw_card(
+            &mut tw_state,
+            CardId::new(22),
+            Some(tw_monster_id),
+            false,
+            Some(0),
+        )
+        .expect("Time Warp aborted card settles");
+        assert_eq!(tw_state.piles.discard_pile.len(), 1);
+        assert!(!tw_state.piles.discard_pile[0].free_to_play_once);
+    }
+
+    #[test]
+    fn delayed_modal_autoplay_clears_free_to_play_once_while_manual_discard_preserves_it() {
+        // Mayhem autoplaying a Forethought-free Armaments settles via
+        // move_delayed_played_source and must clear free_to_play_once.
+        let mut state = CombatState::initial_fixture();
+        let mut armaments = CardInstance::new(CardId::new(30), ARMAMENTS_ID);
+        armaments.free_to_play_once = true;
+        let mut marked_defend = CardInstance::new(CardId::new(31), DEFEND_R_ID);
+        marked_defend.free_to_play_once = true;
+        let strike = CardInstance::new(CardId::new(32), STRIKE_R_ID);
+        state.piles.hand = vec![marked_defend, strike];
+        state.piles.draw_pile = vec![armaments];
+        state.piles.discard_pile.clear();
+
+        let transition = process_internal_queue(
+            &state,
+            VecDeque::from([InternalAction::PlayTopDrawCard {
+                target: None,
+                exhaust_played_card: false,
+                random_living_target: true,
+            }]),
+        )
+        .expect("Mayhem autoplays Armaments");
+        let mut next = transition.state;
+        assert!(next.hand_select().is_some());
+        choose_hand_select(&mut next, 0).expect("choose Defend_R");
+        confirm_hand_select(&mut next).expect("confirm Armaments");
+        let settled_armaments = next
+            .piles
+            .discard_pile
+            .iter()
+            .find(|card| card.id == CardId::new(30))
+            .expect("Armaments in discard");
+        assert!(
+            !settled_armaments.free_to_play_once,
+            "delayed modal settlement must clear free_to_play_once on the played source"
+        );
+
+        // Manually discarding a card that was NOT played must preserve free_to_play_once.
+        let _ = pile_actions::manual_discard_card(&mut next, CardId::new(31))
+            .expect("manual discard Defend_R");
+        let discarded_defend = next
+            .piles
+            .discard_pile
+            .iter()
+            .find(|card| card.id == CardId::new(31))
+            .expect("Defend_R in discard");
+        assert!(
+            discarded_defend.free_to_play_once,
+            "manual discard must preserve free_to_play_once"
+        );
+    }
+
+    #[test]
+    fn mayhem_and_havoc_prepared_and_secret_technique_clear_free_to_play_once() {
+        // Mayhem autoplaying a Forethought-free Prepared settles its limbo-parked
+        // source via move_draw_select_source_card and must clear free_to_play_once.
+        let mut state = CombatState::initial_fixture();
+        let mut prepared = CardInstance::new(
+            CardId::new(40),
+            crate::content::cards::PREPARED_ANY_COLOR_ID,
+        );
+        prepared.free_to_play_once = true;
+        let strike = CardInstance::new(CardId::new(41), STRIKE_R_ID);
+        let defend = CardInstance::new(CardId::new(42), DEFEND_R_ID);
+        state.piles.hand = vec![strike];
+        // Draw pile is bottom->top: defend will be drawn by Prepared, prepared is on top.
+        state.piles.draw_pile = vec![defend, prepared];
+        state.piles.discard_pile.clear();
+
+        let transition = process_internal_queue(
+            &state,
+            VecDeque::from([InternalAction::PlayTopDrawCard {
+                target: None,
+                exhaust_played_card: false,
+                random_living_target: true,
+            }]),
+        )
+        .expect("Mayhem autoplays Prepared");
+        let mut next = transition.state;
+        assert!(next.hand_select().is_some());
+        choose_hand_select(&mut next, 0).expect("choose Strike_R to discard");
+        confirm_hand_select(&mut next).expect("confirm Prepared");
+        let settled_prepared = next
+            .piles
+            .discard_pile
+            .iter()
+            .find(|card| card.id == CardId::new(40))
+            .expect("Prepared in discard");
+        assert!(
+            !settled_prepared.free_to_play_once,
+            "move_draw_select_source_card must clear free_to_play_once"
+        );
+
+        // Havoc (force_exhaust = true) autoplaying a Forethought-free Prepared
+        // settles via confirm_prepared_discard's force_exhaust limbo branch.
+        let mut havoc_state = CombatState::initial_fixture();
+        let mut havoc_prepared = CardInstance::new(
+            CardId::new(50),
+            crate::content::cards::PREPARED_ANY_COLOR_ID,
+        );
+        havoc_prepared.free_to_play_once = true;
+        havoc_state.piles.hand = vec![CardInstance::new(CardId::new(51), STRIKE_R_ID)];
+        havoc_state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(52), DEFEND_R_ID),
+            havoc_prepared,
+        ];
+        havoc_state.piles.discard_pile.clear();
+        havoc_state.piles.exhaust_pile.clear();
+
+        let havoc_transition = process_internal_queue(
+            &havoc_state,
+            VecDeque::from([InternalAction::PlayTopDrawCard {
+                target: None,
+                exhaust_played_card: true,
+                random_living_target: true,
+            }]),
+        )
+        .expect("Havoc autoplays Prepared");
+        let mut havoc_next = havoc_transition.state;
+        assert!(havoc_next.hand_select().is_some());
+        choose_hand_select(&mut havoc_next, 0).expect("choose Strike_R to discard");
+        confirm_hand_select(&mut havoc_next).expect("confirm Havoc Prepared");
+        let exhausted_prepared = havoc_next
+            .piles
+            .exhaust_pile
+            .iter()
+            .find(|card| card.id == CardId::new(50))
+            .expect("Prepared in exhaust");
+        assert!(
+            !exhausted_prepared.free_to_play_once,
+            "confirm_prepared_discard force_exhaust must clear free_to_play_once"
         );
     }
 }
