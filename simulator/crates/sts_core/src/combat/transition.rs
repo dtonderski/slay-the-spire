@@ -1030,7 +1030,10 @@ fn process_internal_queue_owned(
         next.decision,
         Some(CombatDecisionState::DiscardSelect { .. })
     ) {
-        crate::content::monsters::resolve_deferred_monster_reactions(&mut next.monsters);
+        crate::content::monsters::resolve_deferred_monster_reactions_for_ascension(
+            &mut next.monsters,
+            next.ascension,
+        );
     }
 
     if next.time_warp_end_turn
@@ -1831,7 +1834,10 @@ fn apply_internal_action_with_defer(
         InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
         | InternalAction::SkipCopiedCardEffectsIfCombatDone => Ok(Vec::new()),
         InternalAction::ResolvePendingMonsterReactions => {
-            crate::content::monsters::resolve_deferred_monster_reactions(&mut state.monsters);
+            crate::content::monsters::resolve_deferred_monster_reactions_for_ascension(
+                &mut state.monsters,
+                state.ascension,
+            );
             Ok(Vec::new())
         }
         InternalAction::EndCopiedCardEffects => {
@@ -6936,7 +6942,10 @@ pub fn confirm_headbutt_select(state: &mut CombatState) -> SimResult<usize> {
         *state = transition.state;
     }
     apply_pending_byrd_grounding(state);
-    crate::content::monsters::resolve_deferred_monster_reactions(&mut state.monsters);
+    crate::content::monsters::resolve_deferred_monster_reactions_for_ascension(
+        &mut state.monsters,
+        state.ascension,
+    );
     if state.decision.is_none() {
         flush_pending_monster_death_relics_if_ready(state)?;
     }

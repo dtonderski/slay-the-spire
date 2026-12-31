@@ -40,20 +40,22 @@ use crate::{
         has_queued_post_attack_player_debuffs, heal_monster_to_stored_cap,
         living_monster_missing_hp, prepare_monster_intent_for_ascension,
         prepare_monster_intent_with_card_rng_and_revival, record_target_move,
-        source_backed_gremlin_leader_minion_intent,
+        source_backed_gremlin_leader_minion_intent, target_bandit_leader_next_intent,
         target_book_of_stabbing_next_intent_from_roll_with_stab_count,
         target_bronze_automaton_next_intent, target_bronze_orb_next_intent_from_roll,
         target_byrd_flight_amount, target_byrd_go_airborne_intent,
         target_byrd_next_intent_from_roll, target_centurion_next_intent_from_roll,
         target_champ_next_intent_from_roll, target_chosen_next_intent_from_roll,
-        target_collector_next_intent_from_roll, target_exploder_next_intent_from_roll,
-        target_fungi_beast_next_intent_from_roll, target_giant_head_next_intent_from_roll,
-        target_gremlin_leader_next_intent_from_roll, target_gremlin_nob_next_intent_from_roll,
+        target_collector_next_intent_from_roll_for_ascension,
+        target_exploder_next_intent_from_roll, target_fungi_beast_next_intent_from_roll,
+        target_giant_head_next_intent_from_roll, target_gremlin_leader_next_intent_from_roll,
+        target_gremlin_nob_next_intent_from_roll,
         target_gremlin_wizard_direct_next_intent_after_turn, target_grounded_byrd_next_intent,
-        target_healer_next_intent_from_roll, target_jaw_worm_next_intent_from_roll,
+        target_healer_next_intent_from_roll, target_jaw_worm_next_intent_from_roll_for_ascension,
         target_lagavulin_direct_wake_attack_intent, target_large_acid_slime_next_intent_from_roll,
-        target_looter_direct_next_intent_after_turn, target_louse_next_intent_from_roll,
-        target_maw_next_intent_from_roll, target_medium_acid_slime_next_intent_from_roll,
+        target_looter_direct_next_intent_after_turn,
+        target_louse_next_intent_from_roll_for_ascension, target_maw_next_intent_from_roll,
+        target_medium_acid_slime_next_intent_from_roll,
         target_medium_or_large_spike_slime_next_intent_from_roll_with_profile,
         target_mugger_direct_next_intent_after_turn, target_nemesis_next_intent_from_roll,
         target_orb_walker_next_intent_from_roll, target_reptomancer_next_intent_from_roll,
@@ -557,7 +559,10 @@ pub(crate) fn end_player_turn_owned(mut next: CombatState) -> SimResult<CombatSt
     // defensive mode (and grant 20 block) only after monster pre-turn clear so
     // GainBlock survives into the next player turn — matching target queue order
     // ChangeState → GainBlock after MonsterStartTurn loseBlock.
-    crate::content::monsters::resolve_deferred_guardian_mode_shifts(&mut next.monsters);
+    crate::content::monsters::resolve_deferred_guardian_mode_shifts_for_ascension(
+        &mut next.monsters,
+        next.ascension,
+    );
     next.phase = CombatPhase::MonsterTurn;
     if defer_time_warp_monster_action {
         // The source has already queued the monster roll and next-intent
@@ -1080,7 +1085,10 @@ fn start_player_turn_in_place(
     }
     // Start-of-turn Fire Breathing pulses are consecutive addToBot DamageAll
     // actions. Guardian ChangeState/GainBlock is queued behind that burst.
-    crate::content::monsters::resolve_deferred_guardian_mode_shifts(&mut state.monsters);
+    crate::content::monsters::resolve_deferred_guardian_mode_shifts_for_ascension(
+        &mut state.monsters,
+        state.ascension,
+    );
     // PlayTopCardAction only queued the cards. Fire Breathing (and Evolve
     // residuals) sit on the action queue, so they resolve before cardQueue
     // calls use(). A dead Mayhem target then skips that use() (FIDL02199).
@@ -3275,14 +3283,19 @@ fn prepare_rolled_next_intent(
             ascension,
         )
     } else if monster.content_id == JAW_WORM_ID {
-        target_jaw_worm_next_intent_from_roll(&monster.move_history, roll, monster_rng)
+        target_jaw_worm_next_intent_from_roll_for_ascension(
+            &monster.move_history,
+            roll,
+            monster_rng,
+            ascension,
+        )
     } else if monster.content_id == RED_LOUSE_ID {
         let attack_damage = monster
             .rolled_attack_damage
             .ok_or(crate::SimError::InvalidState(
                 "monster requires rolled attack damage",
             ))?;
-        target_louse_next_intent_from_roll(
+        target_louse_next_intent_from_roll_for_ascension(
             &monster.move_history,
             roll,
             attack_damage,
@@ -3290,6 +3303,7 @@ fn prepare_rolled_next_intent(
                 strength: LOUSE_CURL_STRENGTH,
                 block: 0,
             },
+            ascension,
         )
     } else if monster.content_id == GREEN_LOUSE_ID {
         let attack_damage = monster
@@ -3297,13 +3311,14 @@ fn prepare_rolled_next_intent(
             .ok_or(crate::SimError::InvalidState(
                 "monster requires rolled attack damage",
             ))?;
-        target_louse_next_intent_from_roll(
+        target_louse_next_intent_from_roll_for_ascension(
             &monster.move_history,
             roll,
             attack_damage,
             crate::MonsterIntent::ApplyPlayerWeak {
                 amount: GREEN_LOUSE_WEAK,
             },
+            ascension,
         )
     } else if monster.content_id == GREMLIN_NOB_ID {
         target_gremlin_nob_next_intent_from_roll(&monster.move_history, roll, ascension)
@@ -3393,7 +3408,12 @@ fn prepare_rolled_next_intent(
             ascension,
         )
     } else if monster.content_id == THE_COLLECTOR_ID {
-        target_collector_next_intent_from_roll(&monster.move_history, roll, collector_minion_dead)
+        target_collector_next_intent_from_roll_for_ascension(
+            &monster.move_history,
+            roll,
+            collector_minion_dead,
+            ascension,
+        )
     } else if monster.content_id == BRONZE_ORB_ID {
         target_bronze_orb_next_intent_from_roll(&monster.move_history, roll)
     } else if monster.content_id == ORB_WALKER_ID {
@@ -3535,6 +3555,15 @@ fn prepare_direct_next_intent(
     if monster.content_id == GREMLIN_WIZARD_ID {
         monster.intent =
             target_gremlin_wizard_direct_next_intent_after_turn(monster.moves_executed, ascension);
+        record_target_move(monster);
+        return Ok(true);
+    }
+    if monster.content_id == crate::content::monsters::BANDIT_LEADER_ID {
+        monster.intent = target_bandit_leader_next_intent(
+            monster.moves_executed,
+            &monster.move_history,
+            ascension,
+        );
         record_target_move(monster);
         return Ok(true);
     }

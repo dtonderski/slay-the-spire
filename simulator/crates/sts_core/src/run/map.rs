@@ -7,7 +7,7 @@ use crate::{
         advance_reptomancer_monster_hp_rng_for_entry, content_id_from_game_monster_id,
         donu_deca_boss_monsters_for_ascension, get_monster_definition, living_monster_missing_hp,
         monster_state_for_ascension, prepare_monster_intent_for_ascension, record_target_move,
-        requires_rolled_attack_damage, target_acid_slime_entry_intent_from_roll,
+        requires_rolled_attack_damage, target_acid_slime_entry_intent_from_roll_for_ascension,
         target_beyond_encounter_spawn_for_key_with_misc_rng,
         target_book_of_stabbing_next_intent_from_roll_with_stab_count,
         target_bronze_orb_next_intent_from_roll, target_byrd_next_intent_from_roll,
@@ -16,14 +16,15 @@ use crate::{
         target_elite_encounter_spawn_at_combat_index, target_exploder_next_intent_from_roll,
         target_fungi_beast_next_intent_from_roll, target_giant_head_next_intent_from_roll,
         target_gremlin_leader_next_intent_from_roll, target_healer_next_intent_from_roll,
-        target_jaw_worm_next_intent_from_roll, target_large_acid_slime_next_intent_from_roll,
-        target_louse_entry_intent_from_roll, target_monster_hp_range_for_content_id,
-        target_normal_encounter_spawn_at_combat_index, target_orb_walker_next_intent_from_roll,
-        target_reptomancer_next_intent_from_roll, target_repulsor_next_intent_from_roll,
-        target_sentry_next_intent, target_shelled_parasite_next_intent_from_roll,
-        target_slaver_blue_next_intent_from_roll, target_slaver_red_next_intent_from_roll,
-        target_small_acid_slime_entry_intent_from_bool, target_snake_plant_next_intent_from_roll,
-        target_snecko_next_intent_from_roll, target_spike_slime_entry_intent_from_roll,
+        target_jaw_worm_next_intent_from_roll_for_ascension,
+        target_large_acid_slime_next_intent_from_roll, target_louse_entry_intent_from_roll,
+        target_monster_hp_range_for_content_id, target_normal_encounter_spawn_at_combat_index,
+        target_orb_walker_next_intent_from_roll, target_reptomancer_next_intent_from_roll,
+        target_repulsor_next_intent_from_roll, target_sentry_next_intent,
+        target_shelled_parasite_next_intent_from_roll, target_slaver_blue_next_intent_from_roll,
+        target_slaver_red_next_intent_from_roll, target_small_acid_slime_entry_intent_from_bool,
+        target_snake_plant_next_intent_from_roll, target_snecko_next_intent_from_roll,
+        target_spike_slime_entry_intent_from_roll_for_ascension,
         target_spiker_next_intent_from_roll, target_spire_growth_next_intent_from_roll,
         target_writhing_mass_next_intent_from_roll, TargetEncounterSpawn, TargetSpawnIntent,
         ACID_SLIME_ID, ACID_SLIME_M_A7_HP_RANGE, ACID_SLIME_S_A7_HP_RANGE, AWAKENED_ONE_ID,
@@ -520,12 +521,20 @@ pub fn apply_initial_monster_ai_rolls(combat: &mut CombatState, rng: &mut StsRng
         } else if monster.content_id == ACID_SLIME_ID
             && monster.max_hp <= ACID_SLIME_M_A7_HP_RANGE.max
         {
-            monster.intent = target_acid_slime_entry_intent_from_roll(monster.max_hp, roll);
+            monster.intent = target_acid_slime_entry_intent_from_roll_for_ascension(
+                monster.max_hp,
+                roll,
+                combat.ascension,
+            );
             if matches!(monster.intent, crate::MonsterIntent::Attack { .. }) {
                 monster.moves_executed = 1;
             }
         } else if monster.content_id == SPIKE_SLIME_ID {
-            monster.intent = target_spike_slime_entry_intent_from_roll(monster.max_hp, roll);
+            monster.intent = target_spike_slime_entry_intent_from_roll_for_ascension(
+                monster.max_hp,
+                roll,
+                combat.ascension,
+            );
         } else if monster.content_id == ACID_SLIME_ID
             && monster.max_hp > ACID_SLIME_M_A7_HP_RANGE.max
         {
@@ -552,8 +561,12 @@ pub fn apply_initial_monster_ai_rolls(combat: &mut CombatState, rng: &mut StsRng
                 rng,
             );
         } else if monster.content_id == JAW_WORM_ID {
-            monster.intent =
-                target_jaw_worm_next_intent_from_roll(&monster.move_history, roll, rng);
+            monster.intent = target_jaw_worm_next_intent_from_roll_for_ascension(
+                &monster.move_history,
+                roll,
+                rng,
+                combat.ascension,
+            );
         } else if monster.content_id == RED_LOUSE_ID {
             let attack_damage = monster.rolled_attack_damage.ok_or(SimError::InvalidState(
                 "monster requires rolled attack damage",

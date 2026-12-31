@@ -110,6 +110,7 @@ const LAGAVULIN_ATTACK_DAMAGE: i32 = 18;
 const LAGAVULIN_A3_ATTACK_DAMAGE: i32 = 20;
 
 const SENTRY_BEAM_DAZED: i32 = 2;
+const SENTRY_A18_BEAM_DAZED: i32 = 3;
 const SENTRY_ATTACK_DAMAGE: i32 = 9;
 const SENTRY_A3_ATTACK_DAMAGE: i32 = 10;
 const SENTRY_ARTIFACT: i32 = 1;
@@ -128,24 +129,31 @@ const SPHERIC_GUARDIAN_SLAM_HITS: i32 = 2;
 const HEXAGHOST_DIVIDER_DAMAGE: i32 = 6;
 const HEXAGHOST_DIVIDER_HITS: i32 = 2;
 const HEXAGHOST_TACKLE_DAMAGE: i32 = 5;
+const HEXAGHOST_A4_TACKLE_DAMAGE: i32 = 6;
 const HEXAGHOST_TACKLE_HITS: i32 = 2;
 const HEXAGHOST_SEAR_BURNS: i32 = 1;
+const HEXAGHOST_A19_SEAR_BURNS: i32 = 2;
 const HEXAGHOST_STRENGTHEN_BLOCK: i32 = 12;
 const HEXAGHOST_STRENGTHEN_STRENGTH: i32 = 2;
+const HEXAGHOST_A19_STRENGTHEN_STRENGTH: i32 = 3;
 const HEXAGHOST_INFERNO_BURNS: i32 = 3;
 const HEXAGHOST_INFERNO_DAMAGE: i32 = 2;
+const HEXAGHOST_A4_INFERNO_DAMAGE: i32 = 3;
 
 const SLIME_BOSS_SLAM_DAMAGE: i32 = 35;
+const SLIME_BOSS_A4_SLAM_DAMAGE: i32 = 38;
 pub const SLIME_BOSS_SLIMED_COUNT: i32 = 3;
 pub const SLIME_BOSS_A19_SLIMED_COUNT: i32 = 5;
-const SLIME_BOSS_SPLIT_HP_THRESHOLD: i32 = 70;
 
 const GUARDIAN_MODE_SHIFT_START: i32 = 30;
+const GUARDIAN_A9_MODE_SHIFT_START: i32 = 35;
+const GUARDIAN_A19_MODE_SHIFT_START: i32 = 40;
 const GUARDIAN_MODE_SHIFT_INCREASE: i32 = 10;
 const GUARDIAN_DEFENSIVE_SEQUENCE_TURNS: u32 = 3;
 /// Block granted when Mode Shift enters defensive mode (source `DEFENSIVE_BLOCK`).
 pub const GUARDIAN_DEFENSIVE_BLOCK: i32 = 20;
 const GUARDIAN_DEFENSIVE_SPIKES: i32 = 3;
+const GUARDIAN_A19_DEFENSIVE_SPIKES: i32 = 4;
 pub const GUARDIAN_CHARGE_BLOCK: i32 = 9;
 const GUARDIAN_FIERCE_BASH_DAMAGE: i32 = 32;
 const GUARDIAN_A4_FIERCE_BASH_DAMAGE: i32 = 36;
@@ -164,10 +172,14 @@ pub const GREMLIN_NOB_A0_ENRAGE: i32 = 2;
 pub const GREMLIN_NOB_A17_ENRAGE: i32 = 3;
 
 const JAW_WORM_CHOMP_DAMAGE: i32 = 11;
+const JAW_WORM_A2_CHOMP_DAMAGE: i32 = 12;
 const JAW_WORM_THRASH_DAMAGE: i32 = 7;
 const JAW_WORM_THRASH_BLOCK: i32 = 5;
 const JAW_WORM_BELLOW_STRENGTH: i32 = 3;
+const JAW_WORM_A2_BELLOW_STRENGTH: i32 = 4;
+const JAW_WORM_A17_BELLOW_STRENGTH: i32 = 5;
 const JAW_WORM_BELLOW_BLOCK: i32 = 6;
+const JAW_WORM_A17_BELLOW_BLOCK: i32 = 9;
 const JAW_WORM_HORDE_STARTING_BLOCK: i32 = 6;
 const JAW_WORM_HORDE_STARTING_STRENGTH: i32 = 3;
 
@@ -306,7 +318,13 @@ const BRONZE_AUTOMATON_A4_BOOST_STRENGTH: i32 = 4;
 const BRONZE_ORB_BEAM_DAMAGE: i32 = 8;
 const BRONZE_ORB_SUPPORT_BEAM_BLOCK: i32 = 12;
 const THE_COLLECTOR_BLOCK: i32 = 15;
+const THE_COLLECTOR_A9_BLOCK: i32 = 18;
+const THE_COLLECTOR_A19_BLOCK: i32 = 23;
 const THE_COLLECTOR_STRENGTH: i32 = 3;
+const THE_COLLECTOR_A4_STRENGTH: i32 = 4;
+const THE_COLLECTOR_A19_STRENGTH: i32 = 5;
+const THE_COLLECTOR_DEBUFF: i32 = 3;
+const THE_COLLECTOR_A19_DEBUFF: i32 = 5;
 pub(crate) const TORCH_HEAD_ATTACK_DAMAGE: i32 = 7;
 const ORB_WALKER_LASER_DAMAGE: i32 = 10;
 const ORB_WALKER_A2_LASER_DAMAGE: i32 = 11;
@@ -321,6 +339,7 @@ const BANDIT_BEAR_LUNGE_DAMAGE: i32 = 9;
 const BANDIT_BEAR_A2_LUNGE_DAMAGE: i32 = 10;
 const BANDIT_BEAR_LUNGE_BLOCK: i32 = 9;
 const BANDIT_POINTY_DAMAGE: i32 = 5;
+const BANDIT_POINTY_A2_DAMAGE: i32 = 6;
 const BANDIT_POINTY_HITS: i32 = 2;
 const BANDIT_LEADER_SLASH_DAMAGE: i32 = 15;
 const BANDIT_LEADER_A2_SLASH_DAMAGE: i32 = 17;
@@ -335,10 +354,13 @@ const CHAMP_A4_FACE_SLAP_DAMAGE: i32 = 14;
 const CHAMP_EXECUTE_DAMAGE: i32 = 10;
 const CHAMP_EXECUTE_HITS: i32 = 2;
 pub const CHAMP_DEFENSIVE_BLOCK: i32 = 15;
+pub const CHAMP_A9_DEFENSIVE_BLOCK: i32 = 18;
+pub const CHAMP_A19_DEFENSIVE_BLOCK: i32 = 20;
 pub const CHAMP_DEFENSIVE_METALLICIZE: i32 = 5;
+pub const CHAMP_A9_DEFENSIVE_METALLICIZE: i32 = 6;
+pub const CHAMP_A19_DEFENSIVE_METALLICIZE: i32 = 7;
 const COLLECTOR_FIREBALL_DAMAGE: i32 = 18;
 const COLLECTOR_A4_FIREBALL_DAMAGE: i32 = 21;
-const COLLECTOR_BUFF_BLOCK: i32 = 35;
 const TORCH_HEAD_TACKLE_DAMAGE: i32 = 7;
 const AWAKENED_ONE_SLASH_DAMAGE: i32 = 20;
 const AWAKENED_ONE_SOUL_STRIKE_DAMAGE: i32 = 6;
@@ -1444,7 +1466,9 @@ pub const SPHERIC_GUARDIAN_A0: MonsterDefinition = MonsterDefinition {
 
 #[must_use]
 pub fn target_louse_curl_up_range(ascension: u8) -> MonsterHpRange {
-    if ascension >= 7 {
+    if ascension >= 17 {
+        MonsterHpRange::new(9, 12)
+    } else if ascension >= 7 {
         LOUSE_A7_CURL_UP_RANGE
     } else {
         LOUSE_A0_CURL_UP_RANGE
@@ -2896,7 +2920,7 @@ pub fn target_city_monster_profile(
             constant("swipe_damage", if ascension >= 2 { 11 } else { 10 }),
             constant("big_swipe_damage", if ascension >= 2 { 18 } else { 16 }),
             constant("theft", if ascension >= 17 { 20 } else { 15 }),
-            constant("escape_block", 11),
+            constant("escape_block", if ascension >= 17 { 17 } else { 11 }),
         ],
         "SnakePlant" | "Snake Plant" => vec![
             constant("chompy_damage", if ascension >= 2 { 8 } else { 7 }),
@@ -2906,6 +2930,7 @@ pub fn target_city_monster_profile(
             constant("bite_damage", if ascension >= 2 { 18 } else { 15 }),
             constant("tail_damage", if ascension >= 2 { 10 } else { 8 }),
             constant("vulnerable", 2),
+            constant("weak", if ascension >= 17 { 2 } else { 0 }),
         ],
         "Centurion" => vec![
             constant("slash_damage", if ascension >= 2 { 14 } else { 12 }),
@@ -2960,6 +2985,7 @@ pub fn target_city_monster_profile(
                     1
                 },
             ),
+            constant("strength", if ascension >= 18 { 1 } else { 0 }),
         ],
         "FungiBeast" | "Fungi Beast" => vec![
             constant("bite_damage", 6),
@@ -3006,7 +3032,7 @@ pub fn target_city_monster_profile(
                 "block",
                 if ascension >= 17 {
                     11
-                } else if ascension >= 2 {
+                } else if ascension >= 7 {
                     8
                 } else {
                     7
@@ -3953,12 +3979,12 @@ pub fn monster_state_for_ascension(
         split_triggered: false,
         defensive_turns_remaining: definition.starting_defensive_turns,
         mode_shift: if definition.content_id == GUARDIAN_ID {
-            GUARDIAN_MODE_SHIFT_START
+            guardian_mode_shift_start(ascension)
         } else {
             0
         },
         mode_shift_threshold: if definition.content_id == GUARDIAN_ID {
-            GUARDIAN_MODE_SHIFT_START
+            guardian_mode_shift_start(ascension)
         } else {
             0
         },
@@ -3980,7 +4006,7 @@ pub fn monster_state_for_ascension(
             definition.starting_defensive_turns,
             false,
             if definition.content_id == GUARDIAN_ID {
-                GUARDIAN_MODE_SHIFT_START
+                guardian_mode_shift_start(ascension)
             } else {
                 0
             },
@@ -4113,9 +4139,9 @@ pub fn prepare_monster_intent_for_ascension(
         };
         let large = spike_slime_is_large(monster);
         let damage = if large {
-            SPIKE_SLIME_L_SPIT_DAMAGE
+            spike_slime_l_spit_damage(ascension)
         } else {
-            SPIKE_SLIME_M_SPIT_DAMAGE
+            spike_slime_m_spit_damage(ascension)
         };
         let count = if large { 2 } else { 1 };
         intent = MonsterIntent::AttackAddSlimedToDiscard { damage, count };
@@ -4247,6 +4273,18 @@ fn prepare_monster_intent_for_monster(
     if definition.content_id == REPULSOR_ID {
         return repulsor_intent(moves_executed, ascension);
     }
+    if definition.content_id == CULTIST_ID {
+        return cultist_intent(moves_executed, ascension);
+    }
+    if definition.content_id == JAW_WORM_ID {
+        return jaw_worm_intent(moves_executed, ascension);
+    }
+    if definition.content_id == HEXAGHOST_ID {
+        return hexaghost_intent(moves_executed, ascension);
+    }
+    if definition.content_id == THE_COLLECTOR_ID {
+        return collector_intent(moves_executed, ascension);
+    }
     if definition.content_id == SLIME_BOSS_ID {
         return slime_boss_intent(moves_executed, ascension);
     }
@@ -4282,13 +4320,8 @@ fn prepare_monster_intent_for(
                 AWAKENED_ONE_DARK_ECHO_DAMAGE
             },
         },
-        CULTIST_ID if moves_executed == 0 => MonsterIntent::Ritual {
-            amount: definition.ritual_amount,
-        },
-        CULTIST_ID => MonsterIntent::Attack {
-            damage: definition.attack_damage,
-        },
-        JAW_WORM_ID => jaw_worm_intent(moves_executed),
+        CULTIST_ID => cultist_intent(moves_executed, 0),
+        JAW_WORM_ID => jaw_worm_intent(moves_executed, 0),
         GREMLIN_NOB_ID => gremlin_nob_intent(moves_executed, 0),
         RED_LOUSE_ID => red_louse_intent(moves_executed, rolled_attack_damage),
         GREEN_LOUSE_ID => green_louse_intent(moves_executed, rolled_attack_damage),
@@ -4308,7 +4341,7 @@ fn prepare_monster_intent_for(
         TASKMASTER_ID => taskmaster_intent(),
         GREMLIN_LEADER_ID => gremlin_leader_intent(moves_executed, 0),
         BRONZE_AUTOMATON_ID => bronze_automaton_intent(moves_executed, 0),
-        THE_COLLECTOR_ID => collector_intent(moves_executed),
+        THE_COLLECTOR_ID => collector_intent(moves_executed, 0),
         TORCH_HEAD_ID => MonsterIntent::Attack {
             damage: TORCH_HEAD_ATTACK_DAMAGE,
         },
@@ -4332,7 +4365,7 @@ fn prepare_monster_intent_for(
         SPHERIC_GUARDIAN_ID => {
             target_spheric_guardian_next_intent_from_roll(moves_executed, &[], 0)
         }
-        HEXAGHOST_ID => hexaghost_intent(moves_executed),
+        HEXAGHOST_ID => hexaghost_intent(moves_executed, 0),
         SLIME_BOSS_ID => slime_boss_intent(moves_executed, 0),
         FIXED_SIMPLE_MONSTER_ID => MonsterIntent::Attack {
             damage: definition.attack_damage,
@@ -4374,12 +4407,191 @@ fn green_louse_intent(moves_executed: u32, rolled_attack_damage: Option<i32>) ->
     }
 }
 
+#[must_use]
+fn cultist_intent(moves_executed: u32, ascension: u8) -> MonsterIntent {
+    if moves_executed == 0 {
+        MonsterIntent::Ritual {
+            amount: if ascension >= 17 {
+                5
+            } else if ascension >= 2 {
+                4
+            } else {
+                3
+            },
+        }
+    } else {
+        MonsterIntent::Attack {
+            damage: CULTIST_A0.attack_damage,
+        }
+    }
+}
+
+#[must_use]
+fn guardian_mode_shift_start(ascension: u8) -> i32 {
+    if ascension >= 19 {
+        GUARDIAN_A19_MODE_SHIFT_START
+    } else if ascension >= 9 {
+        GUARDIAN_A9_MODE_SHIFT_START
+    } else {
+        GUARDIAN_MODE_SHIFT_START
+    }
+}
+
+#[must_use]
+fn guardian_sharp_hide(ascension: u8) -> i32 {
+    if ascension >= 19 {
+        GUARDIAN_A19_DEFENSIVE_SPIKES
+    } else {
+        GUARDIAN_DEFENSIVE_SPIKES
+    }
+}
+
+#[must_use]
+fn champ_defensive_metallicize(ascension: u8) -> i32 {
+    if ascension >= 19 {
+        CHAMP_A19_DEFENSIVE_METALLICIZE
+    } else if ascension >= 9 {
+        CHAMP_A9_DEFENSIVE_METALLICIZE
+    } else {
+        CHAMP_DEFENSIVE_METALLICIZE
+    }
+}
+
+#[must_use]
+fn champ_defensive_block(ascension: u8) -> i32 {
+    if ascension >= 19 {
+        CHAMP_A19_DEFENSIVE_BLOCK
+    } else if ascension >= 9 {
+        CHAMP_A9_DEFENSIVE_BLOCK
+    } else {
+        CHAMP_DEFENSIVE_BLOCK
+    }
+}
+
+#[must_use]
+fn collector_strength(ascension: u8) -> i32 {
+    if ascension >= 19 {
+        THE_COLLECTOR_A19_STRENGTH
+    } else if ascension >= 4 {
+        THE_COLLECTOR_A4_STRENGTH
+    } else {
+        THE_COLLECTOR_STRENGTH
+    }
+}
+
+#[must_use]
+fn collector_block(ascension: u8) -> i32 {
+    if ascension >= 19 {
+        THE_COLLECTOR_A19_BLOCK
+    } else if ascension >= 9 {
+        THE_COLLECTOR_A9_BLOCK
+    } else {
+        THE_COLLECTOR_BLOCK
+    }
+}
+
+#[must_use]
+fn collector_debuff(ascension: u8) -> i32 {
+    if ascension >= 19 {
+        THE_COLLECTOR_A19_DEBUFF
+    } else {
+        THE_COLLECTOR_DEBUFF
+    }
+}
+
+#[must_use]
+fn spike_slime_m_spit_damage(ascension: u8) -> i32 {
+    if ascension >= 2 {
+        10
+    } else {
+        SPIKE_SLIME_M_SPIT_DAMAGE
+    }
+}
+
+#[must_use]
+fn spike_slime_l_spit_damage(ascension: u8) -> i32 {
+    if ascension >= 2 {
+        18
+    } else {
+        SPIKE_SLIME_L_SPIT_DAMAGE
+    }
+}
+
+#[must_use]
+pub fn target_bandit_leader_next_intent(
+    moves_executed: u32,
+    move_history: &[u8],
+    ascension: u8,
+) -> MonsterIntent {
+    if moves_executed == 0 {
+        return MonsterIntent::Stun;
+    }
+    let slash_damage = asc_damage(
+        ascension,
+        BANDIT_LEADER_SLASH_DAMAGE,
+        BANDIT_LEADER_A2_SLASH_DAMAGE,
+        2,
+    );
+    let agonize_damage = asc_damage(
+        ascension,
+        BANDIT_LEADER_AGONIZE_DAMAGE,
+        BANDIT_LEADER_A2_AGONIZE_DAMAGE,
+        2,
+    );
+    let weak = if ascension >= 17 {
+        3
+    } else {
+        BANDIT_LEADER_WEAK
+    };
+    if last_move(move_history, 2) {
+        return MonsterIntent::AttackApplyPlayerWeak {
+            damage: agonize_damage,
+            weak,
+        };
+    }
+    if last_move(move_history, 1) {
+        if ascension >= 17 && !last_two_moves(move_history, 1) {
+            return MonsterIntent::Attack {
+                damage: slash_damage,
+            };
+        }
+        return MonsterIntent::AttackApplyPlayerWeak {
+            damage: agonize_damage,
+            weak,
+        };
+    }
+    MonsterIntent::Attack {
+        damage: slash_damage,
+    }
+}
+
 pub fn target_louse_next_intent_from_roll(
     move_history: &[u8],
     roll: i32,
     attack_damage: i32,
     non_attack_intent: MonsterIntent,
 ) -> MonsterIntent {
+    target_louse_next_intent_from_roll_for_ascension(
+        move_history,
+        roll,
+        attack_damage,
+        non_attack_intent,
+        0,
+    )
+}
+
+pub fn target_louse_next_intent_from_roll_for_ascension(
+    move_history: &[u8],
+    roll: i32,
+    attack_damage: i32,
+    non_attack_intent: MonsterIntent,
+    ascension: u8,
+) -> MonsterIntent {
+    if ascension >= 17 && roll < 25 && last_move(move_history, LOUSE_NON_ATTACK_MOVE) {
+        return MonsterIntent::Attack {
+            damage: attack_damage,
+        };
+    }
     if last_two_moves(move_history, LOUSE_NON_ATTACK_MOVE) {
         return MonsterIntent::Attack {
             damage: attack_damage,
@@ -5206,10 +5418,14 @@ pub fn target_champ_next_intent_from_roll(
             vulnerable: 2,
         };
     }
-    if !last_move(move_history, 2) && champ_defensive_stance_count(move_history) < 2 && roll <= 15 {
+    let defensive_roll_limit = if ascension >= 19 { 30 } else { 15 };
+    if !last_move(move_history, 2)
+        && champ_defensive_stance_count(move_history) < 2
+        && roll <= defensive_roll_limit
+    {
         return MonsterIntent::StrengthAndBlock {
-            strength: CHAMP_DEFENSIVE_METALLICIZE,
-            block: CHAMP_DEFENSIVE_BLOCK,
+            strength: champ_defensive_metallicize(ascension),
+            block: champ_defensive_block(ascension),
         };
     }
     if !last_move(move_history, 5) && !last_move(move_history, 2) && roll <= 30 {
@@ -7282,7 +7498,7 @@ fn source_backed_complex_monster_intent(
             }
         }
         BANDIT_POINTY_ID => MonsterIntent::AttackMultiple {
-            damage: BANDIT_POINTY_DAMAGE,
+            damage: asc_damage(ascension, BANDIT_POINTY_DAMAGE, BANDIT_POINTY_A2_DAMAGE, 2),
             hits: BANDIT_POINTY_HITS,
         },
         BANDIT_LEADER_ID => {
@@ -7323,8 +7539,8 @@ fn source_backed_complex_monster_intent(
                 ),
             },
             1 => MonsterIntent::StrengthAndBlock {
-                strength: CHAMP_DEFENSIVE_METALLICIZE,
-                block: CHAMP_DEFENSIVE_BLOCK,
+                strength: champ_defensive_metallicize(ascension),
+                block: champ_defensive_block(ascension),
             },
             2 => MonsterIntent::AttackMultiple {
                 damage: CHAMP_EXECUTE_DAMAGE,
@@ -7339,7 +7555,9 @@ fn source_backed_complex_monster_intent(
                 ),
                 vulnerable: 2,
             },
-            4 => MonsterIntent::StrengthSelf { amount: 3 },
+            4 => MonsterIntent::StrengthSelf {
+                amount: champ_strength_amount(ascension),
+            },
             _ => MonsterIntent::ApplyPlayerWeak { amount: 2 },
         },
         THE_COLLECTOR_ID => match moves_executed % 4 {
@@ -7353,10 +7571,14 @@ fn source_backed_complex_monster_intent(
                 ),
             },
             2 => MonsterIntent::StrengthAndBlock {
-                strength: 3,
-                block: COLLECTOR_BUFF_BLOCK,
+                strength: collector_strength(ascension),
+                block: collector_block(ascension),
             },
-            _ => MonsterIntent::ApplyPlayerFrailAndWeak { frail: 3, weak: 3 },
+            _ => MonsterIntent::ApplyPlayerFrailWeakVulnerable {
+                frail: collector_debuff(ascension),
+                weak: collector_debuff(ascension),
+                vulnerable: collector_debuff(ascension),
+            },
         },
         TORCH_HEAD_ID => MonsterIntent::Attack {
             damage: TORCH_HEAD_TACKLE_DAMAGE,
@@ -7550,18 +7772,26 @@ fn bronze_automaton_intent(moves_executed: u32, ascension: u8) -> MonsterIntent 
 }
 
 #[must_use]
-fn collector_intent(moves_executed: u32) -> MonsterIntent {
+fn collector_intent(moves_executed: u32, ascension: u8) -> MonsterIntent {
+    let debuff = collector_debuff(ascension);
     match moves_executed {
         0 => MonsterIntent::SummonGremlins { count: 2 },
         1 => MonsterIntent::StrengthAndBlock {
-            strength: THE_COLLECTOR_STRENGTH,
-            block: THE_COLLECTOR_BLOCK,
+            strength: collector_strength(ascension),
+            block: collector_block(ascension),
         },
-        2 => MonsterIntent::Attack { damage: 18 },
+        2 => MonsterIntent::Attack {
+            damage: asc_damage(
+                ascension,
+                COLLECTOR_FIREBALL_DAMAGE,
+                COLLECTOR_A4_FIREBALL_DAMAGE,
+                4,
+            ),
+        },
         _ => MonsterIntent::ApplyPlayerFrailWeakVulnerable {
-            frail: 3,
-            weak: 3,
-            vulnerable: 3,
+            frail: debuff,
+            weak: debuff,
+            vulnerable: debuff,
         },
     }
 }
@@ -7572,26 +7802,43 @@ pub fn target_collector_next_intent_from_roll(
     roll: i32,
     minion_dead: bool,
 ) -> MonsterIntent {
+    target_collector_next_intent_from_roll_for_ascension(move_history, roll, minion_dead, 0)
+}
+
+#[must_use]
+pub fn target_collector_next_intent_from_roll_for_ascension(
+    move_history: &[u8],
+    roll: i32,
+    minion_dead: bool,
+    ascension: u8,
+) -> MonsterIntent {
+    let debuff = collector_debuff(ascension);
+    let fireball = asc_damage(
+        ascension,
+        COLLECTOR_FIREBALL_DAMAGE,
+        COLLECTOR_A4_FIREBALL_DAMAGE,
+        4,
+    );
     if move_history.len() >= 3 && !move_history.contains(&4) {
         return MonsterIntent::ApplyPlayerFrailWeakVulnerable {
-            frail: 3,
-            weak: 3,
-            vulnerable: 3,
+            frail: debuff,
+            weak: debuff,
+            vulnerable: debuff,
         };
     }
     if roll <= 25 && minion_dead && !last_move(move_history, 5) {
         return MonsterIntent::SummonCollectorTorchHeads { count: 2 };
     }
     if roll <= 70 && !last_two_moves(move_history, 2) {
-        return MonsterIntent::Attack { damage: 18 };
+        return MonsterIntent::Attack { damage: fireball };
     }
     if !last_move(move_history, 3) {
         return MonsterIntent::StrengthAndBlock {
-            strength: THE_COLLECTOR_STRENGTH,
-            block: THE_COLLECTOR_BLOCK,
+            strength: collector_strength(ascension),
+            block: collector_block(ascension),
         };
     }
-    MonsterIntent::Attack { damage: 18 }
+    MonsterIntent::Attack { damage: fireball }
 }
 
 #[must_use]
@@ -8940,20 +9187,41 @@ fn acid_slime_intent(moves_executed: u32) -> MonsterIntent {
 
 #[must_use]
 pub fn target_acid_slime_entry_intent_from_roll(hp: i32, roll: i32) -> MonsterIntent {
+    target_acid_slime_entry_intent_from_roll_for_ascension(hp, roll, 0)
+}
+
+#[must_use]
+pub fn target_acid_slime_entry_intent_from_roll_for_ascension(
+    hp: i32,
+    roll: i32,
+    ascension: u8,
+) -> MonsterIntent {
     if hp <= ACID_SLIME_S_A7_HP_RANGE.max {
         return MonsterIntent::Attack {
-            damage: ACID_SLIME_S_TACKLE_DAMAGE,
+            damage: if ascension >= 2 {
+                4
+            } else {
+                ACID_SLIME_S_TACKLE_DAMAGE
+            },
         };
     }
 
     if roll < 30 {
         MonsterIntent::AttackAddSlimedToDiscard {
-            damage: ACID_SLIME_ATTACK_DAMAGE,
+            damage: if ascension >= 2 {
+                8
+            } else {
+                ACID_SLIME_ATTACK_DAMAGE
+            },
             count: 1,
         }
     } else if roll < 70 {
         MonsterIntent::Attack {
-            damage: ACID_SLIME_M_NORMAL_TACKLE_DAMAGE,
+            damage: if ascension >= 2 {
+                12
+            } else {
+                ACID_SLIME_M_NORMAL_TACKLE_DAMAGE
+            },
         }
     } else {
         MonsterIntent::ApplyPlayerWeak {
@@ -9114,23 +9382,36 @@ pub fn target_medium_acid_slime_next_intent_from_roll(
 
 #[must_use]
 pub fn target_spike_slime_entry_intent_from_roll(hp: i32, roll: i32) -> MonsterIntent {
+    target_spike_slime_entry_intent_from_roll_for_ascension(hp, roll, 0)
+}
+
+#[must_use]
+pub fn target_spike_slime_entry_intent_from_roll_for_ascension(
+    hp: i32,
+    roll: i32,
+    ascension: u8,
+) -> MonsterIntent {
     if hp <= SPIKE_SLIME_S_A7_HP_RANGE.max {
         return MonsterIntent::Attack {
-            damage: SPIKE_SLIME_S_SPIT_DAMAGE,
+            damage: if ascension >= 2 {
+                6
+            } else {
+                SPIKE_SLIME_S_SPIT_DAMAGE
+            },
         };
     }
 
     if roll >= 30 {
         return MonsterIntent::ApplyPlayerFrailAndWeak {
-            frail: spike_slime_frail_amount(hp, 0),
+            frail: spike_slime_frail_amount(hp, ascension),
             weak: 0,
         };
     }
 
     let damage = if hp > SPIKE_SLIME_M_A7_HP_RANGE.max {
-        SPIKE_SLIME_L_SPIT_DAMAGE
+        spike_slime_l_spit_damage(ascension)
     } else {
-        SPIKE_SLIME_M_SPIT_DAMAGE
+        spike_slime_m_spit_damage(ascension)
     };
     MonsterIntent::AttackAddSlimedToDiscard {
         damage,
@@ -9165,9 +9446,9 @@ pub(crate) fn target_medium_or_large_spike_slime_next_intent_from_roll_with_prof
     ascension: u8,
 ) -> MonsterIntent {
     let damage = if large {
-        SPIKE_SLIME_L_SPIT_DAMAGE
+        spike_slime_l_spit_damage(ascension)
     } else {
-        SPIKE_SLIME_M_SPIT_DAMAGE
+        spike_slime_m_spit_damage(ascension)
     };
     let count = if large { 2 } else { 1 };
     let attack = MonsterIntent::AttackAddSlimedToDiscard { damage, count };
@@ -9244,10 +9525,19 @@ fn sentry_attack_damage(ascension: u8) -> i32 {
 }
 
 #[must_use]
+fn sentry_dazed_count(ascension: u8) -> i32 {
+    if ascension >= 18 {
+        SENTRY_A18_BEAM_DAZED
+    } else {
+        SENTRY_BEAM_DAZED
+    }
+}
+
+#[must_use]
 fn sentry_intent(moves_executed: u32, ascension: u8) -> MonsterIntent {
     match moves_executed % 2 {
         0 => MonsterIntent::AddDazedToDiscard {
-            count: SENTRY_BEAM_DAZED,
+            count: sentry_dazed_count(ascension),
         },
         _ => MonsterIntent::Attack {
             damage: sentry_attack_damage(ascension),
@@ -9264,7 +9554,7 @@ pub fn target_sentry_next_intent(
     if move_history.is_empty() {
         return if monster_index.is_multiple_of(2) {
             MonsterIntent::AddDazedToDiscard {
-                count: SENTRY_BEAM_DAZED,
+                count: sentry_dazed_count(ascension),
             }
         } else {
             MonsterIntent::Attack {
@@ -9274,7 +9564,7 @@ pub fn target_sentry_next_intent(
     }
     if last_move(move_history, 4) {
         MonsterIntent::AddDazedToDiscard {
-            count: SENTRY_BEAM_DAZED,
+            count: sentry_dazed_count(ascension),
         }
     } else {
         MonsterIntent::Attack {
@@ -9338,7 +9628,7 @@ fn guardian_intent(
             GUARDIAN_DEFENSIVE_SEQUENCE_TURNS.saturating_sub(defensive_turns_remaining);
         match turn_in_sequence {
             0 => MonsterIntent::GuardianCloseUp {
-                sharp_hide: GUARDIAN_DEFENSIVE_SPIKES,
+                sharp_hide: guardian_sharp_hide(ascension),
             },
             1 => MonsterIntent::Attack {
                 damage: guardian_roll_attack_damage(ascension),
@@ -9389,6 +9679,11 @@ fn guardian_roll_attack_damage(ascension: u8) -> i32 {
 
 /// Enters Guardian defensive mode when Mode Shift reaches zero.
 pub fn enter_guardian_defensive_mode(monster: &mut MonsterState) {
+    enter_guardian_defensive_mode_for_ascension(monster, 0);
+}
+
+/// Enters Guardian defensive mode using the combat's ascension level.
+pub fn enter_guardian_defensive_mode_for_ascension(monster: &mut MonsterState, ascension: u8) {
     if monster.content_id != GUARDIAN_ID || monster.in_defensive_mode {
         return;
     }
@@ -9396,7 +9691,7 @@ pub fn enter_guardian_defensive_mode(monster: &mut MonsterState) {
     monster.defensive_turns_remaining = GUARDIAN_DEFENSIVE_SEQUENCE_TURNS;
     monster.block += GUARDIAN_DEFENSIVE_BLOCK;
     if monster.mode_shift_threshold <= 0 {
-        monster.mode_shift_threshold = GUARDIAN_MODE_SHIFT_START;
+        monster.mode_shift_threshold = guardian_mode_shift_start(ascension);
     }
     monster.mode_shift_threshold += GUARDIAN_MODE_SHIFT_INCREASE;
     monster.mode_shift = 0;
@@ -9404,11 +9699,11 @@ pub fn enter_guardian_defensive_mode(monster: &mut MonsterState) {
         true,
         monster.defensive_turns_remaining,
         monster.moves_executed,
-        0,
+        ascension,
     );
 }
 
-fn exit_guardian_defensive_mode(monster: &mut MonsterState) {
+fn exit_guardian_defensive_mode(monster: &mut MonsterState, ascension: u8) {
     if monster.content_id != GUARDIAN_ID || !monster.in_defensive_mode {
         return;
     }
@@ -9417,7 +9712,7 @@ fn exit_guardian_defensive_mode(monster: &mut MonsterState) {
     monster.powers.spikes = 0;
     monster.mode_shift = monster.mode_shift_threshold;
     monster.moves_executed = 2;
-    monster.intent = guardian_intent(false, 0, monster.moves_executed, 0);
+    monster.intent = guardian_intent(false, 0, monster.moves_executed, ascension);
 }
 
 /// Decrements Mode Shift when the Guardian loses HP outside defensive mode.
@@ -9462,7 +9757,14 @@ pub fn guardian_accumulate_hp_damage(monster: &mut MonsterState, hp_damage: i32)
 /// keeping the boundary at the monster-reaction layer lets later source-backed
 /// reactions join without changing copied-card ordering.
 pub fn resolve_deferred_monster_reactions(monsters: &mut [MonsterState]) {
-    resolve_guardian_mode_shift_reaction(monsters);
+    resolve_guardian_mode_shift_reaction(monsters, 0);
+}
+
+pub fn resolve_deferred_monster_reactions_for_ascension(
+    monsters: &mut [MonsterState],
+    ascension: u8,
+) {
+    resolve_guardian_mode_shift_reaction(monsters, ascension);
 }
 
 /// Resolves Guardian Mode Shift after the target action-manager boundary.
@@ -9474,10 +9776,17 @@ pub fn resolve_deferred_monster_reactions(monsters: &mut [MonsterState]) {
 /// defensive block here after [`crate::combat::turn`]'s pre-monster clear
 /// reproduces that ordering.
 pub fn resolve_deferred_guardian_mode_shifts(monsters: &mut [MonsterState]) {
-    resolve_guardian_mode_shift_reaction(monsters);
+    resolve_guardian_mode_shift_reaction(monsters, 0);
 }
 
-fn resolve_guardian_mode_shift_reaction(monsters: &mut [MonsterState]) {
+pub fn resolve_deferred_guardian_mode_shifts_for_ascension(
+    monsters: &mut [MonsterState],
+    ascension: u8,
+) {
+    resolve_guardian_mode_shift_reaction(monsters, ascension);
+}
+
+fn resolve_guardian_mode_shift_reaction(monsters: &mut [MonsterState], ascension: u8) {
     for monster in monsters {
         if monster.content_id != GUARDIAN_ID
             || !monster.alive
@@ -9486,7 +9795,7 @@ fn resolve_guardian_mode_shift_reaction(monsters: &mut [MonsterState]) {
         {
             continue;
         }
-        enter_guardian_defensive_mode(monster);
+        enter_guardian_defensive_mode_for_ascension(monster, ascension);
     }
 }
 
@@ -9522,7 +9831,7 @@ fn slime_can_split_at_current_hp(monster: &MonsterState) -> bool {
     large && monster.hp <= monster.max_hp / 2
 }
 
-fn finish_guardian_defensive_turn(monster: &mut MonsterState) {
+fn finish_guardian_defensive_turn(monster: &mut MonsterState, ascension: u8) {
     if monster.content_id != GUARDIAN_ID || !monster.in_defensive_mode {
         return;
     }
@@ -9530,13 +9839,13 @@ fn finish_guardian_defensive_turn(monster: &mut MonsterState) {
         monster.defensive_turns_remaining -= 1;
     }
     if monster.defensive_turns_remaining == 0 {
-        exit_guardian_defensive_mode(monster);
+        exit_guardian_defensive_mode(monster, ascension);
     } else {
         monster.intent = guardian_intent(
             true,
             monster.defensive_turns_remaining,
             monster.moves_executed,
-            0,
+            ascension,
         );
     }
 }
@@ -9553,13 +9862,37 @@ fn slime_boss_intent(moves_executed: u32, ascension: u8) -> MonsterIntent {
         },
         1 => MonsterIntent::Stun,
         _ => MonsterIntent::Attack {
-            damage: SLIME_BOSS_SLAM_DAMAGE,
+            damage: if ascension >= 4 {
+                SLIME_BOSS_A4_SLAM_DAMAGE
+            } else {
+                SLIME_BOSS_SLAM_DAMAGE
+            },
         },
     }
 }
 
 #[must_use]
-fn hexaghost_intent(moves_executed: u32) -> MonsterIntent {
+fn hexaghost_intent(moves_executed: u32, ascension: u8) -> MonsterIntent {
+    let sear_burns = if ascension >= 19 {
+        HEXAGHOST_A19_SEAR_BURNS
+    } else {
+        HEXAGHOST_SEAR_BURNS
+    };
+    let tackle_damage = if ascension >= 4 {
+        HEXAGHOST_A4_TACKLE_DAMAGE
+    } else {
+        HEXAGHOST_TACKLE_DAMAGE
+    };
+    let strengthen_strength = if ascension >= 19 {
+        HEXAGHOST_A19_STRENGTHEN_STRENGTH
+    } else {
+        HEXAGHOST_STRENGTHEN_STRENGTH
+    };
+    let inferno_damage = if ascension >= 4 {
+        HEXAGHOST_A4_INFERNO_DAMAGE
+    } else {
+        HEXAGHOST_INFERNO_DAMAGE
+    };
     match moves_executed {
         0 => MonsterIntent::Stun,
         1 => MonsterIntent::AttackMultiple {
@@ -9568,19 +9901,19 @@ fn hexaghost_intent(moves_executed: u32) -> MonsterIntent {
         },
         _ => match (moves_executed - 2) % 7 {
             0 | 2 | 5 => MonsterIntent::AddBurnToDiscard {
-                count: HEXAGHOST_SEAR_BURNS,
+                count: sear_burns,
                 damage: HEXAGHOST_DIVIDER_DAMAGE,
             },
             1 | 4 => MonsterIntent::AttackMultiple {
-                damage: HEXAGHOST_TACKLE_DAMAGE,
+                damage: tackle_damage,
                 hits: HEXAGHOST_TACKLE_HITS,
             },
             3 => MonsterIntent::StrengthAndBlock {
-                strength: HEXAGHOST_STRENGTHEN_STRENGTH,
+                strength: strengthen_strength,
                 block: HEXAGHOST_STRENGTHEN_BLOCK,
             },
             _ => MonsterIntent::AttackMultipleUpgradeBurns {
-                damage: HEXAGHOST_INFERNO_DAMAGE,
+                damage: inferno_damage,
                 hits: 6,
                 count: HEXAGHOST_INFERNO_BURNS,
             },
@@ -9666,7 +9999,7 @@ pub fn check_slime_boss_split(state: &mut crate::CombatState, monster_id: Monste
     if boss.content_id != SLIME_BOSS_ID
         || !boss.alive
         || boss.split_triggered
-        || boss.hp > SLIME_BOSS_SPLIT_HP_THRESHOLD
+        || boss.hp > boss.max_hp / 2
     {
         return;
     }
@@ -9754,7 +10087,7 @@ pub fn target_gremlin_nob_next_intent_from_roll(
 
 #[must_use]
 pub fn gremlin_nob_enrage(ascension: u8) -> i32 {
-    if ascension >= 17 {
+    if ascension >= 18 {
         GREMLIN_NOB_A17_ENRAGE
     } else {
         GREMLIN_NOB_A0_ENRAGE
@@ -9763,19 +10096,11 @@ pub fn gremlin_nob_enrage(ascension: u8) -> i32 {
 
 /// Deterministic Jaw Worm move cycle: Chomp ? Thrash ? Bellow, keyed on `moves_executed`.
 #[must_use]
-fn jaw_worm_intent(moves_executed: u32) -> MonsterIntent {
+fn jaw_worm_intent(moves_executed: u32, ascension: u8) -> MonsterIntent {
     match moves_executed % 3 {
-        0 => MonsterIntent::Attack {
-            damage: JAW_WORM_CHOMP_DAMAGE,
-        },
-        1 => MonsterIntent::AttackAndBlock {
-            damage: JAW_WORM_THRASH_DAMAGE,
-            block: JAW_WORM_THRASH_BLOCK,
-        },
-        _ => MonsterIntent::StrengthAndBlock {
-            strength: JAW_WORM_BELLOW_STRENGTH,
-            block: JAW_WORM_BELLOW_BLOCK,
-        },
+        0 => jaw_worm_chomp_intent(ascension),
+        1 => jaw_worm_thrash_intent(),
+        _ => jaw_worm_bellow_intent(ascension),
     }
 }
 
@@ -9785,42 +10110,56 @@ pub fn target_jaw_worm_next_intent_from_roll(
     roll: i32,
     rng: &mut StsRng,
 ) -> MonsterIntent {
+    target_jaw_worm_next_intent_from_roll_for_ascension(move_history, roll, rng, 0)
+}
+
+#[must_use]
+pub fn target_jaw_worm_next_intent_from_roll_for_ascension(
+    move_history: &[u8],
+    roll: i32,
+    rng: &mut StsRng,
+    ascension: u8,
+) -> MonsterIntent {
     if move_history.is_empty() {
-        return jaw_worm_chomp_intent();
+        return jaw_worm_chomp_intent(ascension);
     }
     if roll < 25 {
         if last_move(move_history, 1) {
             return if rng.random_float() < 0.5625 {
-                jaw_worm_bellow_intent()
+                jaw_worm_bellow_intent(ascension)
             } else {
                 jaw_worm_thrash_intent()
             };
         }
-        return jaw_worm_chomp_intent();
+        return jaw_worm_chomp_intent(ascension);
     }
     if roll < 55 {
         if last_two_moves(move_history, 3) {
             return if rng.random_float() < 0.357 {
-                jaw_worm_chomp_intent()
+                jaw_worm_chomp_intent(ascension)
             } else {
-                jaw_worm_bellow_intent()
+                jaw_worm_bellow_intent(ascension)
             };
         }
         return jaw_worm_thrash_intent();
     }
     if last_move(move_history, 2) {
         return if rng.random_float() < 0.416 {
-            jaw_worm_chomp_intent()
+            jaw_worm_chomp_intent(ascension)
         } else {
             jaw_worm_thrash_intent()
         };
     }
-    jaw_worm_bellow_intent()
+    jaw_worm_bellow_intent(ascension)
 }
 
-fn jaw_worm_chomp_intent() -> MonsterIntent {
+fn jaw_worm_chomp_intent(ascension: u8) -> MonsterIntent {
     MonsterIntent::Attack {
-        damage: JAW_WORM_CHOMP_DAMAGE,
+        damage: if ascension >= 2 {
+            JAW_WORM_A2_CHOMP_DAMAGE
+        } else {
+            JAW_WORM_CHOMP_DAMAGE
+        },
     }
 }
 
@@ -9831,10 +10170,20 @@ fn jaw_worm_thrash_intent() -> MonsterIntent {
     }
 }
 
-fn jaw_worm_bellow_intent() -> MonsterIntent {
+fn jaw_worm_bellow_intent(ascension: u8) -> MonsterIntent {
     MonsterIntent::StrengthAndBlock {
-        strength: JAW_WORM_BELLOW_STRENGTH,
-        block: JAW_WORM_BELLOW_BLOCK,
+        strength: if ascension >= 17 {
+            JAW_WORM_A17_BELLOW_STRENGTH
+        } else if ascension >= 2 {
+            JAW_WORM_A2_BELLOW_STRENGTH
+        } else {
+            JAW_WORM_BELLOW_STRENGTH
+        },
+        block: if ascension >= 17 {
+            JAW_WORM_A17_BELLOW_BLOCK
+        } else {
+            JAW_WORM_BELLOW_BLOCK
+        },
     }
 }
 
@@ -9851,7 +10200,7 @@ pub fn target_large_acid_slime_next_intent_from_roll(
         ACID_SLIME_L_WOUND_TACKLE_DAMAGE
     };
     let attack_damage = if ascension >= 2 { 18 } else { 16 };
-    let weak = if ascension >= 17 { 3 } else { 2 };
+    let weak = 2;
 
     if ascension >= 17 {
         if roll < 40 {
@@ -10193,8 +10542,9 @@ pub(crate) fn apply_queued_post_attack_player_debuffs(
             }
         }
         MonsterIntent::AttackApplyPlayerFrailAndWeak { frail, weak, .. } => {
-            apply_player_frail_from_monster(player, relics, frail)?;
+            // GremlinFat.takeTurn queues WeakPower before FrailPower.
             apply_player_weak_from_monster(player, relics, weak)?;
+            apply_player_frail_from_monster(player, relics, frail)?;
         }
         MonsterIntent::AttackApplyPlayerFrail { frail, .. } => {
             apply_player_frail_from_monster(player, relics, frail)?;
@@ -10610,6 +10960,7 @@ fn apply_monster_intent_with_card_rng_inner(
                 hits,
                 hit_damage,
                 player_before,
+                ascension,
             );
             set_effective_multi_hit_intent(
                 monster,
@@ -10634,6 +10985,7 @@ fn apply_monster_intent_with_card_rng_inner(
                 hits,
                 hit_damage,
                 player_before,
+                ascension,
             );
             set_effective_multi_hit_intent(
                 monster,
@@ -10657,6 +11009,7 @@ fn apply_monster_intent_with_card_rng_inner(
                 hits,
                 hit_damage,
                 player_before,
+                ascension,
             );
             set_effective_multi_hit_intent(
                 monster,
@@ -10685,6 +11038,7 @@ fn apply_monster_intent_with_card_rng_inner(
                 hits,
                 hit_damage,
                 player_before,
+                ascension,
             );
             set_effective_multi_hit_intent(
                 monster,
@@ -10745,7 +11099,7 @@ fn apply_monster_intent_with_card_rng_inner(
         && monster.in_defensive_mode
         && guardian_was_in_defensive_mode
     {
-        finish_guardian_defensive_turn(monster);
+        finish_guardian_defensive_turn(monster, ascension);
     }
     if !lagavulin_sleep_or_stun(monster.content_id, monster.intent) {
         monster.moves_executed = monster
@@ -10798,6 +11152,7 @@ fn apply_multi_hit_thorns(
     hits: i32,
     hit_damage: i32,
     player_before: &crate::PlayerState,
+    ascension: u8,
 ) -> i32 {
     let hit_count = hits.max(1);
     if persistent_thorns <= 0 && temporary_thorns <= 0 {
@@ -10845,7 +11200,7 @@ fn apply_multi_hit_thorns(
         && !monster.in_defensive_mode
         && monster.mode_shift <= 0
     {
-        enter_guardian_defensive_mode(monster);
+        enter_guardian_defensive_mode_for_ascension(monster, ascension);
     }
     effective_hits
 }
@@ -12288,7 +12643,7 @@ mod tests {
                 16,
             ),
             MonsterIntent::AttackAddSlimedToDiscard {
-                damage: SPIKE_SLIME_M_SPIT_DAMAGE,
+                damage: spike_slime_m_spit_damage(16),
                 count: 1
             }
         );
@@ -12300,7 +12655,7 @@ mod tests {
                 17,
             ),
             MonsterIntent::AttackAddSlimedToDiscard {
-                damage: SPIKE_SLIME_L_SPIT_DAMAGE,
+                damage: spike_slime_l_spit_damage(17),
                 count: 2
             }
         );
@@ -14078,6 +14433,255 @@ mod tests {
         assert_eq!(
             source_monster.powers.spikes,
             SPIKER_A2_THORNS + SPIKER_A17_THORNS_BONUS + SPIKER_THORNS_BUFF
+        );
+    }
+
+    #[test]
+    fn act1_and_act2_monsters_match_a2_through_a19_bytecode() {
+        // Cultist Ritual: 3 (A0-1), 4 (A2-16), 5 (A17+).
+        assert_eq!(cultist_intent(0, 1), MonsterIntent::Ritual { amount: 3 });
+        assert_eq!(cultist_intent(0, 2), MonsterIntent::Ritual { amount: 4 });
+        assert_eq!(cultist_intent(0, 17), MonsterIntent::Ritual { amount: 5 });
+
+        // Jaw Worm: Chomp 11/12, Bellow +3/6 -> +4/6 -> +5/9.
+        assert_eq!(jaw_worm_intent(0, 1), MonsterIntent::Attack { damage: 11 });
+        assert_eq!(jaw_worm_intent(0, 2), MonsterIntent::Attack { damage: 12 });
+        assert_eq!(
+            jaw_worm_intent(2, 2),
+            MonsterIntent::StrengthAndBlock {
+                strength: 4,
+                block: 6,
+            }
+        );
+        assert_eq!(
+            jaw_worm_intent(2, 17),
+            MonsterIntent::StrengthAndBlock {
+                strength: 5,
+                block: 9,
+            }
+        );
+
+        // Louse: Curl Up 9..=12 on A17+; forbids consecutive non-attack when roll < 25.
+        assert_eq!(target_louse_curl_up_range(16), MonsterHpRange::new(4, 8));
+        assert_eq!(target_louse_curl_up_range(17), MonsterHpRange::new(9, 12));
+        let curl = MonsterIntent::StrengthAndBlock {
+            strength: LOUSE_CURL_STRENGTH,
+            block: 0,
+        };
+        assert_eq!(
+            target_louse_next_intent_from_roll_for_ascension(&[4], 10, 8, curl, 16),
+            curl
+        );
+        assert_eq!(
+            target_louse_next_intent_from_roll_for_ascension(&[4], 10, 8, curl, 17),
+            MonsterIntent::Attack { damage: 8 }
+        );
+
+        // Acid Slime (L) Lick stays Weak 2 at A17+; Acid Slime (M) entry uses A2 damage.
+        let mut rng = StsRng::new(1);
+        assert_eq!(
+            target_large_acid_slime_next_intent_from_roll(&[], 90, &mut rng, 17),
+            MonsterIntent::ApplyPlayerWeak { amount: 2 }
+        );
+        assert_eq!(
+            target_acid_slime_entry_intent_from_roll_for_ascension(30, 50, 2),
+            MonsterIntent::Attack { damage: 12 }
+        );
+        assert_eq!(
+            target_acid_slime_entry_intent_from_roll_for_ascension(30, 10, 2),
+            MonsterIntent::AttackAddSlimedToDiscard {
+                damage: 8,
+                count: 1,
+            }
+        );
+
+        // Spike Slime S/M/L A2+ damage and L A17+ Frail 3.
+        assert_eq!(
+            target_spike_slime_entry_intent_from_roll_for_ascension(12, 0, 2),
+            MonsterIntent::Attack { damage: 6 }
+        );
+        assert_eq!(
+            target_spike_slime_entry_intent_from_roll_for_ascension(30, 0, 2),
+            MonsterIntent::AttackAddSlimedToDiscard {
+                damage: 10,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            target_spike_slime_entry_intent_from_roll_for_ascension(70, 0, 2),
+            MonsterIntent::AttackAddSlimedToDiscard {
+                damage: 18,
+                count: 2,
+            }
+        );
+        assert_eq!(
+            target_spike_slime_entry_intent_from_roll_for_ascension(70, 50, 17),
+            MonsterIntent::ApplyPlayerFrailAndWeak { frail: 3, weak: 0 }
+        );
+
+        // Gremlin Fat applies Weak before Frail (Artifact order).
+        let state = crate::CombatState::initial_fixture();
+        let mut player = state.player.clone();
+        player.powers.artifact = 1;
+        apply_queued_post_attack_player_debuffs(
+            MonsterIntent::AttackApplyPlayerFrailAndWeak {
+                damage: 5,
+                frail: 1,
+                weak: 1,
+            },
+            &mut player,
+            &[],
+        )
+        .expect("debuffs apply");
+        assert_eq!(player.powers.artifact, 0);
+        assert_eq!(player.powers.weak, 0);
+        assert_eq!(player.powers.frail, 1);
+
+        // Gremlin Nob Enrage is 3 at A18+, 2 at A17.
+        assert_eq!(gremlin_nob_enrage(17), 2);
+        assert_eq!(gremlin_nob_enrage(18), 3);
+
+        // Sentry adds 3 Dazed on A18+, 2 on A17.
+        assert_eq!(
+            sentry_intent(0, 17),
+            MonsterIntent::AddDazedToDiscard { count: 2 }
+        );
+        assert_eq!(
+            sentry_intent(0, 18),
+            MonsterIntent::AddDazedToDiscard { count: 3 }
+        );
+
+        // Hexaghost A4/A19 values.
+        assert_eq!(
+            hexaghost_intent(2, 18),
+            MonsterIntent::AddBurnToDiscard {
+                count: 1,
+                damage: 6,
+            }
+        );
+        assert_eq!(
+            hexaghost_intent(2, 19),
+            MonsterIntent::AddBurnToDiscard {
+                count: 2,
+                damage: 6,
+            }
+        );
+        assert_eq!(
+            hexaghost_intent(3, 4),
+            MonsterIntent::AttackMultiple { damage: 6, hits: 2 }
+        );
+        assert_eq!(
+            hexaghost_intent(5, 19),
+            MonsterIntent::StrengthAndBlock {
+                strength: 3,
+                block: 12,
+            }
+        );
+        assert_eq!(
+            hexaghost_intent(8, 4),
+            MonsterIntent::AttackMultipleUpgradeBurns {
+                damage: 3,
+                hits: 6,
+                count: 3,
+            }
+        );
+
+        // Slime Boss A4 Slam 38 and A9 split at max_hp / 2 (75 for 150 HP).
+        assert_eq!(
+            slime_boss_intent(2, 3),
+            MonsterIntent::Attack { damage: 35 }
+        );
+        assert_eq!(
+            slime_boss_intent(2, 4),
+            MonsterIntent::Attack { damage: 38 }
+        );
+        let mut sb_state = crate::CombatState::initial_fixture();
+        sb_state.monsters = vec![monster_state_for_ascension(
+            &SLIME_BOSS_A0,
+            MonsterId::new(1),
+            9,
+        )];
+        sb_state.monsters[0].hp = 75;
+        check_slime_boss_split(&mut sb_state, MonsterId::new(1));
+        assert!(sb_state.monsters[0].split_triggered);
+
+        // Guardian A9/A19 Mode Shift 35/40 and A19 Sharp Hide 4.
+        let mut g = monster_state_for_ascension(&GUARDIAN_A0, MonsterId::new(1), 9);
+        assert_eq!(g.mode_shift, 35);
+        g = monster_state_for_ascension(&GUARDIAN_A0, MonsterId::new(1), 19);
+        assert_eq!(g.mode_shift, 40);
+        enter_guardian_defensive_mode_for_ascension(&mut g, 19);
+        assert_eq!(g.intent, MonsterIntent::GuardianCloseUp { sharp_hide: 4 });
+        finish_guardian_defensive_turn(&mut g, 19);
+        assert_eq!(g.intent, MonsterIntent::Attack { damage: 10 });
+
+        // Bandit Leader A17 repeats Slash before Agonize; Bandit Pointy deals 6x2 at A2+.
+        assert_eq!(
+            target_bandit_leader_next_intent(2, &[2, 1], 16),
+            MonsterIntent::AttackApplyPlayerWeak {
+                damage: 12,
+                weak: 2,
+            }
+        );
+        assert_eq!(
+            target_bandit_leader_next_intent(2, &[2, 1], 17),
+            MonsterIntent::Attack { damage: 17 }
+        );
+        assert_eq!(
+            target_bandit_leader_next_intent(3, &[2, 1, 1], 17),
+            MonsterIntent::AttackApplyPlayerWeak {
+                damage: 12,
+                weak: 3,
+            }
+        );
+        assert_eq!(
+            source_backed_complex_monster_intent(BANDIT_POINTY_ID, 0, 2),
+            Some(MonsterIntent::AttackMultiple { damage: 6, hits: 2 })
+        );
+
+        // Champ A9/A19 forge/block and A19 Defensive Stance roll <= 30.
+        assert_eq!(
+            target_champ_next_intent_from_roll(&[1], 25, 400, 440, 18),
+            MonsterIntent::StrengthSelf { amount: 3 }
+        );
+        assert_eq!(
+            target_champ_next_intent_from_roll(&[1], 25, 400, 440, 19),
+            MonsterIntent::StrengthAndBlock {
+                strength: 7,
+                block: 20,
+            }
+        );
+        assert_eq!(
+            target_champ_next_intent_from_roll(&[1], 10, 400, 440, 9),
+            MonsterIntent::StrengthAndBlock {
+                strength: 6,
+                block: 18,
+            }
+        );
+
+        // Collector A4/A9/A19 values.
+        assert_eq!(
+            collector_intent(1, 9),
+            MonsterIntent::StrengthAndBlock {
+                strength: 4,
+                block: 18,
+            }
+        );
+        assert_eq!(
+            collector_intent(1, 19),
+            MonsterIntent::StrengthAndBlock {
+                strength: 5,
+                block: 23,
+            }
+        );
+        assert_eq!(collector_intent(2, 4), MonsterIntent::Attack { damage: 21 });
+        assert_eq!(
+            collector_intent(3, 19),
+            MonsterIntent::ApplyPlayerFrailWeakVulnerable {
+                frail: 5,
+                weak: 5,
+                vulnerable: 5,
+            }
         );
     }
 }
