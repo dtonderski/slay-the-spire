@@ -31,22 +31,37 @@ insufficient.
 
 ### Process-global RNG
 
-Some gameplay calls use process-global `MathUtils.random`, whose position is not
-derivable from the run seed. The audited vanilla case is The Courier's colored
-replacement identity. Initial merchant stock and colorless replacement remain
-seeded. Capture any non-seeded gameplay draw as a typed call-time external input;
-never infer it from the observed result. See [replay](../README.md#replay).
+Some gameplay calls use process-global RNG whose position is not derivable from
+the run seed. Capture any non-seeded gameplay draw as a typed call-time external
+input; never infer it from the observed result. See [replay](../README.md#replay).
 
-The audited path is `ShopScreen.purchaseCard` ->
-`AbstractDungeon.getCardFromPool(rarity, purchased.type, false)` ->
-`CardGroup.getRandomCard(type, false)`. It sorts the type-filtered rarity pool,
-then calls `MathUtils.random(size - 1)`; `RandomXS128.nextLong(bound)` uses
-rejection sampling, not a biased raw modulo. Rarity still uses `cardRng` and
-`cardBlizzRandomizer` with ShopRoom's 9/37 thresholds; common Power falls back to
-uncommon. Colorless replacements use seeded card selection instead.
+1. **The Courier colored card replacement (`MathUtils.random`):** Initial
+   merchant stock and colorless replacement remain seeded. The audited path is
+   `ShopScreen.purchaseCard` ->
+   `AbstractDungeon.getCardFromPool(rarity, purchased.type, false)` ->
+   `CardGroup.getRandomCard(type, false)`. It sorts the type-filtered rarity
+   pool, then calls `MathUtils.random(size - 1)`; `RandomXS128.nextLong(bound)`
+   uses rejection sampling, not a biased raw modulo. Rarity still uses `cardRng`
+   and `cardBlizzRandomizer` with ShopRoom's 9/37 thresholds; common Power falls
+   back to uncommon. Colorless replacements use seeded card selection instead.
+2. **End-of-turn ethereal exhaust order (`Collections.shuffle`):**
+   `DiscardAtEndOfTurnAction.update()` moves `retain || selfRetain` cards to
+   `limbo`, clones the remaining hand (`c`), calls unseeded 1-arg
+   `Collections.shuffle(c)` (process-global `Collections.r`), and invokes
+   `e.triggerOnEndOfPlayerTurn()` in shuffled order. `AbstractCard` / `Clumsy`
+   `addToTop(ExhaustSpecificCardAction)` per ethereal, while `Entrench` and
+   `GhostlyArmor` override `triggerOnEndOfPlayerTurn()` to
+   `addToTop(ExhaustAllEtherealAction)` (which exhausts remaining ethereals in
+   reverse hand order). When two or more ethereal cards remain in the
+   non-retained hand, `CommunicationMod` captures the call-time permutation as
+   `{"kind": "discard_at_end_of_turn_shuffle", "order": [...]}` (pre-shuffle
+   indices in the non-retained hand matched by object identity). Traces captured
+   before this instrumentation lack that record and fall back to reverse hand
+   order; `FIDL00659` s2419, `QLFD00016` s941, and `QLFH00079` s1605 document
+   pre-capture `Exhume` ordering divergences caused by this unseeded shuffle.
 
-An explicitly opted-in training profile may supply this typed environmental draw
-from a separately seeded private `RandomXS128` provider. It must preserve the
+An explicitly opted-in training profile may supply The Courier's `MathUtils.random`
+draw from a separately seeded private `RandomXS128` provider. It must preserve the
 candidate distribution and all named run streams, advance only at implemented
 call sites, and retain state/counter across clones and snapshots. This is not a
 model of cosmetic global draws or the real process's RNG position. Strict replay

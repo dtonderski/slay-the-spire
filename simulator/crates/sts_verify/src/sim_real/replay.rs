@@ -620,7 +620,7 @@ pub(super) fn verify_seed_start_transition(
                     }
                     source
                         .pending_external_rng
-                        .extend(external_rng.iter().copied());
+                        .extend(external_rng.iter().cloned());
                     match apply_run_decision_action(&source, decision) {
                         Err(error) => Some(boundary(
                             action,
@@ -1300,14 +1300,15 @@ mod tests {
             calling_bell_check_disarmed_act: None,
             calling_bell_ftue_open: false,
         };
-        let fake_rng = [sts_core::adapter_internals::ExternalRngInput {
-            kind: sts_core::adapter_internals::ExternalRngKind::CardGroupGetRandomCardByType,
-            state: sts_core::adapter_internals::MathUtilsRngState {
-                state0: 1,
-                state1: 2,
+        let fake_rng = [
+            sts_core::adapter_internals::ExternalRngInput::CardGroupGetRandomCardByType {
+                state: sts_core::adapter_internals::MathUtilsRngState {
+                    state0: 1,
+                    state1: 2,
+                },
+                range_inclusive: 1,
             },
-            range_inclusive: 1,
-        }];
+        ];
 
         // Projection diff on opening PROCEED rolls back without disarming or opening FTUE.
         let mut report = test_report();

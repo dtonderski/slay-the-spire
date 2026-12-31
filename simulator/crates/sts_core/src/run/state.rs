@@ -1923,17 +1923,37 @@ impl RunState {
             }
             return training.draw(kind, range_inclusive);
         }
-        let input = self
-            .pending_external_rng
-            .first()
-            .copied()
-            .ok_or(SimError::MissingExternalRng(call_site))?;
-        if input.kind != kind || input.range_inclusive != range_inclusive {
+        let (state, actual_range_inclusive) = match self.pending_external_rng.first() {
+            Some(ExternalRngInput::CardGroupGetRandomCardByType {
+                state,
+                range_inclusive,
+            }) => (*state, *range_inclusive),
+            Some(_) => return Err(SimError::ExternalRngMismatch(call_site)),
+            None => return Err(SimError::MissingExternalRng(call_site)),
+        };
+        if kind != ExternalRngKind::CardGroupGetRandomCardByType
+            || actual_range_inclusive != range_inclusive
+        {
             return Err(SimError::ExternalRngMismatch(call_site));
         }
         self.pending_external_rng.remove(0);
-        let mut rng = input.state;
+        let mut rng = state;
         Ok(rng.random_int(range_inclusive))
+    }
+
+    pub(crate) fn move_pending_external_rng_to_combat(&mut self) {
+        if let Some(combat) = self.combat.as_mut() {
+            combat
+                .pending_external_rng
+                .append(&mut self.pending_external_rng);
+        }
+    }
+
+    pub(crate) fn reclaim_pending_external_rng_from_combat(&mut self) {
+        if let Some(combat) = self.combat.as_mut() {
+            self.pending_external_rng
+                .append(&mut combat.pending_external_rng);
+        }
     }
 
     pub(crate) fn transactional<T>(
@@ -1975,9 +1995,11 @@ impl RunState {
                 "combat exit encountered an existing run player owner",
             ));
         }
-        let combat = self.combat.take().ok_or(SimError::InvalidState(
+        let mut combat = self.combat.take().ok_or(SimError::InvalidState(
             "combat exit requires an active combat owner",
         ))?;
+        self.pending_external_rng
+            .append(&mut combat.pending_external_rng);
         self.run_player = Some(combat.player.authority);
         Ok(())
     }
@@ -2026,7 +2048,12 @@ impl RunState {
         self.validate_terminal_outcome()?;
         if let Some(training) = &self.training_external_rng {
             training.validate()?;
-            if !self.pending_external_rng.is_empty() {
+            if !self.pending_external_rng.is_empty()
+                || self
+                    .combat
+                    .as_ref()
+                    .is_some_and(|combat| !combat.pending_external_rng.is_empty())
+            {
                 return Err(SimError::InvalidState(
                     "training environmental RNG cannot be mixed with replay inputs",
                 ));

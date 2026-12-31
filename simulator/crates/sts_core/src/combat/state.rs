@@ -132,6 +132,12 @@ pub struct CombatState {
     /// supply it explicitly before resolving a cross-stream card action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_card_rng: Option<StsRng>,
+    /// Ordered call-time external RNG inputs forwarded from `RunState` for the
+    /// active combat transition (for example, `DiscardAtEndOfTurnAction`'s
+    /// unseeded `Collections.shuffle` order). Remaining entries return to
+    /// `RunState` after the transition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_external_rng: Vec<crate::rng::ExternalRngInput>,
     /// The single active player decision overlay, if combat is waiting on one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<CombatDecisionState>,
@@ -1284,6 +1290,7 @@ impl CombatState {
             ascension,
             rng,
             run_card_rng: None,
+            pending_external_rng: Vec::new(),
             decision: None,
             queued_decisions: VecDeque::new(),
             duplication_potion_pending: false,

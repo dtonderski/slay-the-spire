@@ -5,9 +5,11 @@ use crate::{
         CombatState,
     },
     content::cards::{
-        get_card_definition, BURN_END_TURN_DAMAGE, BURN_ID, DECAY_ID, DOUBT_ID, REGRET_ID, SHAME_ID,
+        get_card_definition, BURN_END_TURN_DAMAGE, BURN_ID, DECAY_ID, DOUBT_ID, ENTRENCH_ID,
+        ENTRENCH_PLUS_ID, GHOSTLY_ARMOR_ID, GHOSTLY_ARMOR_PLUS_ID, REGRET_ID, SHAME_ID,
     },
     ids::CardId,
+    rng::ExternalRngInput,
     CardInstance, SimError, SimResult,
 };
 
@@ -367,25 +369,123 @@ pub(crate) fn exhaust_unplayed_ethereal_cards(
     exhaust_unplayed_ethereal_cards_inner(state, false)
 }
 
-fn exhaust_unplayed_ethereal_cards_inner(
-    state: &mut CombatState,
-    defer_block: bool,
-) -> SimResult<EndOfTurnHandResolution> {
+fn is_ethereal_card(content_id: crate::ContentId) -> bool {
+    get_card_definition(content_id).is_some_and(|definition| definition.keywords.ethereal)
+}
+
+fn is_self_retaining_card(content_id: crate::ContentId) -> bool {
+    get_card_definition(content_id).is_some_and(|definition| definition.keywords.retain)
+}
+
+fn end_of_turn_ethereal_exhaust_order(state: &mut CombatState) -> SimResult<Vec<CardId>> {
+    // DiscardAtEndOfTurnAction moves cards with `retain || selfRetain` to limbo
+    // before cloning `hand` for `Collections.shuffle(c)`. Equilibrium's
+    // `EquilibriumPower.atEndOfTurn` sets `retain = true` on every non-ethereal
+    // card beforehand, whereas Runic Pyramid skips only the discard loop and
+    // leaves non-ethereal cards in `hand` for the shuffle.
+    let non_retained: Vec<CardInstance> = state
+        .piles
+        .hand
+        .iter()
+        .copied()
+        .filter(|card| {
+            !is_self_retaining_card(card.content_id)
+                && !(state.player.retain_hand_next_turn && !is_ethereal_card(card.content_id))
+        })
+        .collect();
+    let non_retained_ethereal_count = non_retained
+        .iter()
+        .filter(|card| is_ethereal_card(card.content_id))
+        .count();
+
+    if non_retained_ethereal_count >= 2 && !state.pending_external_rng.is_empty() {
+        let ethereal_ids = match state.pending_external_rng.first() {
+            Some(ExternalRngInput::DiscardAtEndOfTurnShuffle { order }) => {
+                if order.len() != non_retained.len() {
+                    return Err(SimError::ExternalRngMismatch(
+                        "discard_at_end_of_turn_shuffle",
+                    ));
+                }
+                let mut seen = vec![false; non_retained.len()];
+                for &hand_index in order {
+                    let Some(slot) = seen.get_mut(hand_index) else {
+                        return Err(SimError::ExternalRngMismatch(
+                            "discard_at_end_of_turn_shuffle",
+                        ));
+                    };
+                    if *slot {
+                        return Err(SimError::ExternalRngMismatch(
+                            "discard_at_end_of_turn_shuffle",
+                        ));
+                    }
+                    *slot = true;
+                }
+                // DiscardAtEndOfTurnAction iterates `order` forward and calls
+                // `triggerOnEndOfPlayerTurn()`, each queuing via `addToTop`, so
+                // queued actions execute in reverse `order` (LIFO). Entrench and
+                // Ghostly Armor override `triggerOnEndOfPlayerTurn()` to
+                // `addToTop(new ExhaustAllEtherealAction())`, which scans live
+                // hand forward and `addToTop`s `ExhaustSpecificCardAction` per
+                // ethereal — exhausting remaining ethereals in reverse hand order.
+                let mut remaining_ethereal_in_hand: Vec<CardId> = non_retained
+                    .iter()
+                    .filter(|card| is_ethereal_card(card.content_id))
+                    .map(|card| card.id)
+                    .collect();
+                let mut ids = Vec::with_capacity(remaining_ethereal_in_hand.len());
+                for &hand_index in order.iter().rev() {
+                    let card = non_retained[hand_index];
+                    if matches!(
+                        card.content_id,
+                        ENTRENCH_ID | ENTRENCH_PLUS_ID | GHOSTLY_ARMOR_ID | GHOSTLY_ARMOR_PLUS_ID
+                    ) {
+                        while let Some(id) = remaining_ethereal_in_hand.pop() {
+                            ids.push(id);
+                        }
+                        break;
+                    }
+                    if is_ethereal_card(card.content_id) {
+                        if let Some(pos) = remaining_ethereal_in_hand
+                            .iter()
+                            .position(|&id| id == card.id)
+                        {
+                            remaining_ethereal_in_hand.remove(pos);
+                            ids.push(card.id);
+                        }
+                    }
+                }
+                ids
+            }
+            Some(_) => {
+                return Err(SimError::ExternalRngMismatch(
+                    "discard_at_end_of_turn_shuffle",
+                ));
+            }
+            None => unreachable!(),
+        };
+        state.pending_external_rng.remove(0);
+        return Ok(ethereal_ids);
+    }
+
+    // Legacy traces collected before DiscardAtEndOfTurnAction shuffle capture
+    // (and single-ethereal turns where shuffle order is invariant) retain the
+    // existing reverse-hand-order sequence.
     let mut ethereal_ids: Vec<CardId> = state
         .piles
         .hand
         .iter()
-        .filter(|card| {
-            get_card_definition(card.content_id)
-                .is_some_and(|definition| definition.keywords.ethereal)
-        })
+        .filter(|card| is_ethereal_card(card.content_id))
         .map(|card| card.id)
         .collect();
-    // AbstractCard.triggerOnEndOfTurnForPlayingCard addToTop's
-    // ExhaustSpecificCardAction per ethereal in hand order, so the last
-    // ethereal exhausts first. Dead Branch onExhaust addToBot follows that
-    // exhaust order (FIDL02353 two Voids).
     ethereal_ids.reverse();
+    Ok(ethereal_ids)
+}
+
+fn exhaust_unplayed_ethereal_cards_inner(
+    state: &mut CombatState,
+    defer_block: bool,
+) -> SimResult<EndOfTurnHandResolution> {
+    let ethereal_ids = end_of_turn_ethereal_exhaust_order(state)?;
 
     let first_dead_branch_id = (!ethereal_ids.is_empty())
         .then(|| state.reserve_card_instance_ids(ethereal_ids.len()))
@@ -733,5 +833,278 @@ mod tests {
             .expect("Blood for Blood remains in hand until discard cleanup");
         assert_eq!(blood_for_blood.blood_for_blood_cost_reduction, 1);
         assert_eq!(state.player.damage_events_this_combat, 1);
+    }
+
+    #[test]
+    fn discard_at_end_of_turn_shuffle_input_controls_ethereal_exhaust_order() {
+        use crate::content::cards::{CARNAGE_ID, DAZED_ID, VOID_ID};
+
+        let mut state = CombatState::initial_fixture();
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), VOID_ID),
+            CardInstance::new(CardId::new(2), DAZED_ID),
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), CARNAGE_ID),
+        ];
+        state.piles.exhaust_pile.clear();
+        // Shuffled order: [Carnage(3), Dazed(1), Strike(2), Void(0)].
+        // LIFO addToTop execution: Void(0), Dazed(1), Carnage(3).
+        state
+            .pending_external_rng
+            .push(ExternalRngInput::DiscardAtEndOfTurnShuffle {
+                order: vec![3, 1, 2, 0],
+            });
+
+        resolve_end_of_turn_hand(&mut state).expect("end-turn hand resolves");
+
+        assert!(state.pending_external_rng.is_empty());
+        assert_eq!(
+            state
+                .piles
+                .exhaust_pile
+                .iter()
+                .map(|card| card.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(1), CardId::new(2), CardId::new(4)]
+        );
+    }
+
+    #[test]
+    fn discard_at_end_of_turn_shuffle_honors_entrench_and_ghostly_armor_exhaust_all() {
+        use crate::content::cards::{CARNAGE_ID, DAZED_ID, VOID_ID};
+
+        // Case 1: Ghostly Armor last in shuffled list runs ExhaustAllEtherealAction
+        // first, exhausting remaining ethereals in reverse hand order.
+        let mut state = CombatState::initial_fixture();
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), VOID_ID),
+            CardInstance::new(CardId::new(2), GHOSTLY_ARMOR_ID),
+            CardInstance::new(CardId::new(3), DAZED_ID),
+        ];
+        state.piles.exhaust_pile.clear();
+        state
+            .pending_external_rng
+            .push(ExternalRngInput::DiscardAtEndOfTurnShuffle {
+                order: vec![0, 2, 1],
+            });
+        resolve_end_of_turn_hand(&mut state).expect("ghostly armor exhaust-all resolves");
+        assert_eq!(
+            state
+                .piles
+                .exhaust_pile
+                .iter()
+                .map(|card| card.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(3), CardId::new(2), CardId::new(1)]
+        );
+
+        // Case 2: Void appears after Entrench in shuffled list, so Void exhausts
+        // first and then Entrench's ExhaustAllEtherealAction exhausts Carnage then Dazed.
+        let mut state = CombatState::initial_fixture();
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), VOID_ID),
+            CardInstance::new(CardId::new(2), ENTRENCH_ID),
+            CardInstance::new(CardId::new(3), DAZED_ID),
+            CardInstance::new(CardId::new(4), CARNAGE_ID),
+        ];
+        state.piles.exhaust_pile.clear();
+        // Shuffled order: [Dazed(2), Carnage(3), Entrench(1), Void(0)].
+        // LIFO: Void(0) first, then Entrench(1) -> reverse remaining hand [Carnage(3), Dazed(2)].
+        state
+            .pending_external_rng
+            .push(ExternalRngInput::DiscardAtEndOfTurnShuffle {
+                order: vec![2, 3, 1, 0],
+            });
+        resolve_end_of_turn_hand(&mut state).expect("entrench exhaust-all resolves");
+        assert_eq!(
+            state
+                .piles
+                .exhaust_pile
+                .iter()
+                .map(|card| card.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(1), CardId::new(4), CardId::new(3)]
+        );
+    }
+
+    #[test]
+    fn discard_at_end_of_turn_shuffle_excludes_self_retaining_cards_from_indices() {
+        use crate::content::cards::{DAZED_ID, PERSEVERANCE_ANY_COLOR_ID, VOID_ID};
+
+        let mut state = CombatState::initial_fixture();
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), PERSEVERANCE_ANY_COLOR_ID),
+            CardInstance::new(CardId::new(2), VOID_ID),
+            CardInstance::new(CardId::new(3), DAZED_ID),
+        ];
+        state.piles.exhaust_pile.clear();
+        // Perseverance is moved to limbo before Collections.shuffle(c), so `order`
+        // indexes the 2 non-retained cards [Void(0), Dazed(1)].
+        state
+            .pending_external_rng
+            .push(ExternalRngInput::DiscardAtEndOfTurnShuffle { order: vec![1, 0] });
+
+        resolve_end_of_turn_hand(&mut state).expect("retained card excluded from shuffle indices");
+
+        assert!(state.pending_external_rng.is_empty());
+        assert_eq!(
+            state
+                .piles
+                .exhaust_pile
+                .iter()
+                .map(|card| card.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(2), CardId::new(3)]
+        );
+        assert_eq!(state.piles.hand.len(), 1);
+        assert_eq!(state.piles.hand[0].id, CardId::new(1));
+    }
+
+    #[test]
+    fn discard_at_end_of_turn_shuffle_distinguishes_equilibrium_from_runic_pyramid() {
+        use crate::content::cards::{DAZED_ID, VOID_ID};
+
+        // Equilibrium sets `retain = true` on every non-ethereal card before
+        // DiscardAtEndOfTurnAction, so Entrench moves to limbo before
+        // Collections.shuffle(c): `order` indexes only [Void(0), Dazed(1)] and
+        // Entrench does not trigger ExhaustAllEtherealAction.
+        let mut eq = CombatState::initial_fixture();
+        eq.player.retain_hand_next_turn = true;
+        eq.piles.hand = vec![
+            CardInstance::new(CardId::new(1), VOID_ID),
+            CardInstance::new(CardId::new(2), ENTRENCH_ID),
+            CardInstance::new(CardId::new(3), DAZED_ID),
+        ];
+        eq.piles.exhaust_pile.clear();
+        eq.pending_external_rng
+            .push(ExternalRngInput::DiscardAtEndOfTurnShuffle { order: vec![1, 0] });
+        resolve_end_of_turn_hand(&mut eq).expect("Equilibrium hand resolves");
+        assert!(eq.pending_external_rng.is_empty());
+        assert_eq!(
+            eq.piles
+                .exhaust_pile
+                .iter()
+                .map(|card| card.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(1), CardId::new(3)]
+        );
+        assert_eq!(eq.piles.hand.len(), 1);
+        assert_eq!(eq.piles.hand[0].id, CardId::new(2));
+
+        // Runic Pyramid does not set `retain = true`, so Entrench stays in the
+        // shuffled list and, when last in `order`, runs ExhaustAllEtherealAction
+        // first (exhausting remaining ethereals in reverse hand order: Dazed then Void).
+        let mut pyramid = CombatState::initial_fixture();
+        pyramid.player.authority.relics = vec![crate::Relic::RunicPyramid];
+        pyramid.piles.hand = vec![
+            CardInstance::new(CardId::new(1), VOID_ID),
+            CardInstance::new(CardId::new(2), ENTRENCH_ID),
+            CardInstance::new(CardId::new(3), DAZED_ID),
+        ];
+        pyramid.piles.exhaust_pile.clear();
+        pyramid
+            .pending_external_rng
+            .push(ExternalRngInput::DiscardAtEndOfTurnShuffle {
+                order: vec![2, 0, 1],
+            });
+        resolve_end_of_turn_hand(&mut pyramid).expect("Runic Pyramid hand resolves");
+        assert!(pyramid.pending_external_rng.is_empty());
+        assert_eq!(
+            pyramid
+                .piles
+                .exhaust_pile
+                .iter()
+                .map(|card| card.id)
+                .collect::<Vec<_>>(),
+            vec![CardId::new(3), CardId::new(1)]
+        );
+        assert_eq!(pyramid.piles.hand.len(), 1);
+        assert_eq!(pyramid.piles.hand[0].id, CardId::new(2));
+    }
+
+    #[test]
+    fn discard_at_end_of_turn_shuffle_rejects_invalid_inputs_atomically_and_leaves_single_ethereal_unconsumed(
+    ) {
+        use crate::content::cards::{DAZED_ID, VOID_ID};
+        use crate::rng::MathUtilsRngState;
+
+        for bad_input in [
+            ExternalRngInput::DiscardAtEndOfTurnShuffle { order: vec![0] },
+            ExternalRngInput::DiscardAtEndOfTurnShuffle { order: vec![0, 2] },
+            ExternalRngInput::DiscardAtEndOfTurnShuffle { order: vec![0, 0] },
+            ExternalRngInput::CardGroupGetRandomCardByType {
+                state: MathUtilsRngState {
+                    state0: 1,
+                    state1: 2,
+                },
+                range_inclusive: 5,
+            },
+        ] {
+            let mut state = CombatState::initial_fixture();
+            state.piles.hand = vec![
+                CardInstance::new(CardId::new(1), VOID_ID),
+                CardInstance::new(CardId::new(2), DAZED_ID),
+            ];
+            state.pending_external_rng.push(bad_input);
+            let before = state.clone();
+
+            assert_eq!(
+                resolve_end_of_turn_hand(&mut state),
+                Err(SimError::ExternalRngMismatch(
+                    "discard_at_end_of_turn_shuffle"
+                ))
+            );
+            assert_eq!(state, before);
+        }
+
+        // Single ethereal card does not consume a spurious shuffle record.
+        let mut single = CombatState::initial_fixture();
+        single.piles.hand = vec![
+            CardInstance::new(CardId::new(1), VOID_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+        ];
+        single
+            .pending_external_rng
+            .push(ExternalRngInput::DiscardAtEndOfTurnShuffle { order: vec![1, 0] });
+        resolve_end_of_turn_hand(&mut single).expect("single ethereal resolves");
+        assert_eq!(single.pending_external_rng.len(), 1);
+    }
+
+    #[test]
+    fn run_end_turn_forwards_and_consumes_discard_at_end_of_turn_shuffle() {
+        use crate::{
+            action::CombatAction,
+            content::cards::{DAZED_ID, VOID_ID},
+            run::{apply_run_decision_action, RunDecisionAction, RunPhase, RunState},
+        };
+
+        let mut run = RunState::seeded_ironclad(7, 0);
+        let mut combat = CombatState::cultist_fixture();
+        combat.piles.hand = vec![
+            CardInstance::new(CardId::new(1), VOID_ID),
+            CardInstance::new(CardId::new(2), DAZED_ID),
+        ];
+        combat.piles.exhaust_pile.clear();
+        let combat = run.init_combat(combat).expect("combat initializes");
+        run.install_combat_owner(combat).expect("combat installs");
+        run.phase = RunPhase::Combat;
+        run.pending_external_rng
+            .push(ExternalRngInput::DiscardAtEndOfTurnShuffle { order: vec![1, 0] });
+
+        let next =
+            apply_run_decision_action(&run, RunDecisionAction::Combat(CombatAction::EndTurn))
+                .expect("run end turn consumes shuffle external RNG");
+
+        assert!(next.pending_external_rng.is_empty());
+        let exhaust_ids: Vec<CardId> = next
+            .combat
+            .as_ref()
+            .expect("combat continues")
+            .piles
+            .exhaust_pile
+            .iter()
+            .map(|card| card.id)
+            .collect();
+        assert_eq!(exhaust_ids, vec![CardId::new(1), CardId::new(2)]);
     }
 }

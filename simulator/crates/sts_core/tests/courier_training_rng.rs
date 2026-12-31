@@ -10,7 +10,7 @@ use sts_core::adapter_internals::{
         shop_pool::{class_card_pool_of_type_and_rarity_with_fallback, roll_card_rarity_shop},
     },
     generate_shop_screen,
-    rng::{ExternalRngInput, ExternalRngKind, MathUtilsRngState, StsRng, TrainingExternalRng},
+    rng::{ExternalRngInput, MathUtilsRngState, StsRng, TrainingExternalRng},
     CardType, ContentId, Relic, RunAction, RunPhase, RunState, SimError,
 };
 
@@ -87,11 +87,12 @@ fn training_courier_matches_typed_inputs_for_all_card_types_and_repeated_purchas
                 let rarity = roll_card_rarity_shop(&mut rarity_rng, strict.card_rarity_factor);
                 let pool = class_card_pool_of_type_and_rarity_with_fallback(card_type, rarity);
                 let range_inclusive = u32::try_from(pool.len() - 1).expect("small pool");
-                strict.pending_external_rng.push(ExternalRngInput {
-                    kind: ExternalRngKind::CardGroupGetRandomCardByType,
-                    state: environmental,
-                    range_inclusive,
-                });
+                strict
+                    .pending_external_rng
+                    .push(ExternalRngInput::CardGroupGetRandomCardByType {
+                        state: environmental,
+                        range_inclusive,
+                    });
                 let _ = environmental.random_int(range_inclusive);
                 let action = RunAction::BuyShopCard { slot: 0 };
                 let restored: RunState =
@@ -145,11 +146,11 @@ fn strict_default_and_mixed_input_rejections_are_atomic() {
     let restored: RunState = serde_json::from_str(&snapshot).expect("old snapshot");
     assert!(restored.training_external_rng.is_none());
     run.training_external_rng = Some(TrainingExternalRng::seeded(1));
-    run.pending_external_rng.push(ExternalRngInput {
-        kind: ExternalRngKind::CardGroupGetRandomCardByType,
-        state: MathUtilsRngState::seeded(2),
-        range_inclusive: 5,
-    });
+    run.pending_external_rng
+        .push(ExternalRngInput::CardGroupGetRandomCardByType {
+            state: MathUtilsRngState::seeded(2),
+            range_inclusive: 5,
+        });
     let before = run.clone();
     assert!(apply_shop_action(&run, action).is_err());
     assert_eq!(run, before);
