@@ -363,6 +363,7 @@ fn is_post_lethal_cancelled_action(action: &InternalAction) -> bool {
             | InternalAction::DrawCardsWhilePlayedCardIsInLimbo { .. }
             | InternalAction::DrawCardsWhilePlayedCardIsInLimboWithoutEvolve { .. }
             | InternalAction::DrawCardsFromInkBottle { .. }
+            | InternalAction::DrawCardsIfNoAttacksInHand { .. }
             | InternalAction::UnceasingTopDraw
             | InternalAction::ResolveExpertise { .. }
             | InternalAction::RandomizeHandCostsForSneckoOil
@@ -22070,5 +22071,43 @@ mod tests {
         choose_exhaust_select(&mut next, 0).expect("select Strike_R");
         confirm_exhaust_select(&mut next).expect("confirm Exhume");
         assert!(next.defer_strange_spoon_until_source_move.is_empty());
+    }
+
+    #[test]
+    fn impatience_with_evolve_discards_source_before_evolve_reshuffle() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 0;
+        state.player.powers.evolve = 1;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), IMPATIENCE_ID)];
+        // Draw pile is bottom->top: Impatience draws two Wounds, UseCardAction
+        // discards Impatience, Evolve #1 draws the third Wound (queuing Evolve
+        // #3), and Evolve #2 reshuffles discard (including Impatience).
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), WOUND_ID),
+            CardInstance::new(CardId::new(3), WOUND_ID),
+            CardInstance::new(CardId::new(4), WOUND_ID),
+        ];
+        state.piles.discard_pile = vec![CardInstance::new(CardId::new(5), DEFEND_R_ID)];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("play Impatience with Evolve");
+
+        assert!(
+            next.piles.discard_pile.is_empty(),
+            "Impatience must enter discard before Evolve reshuffles: {:?}",
+            next.piles.discard_pile
+        );
+        assert!(next
+            .piles
+            .hand
+            .iter()
+            .chain(next.piles.draw_pile.iter())
+            .any(|card| card.content_id == IMPATIENCE_ID));
     }
 }

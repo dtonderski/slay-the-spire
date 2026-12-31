@@ -2,10 +2,9 @@ use super::{
     add_card_to_pile, add_generated_card_to_draw_pile_random_spot, add_generated_card_to_pile,
     add_stat_equivalent_copy_to_pile, apply_unceasing_top_after_hand_emptied,
     draw_random_attacks_from_draw_pile, find_hand_card, hand_contains_attack, move_card,
-    move_forethought_card_to_draw_bottom, player_draw_cards,
-    player_draw_cards_with_deferred_evolve, player_draw_cards_without_evolve,
-    random_colorless_card, random_hand_card_id_except, remove_card_from_pile,
-    with_card_in_use_out_of_hand,
+    move_forethought_card_to_draw_bottom, player_draw_cards_with_deferred_evolve,
+    player_draw_cards_without_evolve, random_colorless_card, random_hand_card_id_except,
+    remove_card_from_pile, with_card_in_use_out_of_hand,
 };
 use crate::{
     action::{CardPile, InternalAction},
@@ -514,7 +513,10 @@ pub(super) fn draw_cards_if_no_attacks_in_hand(
     count: usize,
 ) -> SimResult<Vec<InternalAction>> {
     if !hand_contains_attack(state) {
-        player_draw_cards(state, count)?;
+        // Impatience.use queues ConditionalDrawAction -> addToTop(DrawCardAction).
+        // Evolve / Fire Breathing follow-ups must wait behind UseCardAction's MoveCard
+        // so Impatience enters discard before Evolve reshuffles (A20H200005 s1281).
+        return player_draw_cards_with_deferred_evolve(state, count);
     }
     Ok(Vec::new())
 }
