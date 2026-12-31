@@ -51,8 +51,10 @@ import javassist.expr.MethodCall;
 public class DefaultDeltaPatches {
 	// @formatter:off
 
-	// COLLECTION FORK: keep CardCrawlGame.updateFade and monster death/escape
-	// animations on multiplied delta so they do not block CommunicationMod.
+	// COLLECTION FORK: keep CardCrawlGame.updateFade on multiplied delta so room
+	// fades do not block CommunicationMod. Monster death/escape and player escape
+	// timers live in GameplayDeltaPatches on the fixed 1/60s gameplay clock so
+	// endBattle() -> actionManager.clear() cannot race post-lethal actions.
 	// AbstractDungeon.update is different: its only direct getDeltaTime call
 	// advances CardCrawlGame.playtime, which is gameplay input for Secret Portal.
 	// Pin that call to raw wall-clock delta so rendering speed cannot alter event
@@ -131,7 +133,8 @@ public class DefaultDeltaPatches {
 	@SpirePatch(clz = com.megacrit.cardcrawl.monsters.AbstractMonster.class, method = "render")
 	@SpirePatch(clz = com.megacrit.cardcrawl.monsters.AbstractMonster.class, method = "renderName")
 	@SpirePatch(clz = com.megacrit.cardcrawl.monsters.AbstractMonster.class, method = "renderIntent")
-	// COLLECTION FORK: death/escape animations use multiplied delta (see header).
+	// COLLECTION FORK: death/escape animations use fixed 1/60s gameplay delta
+	// in GameplayDeltaPatches (see header).
 	@SpirePatch(clz = com.megacrit.cardcrawl.vfx.combat.StunStarEffect.class, method = "update")
 	@SpirePatch(clz = com.megacrit.cardcrawl.vfx.combat.UnknownParticleEffect.class, method = "update")
 	@SpirePatch(clz = com.megacrit.cardcrawl.vfx.ShieldParticleEffect.class, method = "update")
