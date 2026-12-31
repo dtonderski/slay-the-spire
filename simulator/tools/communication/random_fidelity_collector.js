@@ -524,8 +524,11 @@ function addCollectionMetadata(
   profile,
   sourceVersion = "working-tree",
   boundarySchema,
-  { validateStateSchemas = true } = {},
+  { validateStateSchemas = true, ascension = 0 } = {},
 ) {
+  if (!Number.isSafeInteger(ascension) || ascension < 0 || ascension > 20) {
+    throw new Error(`ascension must be a safe integer between 0 and 20, received ${JSON.stringify(ascension)}`);
+  }
   if (boundarySchema !== REQUIRED_BOUNDARY_SCHEMA) {
     throw new Error(
       `CommunicationMod boundary_schema=${REQUIRED_BOUNDARY_SCHEMA} is required, received ${boundarySchema ?? "missing"}`,
@@ -549,7 +552,7 @@ function addCollectionMetadata(
     source_version: sourceVersion,
     boss_unlocks: bossUnlocks,
     run_config: { profile },
-    collection: { policy_seed: policySeed, game_seed: gameSeed, starting_hp: startingHp },
+    collection: { policy_seed: policySeed, game_seed: gameSeed, starting_hp: startingHp, ascension },
   };
   return [metadata, ...records.filter((record) => record.type !== "metadata")];
 }
@@ -562,6 +565,7 @@ async function materializeRunEvidence({
   policySeed,
   gameSeed,
   startingHp,
+  ascension = 0,
   profile,
   sourceVersion,
   boundarySchema,
@@ -577,7 +581,7 @@ async function materializeRunEvidence({
     profile,
     sourceVersion,
     boundarySchema,
-    { validateStateSchemas: settled },
+    { validateStateSchemas: settled, ascension },
   );
   const records = settled ? normalizeSettledGameplayRecords(rawRecords) : rawRecords;
   writeTrace(destination, records, { exclusive: true });
@@ -942,11 +946,20 @@ function parseIntegerEnv(name, fallback, minimum = 1, env = process.env) {
   return value;
 }
 
+function parseAscensionEnv(env = process.env) {
+  const ascension = parseIntegerEnv("STS_RANDOM_ASCENSION", 0, 0, env);
+  if (ascension > 20) {
+    throw new Error(`STS_RANDOM_ASCENSION must be between 0 and 20, received ${ascension}`);
+  }
+  return ascension;
+}
+
 async function main() {
   // Validate before even reading a bridge, and certainly before ownership.
   const policySeed = parseIntegerEnv("STS_RANDOM_POLICY_SEED", 1);
   const startingHp = parseIntegerEnv("STS_STARTING_HP", 10000);
   const maxActions = parseIntegerEnv("STS_RANDOM_MAX_ACTIONS", 10000);
+  const ascension = parseAscensionEnv();
   const sessionDir = path.resolve(process.env.STS_BRIDGE_SESSION_DIR || defaultSessionDir);
   const status = JSON.parse(fs.readFileSync(path.join(sessionDir, "status.json"), "utf8"));
   if (!status.control || status.control.protocol !== "tcp-jsonl") {
@@ -1043,7 +1056,7 @@ async function main() {
     const bridgeTracePath = localBridgeTracePath(protocolState.trace_path, sessionDir);
     const runTraceStartOffset = fs.statSync(bridgeTracePath).size;
     const boundarySchema = communicationBoundary(protocolState).message.boundary_schema;
-    const start = `START_VERIFY IRONCLAD 0 ${gameSeed} ${startingHp}`;
+    const start = `START_VERIFY IRONCLAD ${ascension} ${gameSeed} ${startingHp}`;
 
     let traceRecorded = false;
     const materializeRun = async ({ terminalReason, reason = null, actions, settled }) => {
@@ -1056,6 +1069,7 @@ async function main() {
         policySeed,
         gameSeed,
         startingHp,
+        ascension,
         profile,
         sourceVersion,
         boundarySchema,
@@ -1068,6 +1082,7 @@ async function main() {
         game_seed: gameSeed,
         policy_seed: policySeed,
         starting_hp: startingHp,
+        ascension,
         actions,
         terminal_reason: terminalReason,
         reason,
@@ -1251,6 +1266,7 @@ if (require.main === module) {
 
 module.exports = {
   controlRequest,
+  parseAscensionEnv,
   parseIntegerEnv,
   send,
   requireCommandCompletion,

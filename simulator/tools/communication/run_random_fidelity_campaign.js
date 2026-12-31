@@ -4,11 +4,12 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 const crypto = require("crypto");
-const { parseIntegerEnv } = require("./random_fidelity_collector");
+const { parseAscensionEnv, parseIntegerEnv } = require("./random_fidelity_collector");
 
 const collector = path.join(__dirname, "random_fidelity_collector.js");
 const root = path.resolve(__dirname, "..", "..", "..");
 const maxRuns = parseIntegerEnv("STS_RANDOM_MAX_RUNS", 100, 0);
+const ascension = parseAscensionEnv();
 const seedPrefix = process.env.STS_RANDOM_GAME_SEED_PREFIX || "FIDL";
 const outputDir = path.resolve(
   process.env.STS_RANDOM_OUTPUT_DIR || path.join(root, "target", "random-fidelity"),
@@ -47,7 +48,7 @@ function traceCollectionMetadata(filePath) {
 
 // Resume only a clean, sealed campaign. Missing/broken evidence is not a gap
 // that authorizes retrying an interrupted run. Never remove an old owner lock.
-function firstUncollectedPolicySeed(directory, prefix, requested = 1) {
+function firstUncollectedPolicySeed(directory, prefix, requested = 1, expectedAscension = null) {
   const collected = new Set();
   const sealed = new Map();
   const freshDirectoryRequired = detail => new Error(`${detail}; explicit review and a fresh output directory required`);
@@ -107,6 +108,14 @@ function firstUncollectedPolicySeed(directory, prefix, requested = 1) {
     const entry = sealed.get(trace);
     if (!entry || entry.policy_seed !== policySeed) throw freshDirectoryRequired(`unsealed trace: ${trace}`);
     const metadata = traceCollectionMetadata(trace);
+    const metadataAscension = metadata?.ascension ?? 0;
+    const entryAscension = entry.ascension ?? 0;
+    if (expectedAscension !== null
+        && (metadataAscension !== expectedAscension || entryAscension !== expectedAscension)) {
+      throw freshDirectoryRequired(
+        `sealed trace ascension mismatch: expected ${expectedAscension}, got metadata=${metadataAscension}, ledger=${entryAscension} (${trace})`,
+      );
+    }
     if (metadata?.policy_seed === policySeed
         && metadata?.game_seed === `${prefix}${String(policySeed).padStart(5, "0")}`
         && entry.game_seed === metadata.game_seed) {
@@ -122,7 +131,7 @@ function firstUncollectedPolicySeed(directory, prefix, requested = 1) {
   return next;
 }
 
-function runCollector(gameSeed, policySeed) {
+function runCollector(gameSeed, policySeed, targetAscension = ascension) {
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
     const child = spawn(process.execPath, [collector], {
@@ -131,6 +140,7 @@ function runCollector(gameSeed, policySeed) {
         ...process.env,
         STS_GAME_SEED: gameSeed,
         STS_RANDOM_POLICY_SEED: String(policySeed),
+        STS_RANDOM_ASCENSION: String(targetAscension),
       },
       stdio: ["inherit", "inherit", "pipe"],
       windowsHide: true,
@@ -161,11 +171,12 @@ async function main() {
       outputDir,
       seedPrefix,
       nextPolicySeed,
+      ascension,
     );
     const gameSeed = `${seedPrefix}${String(policySeed).padStart(5, "0")}`;
     const total = indefinite ? "infinite" : maxRuns;
     console.log(
-      `\n=== random fidelity run ${completedRuns + 1}/${total}: ${gameSeed}, policy ${policySeed} ===`,
+      `\n=== random fidelity run ${completedRuns + 1}/${total}: ${gameSeed}, A${ascension}, policy ${policySeed} ===`,
     );
     writeStatus({
       status: "running",
@@ -173,16 +184,17 @@ async function main() {
       run_number: completedRuns + 1,
       game_seed: gameSeed,
       policy_seed: policySeed,
+      ascension,
     });
     let child;
     try {
-      child = await runCollector(gameSeed, policySeed);
+      child = await runCollector(gameSeed, policySeed, ascension);
     } catch (error) {
       child = { code: null, signal: null, error: error.message };
     }
     if (child.code === 0) {
       try {
-        nextPolicySeed = firstUncollectedPolicySeed(outputDir, seedPrefix, policySeed);
+        nextPolicySeed = firstUncollectedPolicySeed(outputDir, seedPrefix, policySeed, ascension);
         if (nextPolicySeed === policySeed) throw new Error("collector exited successfully without a sealed natural-completion trace");
       } catch (error) {
         child = { ...child, validation_error: error.message };
@@ -193,6 +205,7 @@ async function main() {
         recorded_at: new Date().toISOString(),
         game_seed: gameSeed,
         policy_seed: policySeed,
+        ascension,
         attempt: 1,
         validation_error: child.validation_error || null,
         collector_exit_code: child.code,
@@ -206,6 +219,7 @@ async function main() {
         run_number: completedRuns + 1,
         game_seed: gameSeed,
         policy_seed: policySeed,
+        ascension,
         collector_exit_code: child.code,
         collector_signal: child.signal,
         collector_error: child.error || null,

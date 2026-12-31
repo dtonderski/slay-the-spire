@@ -238,9 +238,17 @@ public class CommandExecutor {
             if(target_monster == null) {
                 throw new InvalidCommandException("Selected card requires an enemy target.");
             }
+            faceTargetIfSurrounded(target_monster);
             AbstractDungeon.actionManager.cardQueue.add(new CardQueueItem(card, target_monster));
         } else {
             AbstractDungeon.actionManager.cardQueue.add(new CardQueueItem(card, null));
+        }
+    }
+
+    private static void faceTargetIfSurrounded(AbstractMonster targetMonster) {
+        AbstractPlayer player = AbstractDungeon.player;
+        if (player != null && targetMonster != null && player.hasPower("Surrounded")) {
+            player.flipHorizontal = targetMonster.drawX < player.drawX;
         }
     }
 
@@ -311,6 +319,7 @@ public class CommandExecutor {
                 } else {
                     target_monster = AbstractDungeon.getCurrRoom().monsters.monsters.get(monster_index);
                 }
+                faceTargetIfSurrounded(target_monster);
                 selectedPotion.use(target_monster);
             } else {
                 selectedPotion.use(AbstractDungeon.player);

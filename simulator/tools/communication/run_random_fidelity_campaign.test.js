@@ -12,14 +12,18 @@ const { firstUncollectedPolicySeed } = require("./run_random_fidelity_campaign")
 function fixture(check) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sts-campaign-resume-"));
   fs.mkdirSync(path.join(dir, "traces"));
-  const recordTrace = (prefix, policySeed, metadataPolicySeed = policySeed) => {
+  const recordTrace = (prefix, policySeed, metadataPolicySeed = policySeed, ascension = undefined) => {
     const gameSeed = `${prefix}${String(policySeed).padStart(5, "0")}`;
     const trace = path.join(dir, "traces", `${gameSeed}-p${policySeed}-old.jsonl`);
-    fs.writeFileSync(trace, JSON.stringify({ type: "metadata", collection: { policy_seed: metadataPolicySeed, game_seed: gameSeed } }) + "\n");
-    fs.appendFileSync(path.join(dir, "ledger.jsonl"), JSON.stringify({
+    const collection = { policy_seed: metadataPolicySeed, game_seed: gameSeed };
+    if (ascension !== undefined) collection.ascension = ascension;
+    fs.writeFileSync(trace, JSON.stringify({ type: "metadata", collection }) + "\n");
+    const entry = {
       kind: "collected", terminal_reason: "game_over", game_seed: gameSeed, policy_seed: policySeed, trace,
       trace_sha256: crypto.createHash("sha256").update(fs.readFileSync(trace)).digest("hex"),
-    }) + "\n");
+    };
+    if (ascension !== undefined) entry.ascension = ascension;
+    fs.appendFileSync(path.join(dir, "ledger.jsonl"), JSON.stringify(entry) + "\n");
     return trace;
   };
   try { check(dir, recordTrace); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -33,6 +37,16 @@ fixture((dir, recordTrace) => {
   assert.strictEqual(firstUncollectedPolicySeed(dir, "FIDL", 200), 200);
   fs.writeFileSync(path.join(dir, "skipped_policy_seeds.jsonl"), JSON.stringify({ seed_prefix: "FIDL", policy_seed: 4 }) + "\n");
   assert.strictEqual(firstUncollectedPolicySeed(dir, "FIDL", 1), 4);
+});
+fixture((dir, recordTrace) => {
+  recordTrace("FIDL", 1, 1, 0);
+  assert.strictEqual(firstUncollectedPolicySeed(dir, "FIDL", 1, 0), 2);
+  assert.throws(() => firstUncollectedPolicySeed(dir, "FIDL", 1, 20), /ascension mismatch/);
+});
+fixture((dir, recordTrace) => {
+  recordTrace("FIDL", 1, 1, 20);
+  assert.strictEqual(firstUncollectedPolicySeed(dir, "FIDL", 1, 20), 2);
+  assert.throws(() => firstUncollectedPolicySeed(dir, "FIDL", 1, 0), /ascension mismatch/);
 });
 fixture((dir, recordTrace) => {
   recordTrace("FIDL", 1, 999);

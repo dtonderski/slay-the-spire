@@ -6,6 +6,7 @@ const os = require("os");
 const path = require("path");
 const {
   addCollectionMetadata,
+  parseAscensionEnv,
   chooseRandomAction,
   communicationBoundary,
   currentRunRecords,
@@ -408,6 +409,37 @@ assert.deepStrictEqual(enriched[0].boss_unlocks, bossUnlocks);
 assert.strictEqual(enriched[0].schema, 1);
 assert.strictEqual(enriched[0].boundary_schema, 7);
 assert.strictEqual(enriched[0].source_version, "test-source-v1");
+assert.strictEqual(enriched[0].collection.ascension, 0);
+assert.strictEqual(parseAscensionEnv({}), 0);
+assert.strictEqual(parseAscensionEnv({ STS_RANDOM_ASCENSION: "20" }), 20);
+assert.throws(() => parseAscensionEnv({ STS_RANDOM_ASCENSION: "21" }), /between 0 and 20/);
+assert.throws(() => parseAscensionEnv({ STS_RANDOM_ASCENSION: "-1" }), /safe integer/);
+const enrichedA20 = addCollectionMetadata(
+  [{ type: "action", step: 1 }],
+  bossUnlocks,
+  7,
+  "SEED7",
+  10000,
+  { note_card: "Strike_R", note_upgrades: 1, final_act_available: true },
+  "test-source-v1",
+  7,
+  { ascension: 20 },
+);
+assert.strictEqual(enrichedA20[0].collection.ascension, 20);
+assert.throws(
+  () => addCollectionMetadata(
+    [{ type: "action", step: 1 }],
+    bossUnlocks,
+    7,
+    "SEED7",
+    10000,
+    { note_card: "Strike_R", note_upgrades: 1, final_act_available: true },
+    "test-source-v1",
+    7,
+    { ascension: 21 },
+  ),
+  /between 0 and 20/,
+);
 assert.throws(
   () => addCollectionMetadata(
     [{ type: "state", step: 1, message: { boundary_schema: 1 } }],
@@ -470,6 +502,7 @@ assert.deepStrictEqual(enriched[0].collection, {
   policy_seed: 7,
   game_seed: "SEED7",
   starting_hp: 10000,
+  ascension: 0,
 });
 assert.strictEqual(
   immutableTracePath(

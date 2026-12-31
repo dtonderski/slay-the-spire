@@ -43,11 +43,13 @@ STS_RANDOM_MAX_RUNS=1 STS_RANDOM_OUTPUT_DIR=target/fresh-campaign \
   PROFILE is transient. Cached observations cannot substitute for completion.
 - Only `STS_RANDOM_MAX_RUNS=0` runs indefinitely. Set `STS_RANDOM_POLICY_SEED`,
   `STS_RANDOM_MAX_ACTIONS` and `STS_STARTING_HP` to positive integers when
-  overriding defaults. Record `STS_RANDOM_GAME_SEED_PREFIX` and
-  `STS_RANDOM_SOURCE_VERSION` with the build.
+  overriding defaults. Set `STS_RANDOM_ASCENSION` to `0`–`20` (default `0`).
+  Record `STS_RANDOM_GAME_SEED_PREFIX` and `STS_RANDOM_SOURCE_VERSION` with the
+  build.
 - Resume only from a clean ledger with sealed `collected` / `game_over`
-  entries and matching trace hashes. Missing evidence, failures and interrupted
-  owners require review and a fresh output directory.
+  entries and matching trace hashes and ascension level. Missing evidence,
+  failures, ascension mismatches and interrupted owners require review and a
+  fresh output directory.
 
 ## Timing
 
