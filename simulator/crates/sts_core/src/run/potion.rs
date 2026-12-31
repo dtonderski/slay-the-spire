@@ -698,9 +698,10 @@ fn exhaust_count_for_confirmed_select(
 }
 
 /// DiscoveryAction then UseCardAction run before Time Warp's EndTurnAction.
-/// CommunicationMod publishes the retrieve CHOOSE with the same-turn hand still
-/// held; leftover PLAY/END flushes EndTurn (FIDL01799).
-fn settle_discovery_source_without_time_warp_end(
+/// Defer Time Warp while pending actions and the Discovery source settle, then
+/// let the caller flush `settle_time_warp_end_turn_if_ready` once combat is idle
+/// (FIDL00508).
+fn settle_discovery_source_before_time_warp_end(
     combat: &mut CombatState,
     source_card: Option<CardInstance>,
     source_card_force_exhaust: bool,
@@ -751,7 +752,11 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
     index: usize,
 ) -> SimResult<RunState> {
     next.provision_combat_card_rng();
-    let mut resumed_nilry_before = None;
+    let fairy_heal_percent = super::reward::fairy_heal_percent_for_combat(
+        &next,
+        next.combat.as_ref().expect("validated combat"),
+    );
+    let mut resumed_end_turn_before = None;
     let closing_nilry = matches!(
         next.combat
             .as_ref()
@@ -846,6 +851,13 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
                 // once, when the modal opened, using two distinct streams.
                 settle_foreign_influence_source(combat, source_card, pending_actions)?;
                 combat.play_top_force_exhaust_active = false;
+                combat.activate_next_queued_decision_if_idle();
+                if combat.time_warp_end_turn && combat.player.hp > 0 && combat.decision.is_none() {
+                    combat.relic_counters.fairy_consumed = false;
+                    combat.relic_counters.fairy_heal_percent = fairy_heal_percent;
+                    resumed_end_turn_before = Some(combat.clone());
+                }
+                crate::combat::transition::settle_time_warp_end_turn_if_ready(combat)?;
                 next.card_random_rng_counter = combat.rng.card_random_rng.counter();
             }
             CombatDecisionState::DiscoveryCardReward {
@@ -880,16 +892,23 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
                 combat.piles.hand.push(card);
                 // card.use() follow-ups queued behind DiscoveryAction (for example
                 // Hex's Dazed insertion) resolve after the selected card is
-                // retrieved but before UseCardAction settles the Discovery source.
-                // Time Warp EndTurn stays behind that UseCardAction; CHOOSE must
-                // not flush it (FIDL01799 leftover PLAY).
-                settle_discovery_source_without_time_warp_end(
+                // retrieved and before UseCardAction settles the Discovery source.
+                // Time Warp's forced EndTurnAction then flushes once the source
+                // settles and combat is idle (FIDL00508).
+                settle_discovery_source_before_time_warp_end(
                     combat,
                     source_card,
                     source_card_force_exhaust,
                     pending_actions,
                 )?;
                 combat.play_top_force_exhaust_active = false;
+                combat.activate_next_queued_decision_if_idle();
+                if combat.time_warp_end_turn && combat.player.hp > 0 && combat.decision.is_none() {
+                    combat.relic_counters.fairy_consumed = false;
+                    combat.relic_counters.fairy_heal_percent = fairy_heal_percent;
+                    resumed_end_turn_before = Some(combat.clone());
+                }
+                crate::combat::transition::settle_time_warp_end_turn_if_ready(combat)?;
                 next.card_random_rng_counter = combat.rng.card_random_rng.counter();
             }
             CombatDecisionState::ToolboxCardReward {
@@ -913,7 +932,9 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
                 next.card_random_rng_counter = combat.rng.card_random_rng.counter();
             }
             CombatDecisionState::NilrysCodexCardReward { choices } => {
-                resumed_nilry_before = Some(combat.clone());
+                combat.relic_counters.fairy_consumed = false;
+                combat.relic_counters.fairy_heal_percent = fairy_heal_percent;
+                resumed_end_turn_before = Some(combat.clone());
                 let choice = choices[index];
                 // Shuffle the chosen card into a random draw-pile spot (combat-only).
                 crate::combat::transition::add_generated_card_to_draw_pile_random_spot_public(
@@ -944,11 +965,11 @@ pub(crate) fn apply_validated_combat_card_reward_choice_owned(
             next.card_rng_counter = rng.counter();
         }
     }
-    if let Some(before) = resumed_nilry_before {
+    if let Some(before) = resumed_end_turn_before {
         let mut after = next
             .combat
             .as_ref()
-            .expect("Nilry resume keeps combat state")
+            .expect("end-turn resume keeps combat state")
             .clone();
         let finish_revived_end_turn = !after.resume_end_turn_after_nilrys_codex;
         after = super::reward::settle_run_after_combat_transition(
@@ -981,6 +1002,10 @@ pub(crate) fn apply_validated_combat_card_reward_skip_owned(
     mut next: RunState,
 ) -> SimResult<RunState> {
     next.provision_combat_card_rng();
+    let fairy_heal_percent = super::reward::fairy_heal_percent_for_combat(
+        &next,
+        next.combat.as_ref().expect("validated combat"),
+    );
     let combat = next.combat.as_mut().expect("validated combat");
     match combat.decision.take() {
         Some(CombatDecisionState::ForeignInfluenceCardReward {
@@ -990,15 +1015,53 @@ pub(crate) fn apply_validated_combat_card_reward_skip_owned(
         }) => {
             settle_foreign_influence_source(combat, source_card, pending_actions)?;
             combat.play_top_force_exhaust_active = false;
+            combat.activate_next_queued_decision_if_idle();
+            let before_time_warp =
+                if combat.time_warp_end_turn && combat.player.hp > 0 && combat.decision.is_none() {
+                    combat.relic_counters.fairy_consumed = false;
+                    combat.relic_counters.fairy_heal_percent = fairy_heal_percent;
+                    Some(combat.clone())
+                } else {
+                    None
+                };
+            crate::combat::transition::settle_time_warp_end_turn_if_ready(combat)?;
             next.card_random_rng_counter = combat.rng.card_random_rng.counter();
             if let Some(rng) = combat.run_card_rng.as_ref() {
                 next.card_rng_counter = rng.counter();
             }
-            combat.activate_next_queued_decision_if_idle();
-            if combat.decision.is_none() && combat.phase != CombatPhase::Lost {
-                combat.card_in_use = None;
+            let mut won = combat.phase == CombatPhase::Won;
+            if let Some(before) = before_time_warp {
+                let after = next
+                    .combat
+                    .as_ref()
+                    .expect("Foreign Influence skip keeps combat state")
+                    .clone();
+                let finish_revived_end_turn = !after.resume_end_turn_after_nilrys_codex;
+                let mut after = super::reward::settle_run_after_combat_transition(
+                    &mut next,
+                    &before,
+                    after,
+                    finish_revived_end_turn,
+                )?;
+                won = after.phase == CombatPhase::Won;
+                if !won {
+                    after.activate_next_queued_decision_if_idle();
+                }
+                next.combat = Some(after);
             }
-            if combat.phase == CombatPhase::Won {
+            if let Some(combat) = next.combat.as_mut() {
+                if combat.decision.is_none() && combat.phase != CombatPhase::Lost {
+                    combat.card_in_use = None;
+                }
+            }
+            if won {
+                let card_random = next
+                    .combat
+                    .as_ref()
+                    .map(|combat| combat.rng.card_random_rng.clone());
+                if let Some(card_random) = card_random {
+                    next.store_rng_counter(RunRngStream::CardRandom, &card_random);
+                }
                 enter_combat_reward_for_current_room(&mut next)?;
             }
             resume_nilry_end_turn_if_idle_owned(next)
@@ -1024,6 +1087,8 @@ pub(crate) fn apply_validated_combat_card_reward_skip_owned(
         Some(CombatDecisionState::NilrysCodexCardReward { .. }) => {
             // Skipping the offer resumes the paused end-turn queue with no
             // insert: powers, discard, monsters, then the next hand.
+            combat.relic_counters.fairy_consumed = false;
+            combat.relic_counters.fairy_heal_percent = fairy_heal_percent;
             let before = combat.clone();
             let finished = crate::combat::turn::end_player_turn(combat)?;
             let finish_revived_end_turn = !finished.resume_end_turn_after_nilrys_codex;
@@ -3915,7 +3980,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_retrieve_does_not_flush_time_warp_end_turn() {
+    fn discovery_retrieve_flushes_time_warp_end_turn_after_source_settles() {
         use crate::content::cards::{BASH_ID, DISCOVERY_ID, HEAVY_BLADE_ID, SHRUG_IT_OFF_ID};
         use crate::content::monsters::TIME_EATER_ID;
 
@@ -3958,31 +4023,209 @@ mod tests {
         let combat = next.combat.expect("combat remains open");
 
         assert_eq!(
-            combat.player.energy, 2,
-            "energy refill must wait for leftover EndTurn"
+            combat.player.energy, 3,
+            "Time Warp forced end-turn must advance to the next turn and refill energy"
         );
         assert!(
-            combat.time_warp_end_turn,
-            "Time Warp EndTurn stays queued behind UseCardAction"
-        );
-        assert_eq!(
-            combat
-                .piles
-                .hand
-                .iter()
-                .map(|card| card.content_id)
-                .collect::<Vec<_>>(),
-            vec![HEAVY_BLADE_ID, HEAVY_BLADE_ID, BASH_ID, SHRUG_IT_OFF_ID]
+            !combat.time_warp_end_turn,
+            "Time Warp EndTurn must flush once Discovery settles"
         );
         assert!(combat
             .piles
             .exhaust_pile
             .iter()
             .any(|card| card.id == source_id && card.content_id == DISCOVERY_ID));
-        assert!(
-            combat.piles.discard_pile.is_empty(),
-            "same-turn retrieve must not discard the remaining hand"
+        assert_eq!(
+            combat
+                .piles
+                .discard_pile
+                .iter()
+                .map(|card| card.content_id)
+                .collect::<Vec<_>>(),
+            vec![SHRUG_IT_OFF_ID, BASH_ID, HEAVY_BLADE_ID, HEAVY_BLADE_ID],
+            "retrieved card enters hand before Time Warp discards the hand right-to-left"
         );
+    }
+
+    #[test]
+    fn discovery_played_at_time_warp_eleven_flushes_end_turn_on_choose() {
+        use crate::content::cards::{BASH_ID, DISCOVERY_ID, STRIKE_R_ID};
+        use crate::content::monsters::TIME_EATER_ID;
+        use crate::run::{apply_run_decision_action, RunDecisionAction};
+        use crate::CombatAction;
+
+        let mut run = RunState::combat_fixture();
+        let combat = run.combat.as_mut().expect("combat fixture");
+        combat.player.energy = 3;
+        combat.monsters[0].content_id = TIME_EATER_ID;
+        combat.monsters[0].powers.time_warp = 11;
+        combat.monsters[0].hp = 200;
+        combat.monsters[0].max_hp = 200;
+        combat.piles.hand = vec![
+            CardInstance::new(CardId::new(1), DISCOVERY_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+        ];
+        combat.piles.draw_pile = (20..=29)
+            .map(|id| CardInstance::new(CardId::new(id), BASH_ID))
+            .collect();
+        combat.piles.discard_pile.clear();
+
+        let opened = apply_run_decision_action(
+            &run,
+            RunDecisionAction::Combat(CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            }),
+        )
+        .expect("play Discovery as 12th card");
+        let opened_combat = opened.combat.as_ref().expect("combat open");
+        assert!(matches!(
+            opened_combat.decision,
+            Some(CombatDecisionState::DiscoveryCardReward { .. })
+        ));
+        assert_eq!(opened_combat.monsters[0].powers.time_warp, 11);
+
+        let after_choose = apply_combat_card_reward_choice(&opened, 0)
+            .expect("choose Discovery card and flush Time Warp");
+        let after_combat = after_choose.combat.as_ref().expect("combat open");
+        assert_eq!(after_combat.monsters[0].powers.time_warp, 0);
+        assert!(!after_combat.time_warp_end_turn);
+        assert_eq!(after_combat.player.energy, 3);
+        assert!(after_combat
+            .piles
+            .exhaust_pile
+            .iter()
+            .any(|card| card.id == CardId::new(1) && card.content_id == DISCOVERY_ID));
+    }
+
+    #[test]
+    fn discovery_time_warp_refreshes_fairy_state_from_run_before_forced_end_turn() {
+        use crate::combat::MonsterIntent;
+        use crate::content::cards::{BASH_ID, DISCOVERY_ID, SHRUG_IT_OFF_ID};
+        use crate::content::monsters::TIME_EATER_ID;
+        use crate::Potion;
+
+        // Case 1: Fairy was discarded while Discovery modal was open (stale
+        // fairy_heal_percent = 30 on combat, no Fairy in run.potions). Time
+        // Eater's lethal attack must NOT grant a free revival.
+        let mut run = RunState::combat_fixture();
+        run.potions.clear();
+        let combat = run.combat.as_mut().expect("combat fixture");
+        combat.player.authority.hp = 5;
+        combat.player.authority.max_hp = 80;
+        combat.relic_counters.fairy_heal_percent = 30;
+        combat.relic_counters.fairy_consumed = false;
+        combat.time_warp_end_turn = true;
+        combat.monsters[0].content_id = TIME_EATER_ID;
+        combat.monsters[0].hp = 200;
+        combat.monsters[0].max_hp = 200;
+        combat.monsters[0].intent = MonsterIntent::Attack { damage: 20 };
+        combat.piles.hand.clear();
+        combat.piles.draw_pile = (20..=29)
+            .map(|id| CardInstance::new(CardId::new(id), BASH_ID))
+            .collect();
+        combat.decision = Some(CombatDecisionState::DiscoveryCardReward {
+            choices: vec![CardInstance::new(CardId::new(11), SHRUG_IT_OFF_ID)],
+            source_card: Some(CardInstance::new(CardId::new(10), DISCOVERY_ID)),
+            source_card_force_exhaust: false,
+            source_card_play_top: false,
+            pending_actions: Default::default(),
+        });
+
+        let after_discarded_fairy =
+            apply_combat_card_reward_choice(&run, 0).expect("choose Discovery");
+        let after_combat = after_discarded_fairy.combat.expect("combat present");
+        assert_eq!(after_combat.phase, CombatPhase::Lost);
+        assert_eq!(after_combat.player.hp, 0);
+
+        // Case 2: Stale fairy_consumed == true from an earlier Fairy while a
+        // second Fairy sits in run.potions. Surviving Time Eater's attack must
+        // NOT delete the second Fairy from run.potions.
+        let mut run2 = RunState::combat_fixture();
+        run2.potions = vec![Potion::Fairy];
+        let combat2 = run2.combat.as_mut().expect("combat fixture");
+        combat2.player.authority.hp = 60;
+        combat2.player.authority.max_hp = 80;
+        combat2.relic_counters.fairy_consumed = true;
+        combat2.relic_counters.fairy_heal_percent = 0;
+        combat2.time_warp_end_turn = true;
+        combat2.monsters[0].content_id = TIME_EATER_ID;
+        combat2.monsters[0].hp = 200;
+        combat2.monsters[0].max_hp = 200;
+        combat2.monsters[0].intent = MonsterIntent::Attack { damage: 10 };
+        combat2.piles.hand.clear();
+        combat2.piles.draw_pile = (20..=29)
+            .map(|id| CardInstance::new(CardId::new(id), BASH_ID))
+            .collect();
+        combat2.decision = Some(CombatDecisionState::DiscoveryCardReward {
+            choices: vec![CardInstance::new(CardId::new(11), SHRUG_IT_OFF_ID)],
+            source_card: Some(CardInstance::new(CardId::new(10), DISCOVERY_ID)),
+            source_card_force_exhaust: false,
+            source_card_play_top: false,
+            pending_actions: Default::default(),
+        });
+
+        let after_survive = apply_combat_card_reward_choice(&run2, 0).expect("choose Discovery");
+        assert_eq!(
+            after_survive.potions,
+            vec![Potion::Fairy],
+            "stale fairy_consumed must not delete an unused Fairy potion"
+        );
+    }
+
+    #[test]
+    fn foreign_influence_choose_and_skip_flush_time_warp_end_turn() {
+        use crate::content::cards::{BASH_ID, FOREIGN_INFLUENCE_ANY_COLOR_ID, STRIKE_R_ID};
+        use crate::content::monsters::TIME_EATER_ID;
+
+        let make_run = || {
+            let mut run = RunState::combat_fixture();
+            let combat = run.combat.as_mut().expect("combat fixture");
+            combat.player.energy = 1;
+            combat.time_warp_end_turn = true;
+            combat.monsters[0].content_id = TIME_EATER_ID;
+            combat.monsters[0].hp = 200;
+            combat.monsters[0].max_hp = 200;
+            combat.piles.hand = vec![CardInstance::new(CardId::new(1), STRIKE_R_ID)];
+            combat.piles.draw_pile = (20..=29)
+                .map(|id| CardInstance::new(CardId::new(id), BASH_ID))
+                .collect();
+            combat.piles.discard_pile.clear();
+            combat.decision = Some(CombatDecisionState::ForeignInfluenceCardReward {
+                choices: vec![CardInstance::new(CardId::new(11), STRIKE_R_ID)],
+                source_card: Some(CardInstance::new(
+                    CardId::new(10),
+                    FOREIGN_INFLUENCE_ANY_COLOR_ID,
+                )),
+                upgraded: false,
+                pending_actions: std::collections::VecDeque::from([
+                    crate::InternalAction::SettleForeignInfluenceSource,
+                ]),
+            });
+            run
+        };
+
+        let chosen = apply_combat_card_reward_choice(&make_run(), 0)
+            .expect("Foreign Influence choice flushes Time Warp");
+        let chosen_combat = chosen.combat.expect("combat open");
+        assert!(!chosen_combat.time_warp_end_turn);
+        assert_eq!(chosen_combat.player.energy, 3);
+        assert!(chosen_combat
+            .piles
+            .exhaust_pile
+            .iter()
+            .any(|card| card.id == CardId::new(10)));
+
+        let skipped = apply_validated_combat_card_reward_skip_owned(make_run())
+            .expect("Foreign Influence skip flushes Time Warp");
+        let skipped_combat = skipped.combat.expect("combat open");
+        assert!(!skipped_combat.time_warp_end_turn);
+        assert_eq!(skipped_combat.player.energy, 3);
+        assert!(skipped_combat
+            .piles
+            .exhaust_pile
+            .iter()
+            .any(|card| card.id == CardId::new(10)));
     }
 
     #[test]

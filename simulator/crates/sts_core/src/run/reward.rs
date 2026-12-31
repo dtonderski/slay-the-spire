@@ -1901,6 +1901,23 @@ pub fn apply_combat_action_on_run(run: &RunState, action: CombatAction) -> SimRe
     apply_validated_combat_action_on_owned_run(run.clone(), action)
 }
 
+pub(crate) fn fairy_heal_percent_for_combat(
+    run: &RunState,
+    combat: &crate::combat::CombatState,
+) -> i32 {
+    let relics = &combat.player.authority.relics;
+    if run.potions.contains(&Potion::Fairy) && !relics.contains(&Relic::MarkOfBloom) {
+        FAIRY_HEAL_PERCENT
+            * if relics.contains(&Relic::SacredBark) {
+                2
+            } else {
+                1
+            }
+    } else {
+        0
+    }
+}
+
 pub(crate) fn apply_validated_combat_action_on_owned_run(
     mut next: RunState,
     action: CombatAction,
@@ -1915,21 +1932,8 @@ pub(crate) fn apply_validated_combat_action_on_owned_run(
         .ok_or(SimError::InvalidState("combat state is missing"))?
         .clone();
     combat_for_action.relic_counters.fairy_consumed = false;
-    combat_for_action.relic_counters.fairy_heal_percent = if next
-        .occupied_potion_slots()
-        .iter()
-        .any(|(_, potion)| *potion == Potion::Fairy)
-        && !next.has_mark_of_bloom()
-    {
-        FAIRY_HEAL_PERCENT
-            * if next.relics.contains(&Relic::SacredBark) {
-                2
-            } else {
-                1
-            }
-    } else {
-        0
-    };
+    combat_for_action.relic_counters.fairy_heal_percent =
+        fairy_heal_percent_for_combat(&next, &combat_for_action);
 
     // Settlement compares combat-local deltas against the pre-transition
     // combat. This clone is deliberately scoped below RunState ownership.
