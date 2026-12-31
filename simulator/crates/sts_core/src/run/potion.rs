@@ -5343,4 +5343,206 @@ mod tests {
             "Burning Pact entered discard before Snecko Oil's DrawCards(5) shuffled and drew it"
         );
     }
+
+    #[test]
+    fn run_level_confirm_paths_generate_dead_branch_once_before_dark_embrace() {
+        // 1. Corrupted Armaments CONFIRM
+        let mut run = RunState::combat_fixture_with_relics(vec![Relic::DeadBranch]);
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.player.energy = 3;
+            combat.player.powers.corruption = 1;
+            combat.player.powers.dark_embrace = 1;
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(1), crate::content::cards::ARMAMENTS_ID),
+                CardInstance::new(CardId::new(2), STRIKE_R_ID),
+                CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            ];
+            combat.piles.draw_pile = vec![CardInstance::new(CardId::new(4), BASH_ID)];
+            combat.piles.discard_pile.clear();
+            combat.piles.exhaust_pile.clear();
+        }
+        let opened = apply_combat_action_on_run(
+            &run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Armaments opens hand select");
+        let chosen = crate::apply_run_decision_action(
+            &opened,
+            crate::RunDecisionAction::Run(RunAction::ChooseHandSelect { index: 0 }),
+        )
+        .expect("choose Strike_R");
+        let confirmed = crate::apply_run_decision_action(
+            &chosen,
+            crate::RunDecisionAction::Run(RunAction::ConfirmHandSelect),
+        )
+        .expect("confirm Armaments");
+        let combat = confirmed.combat.as_ref().expect("combat");
+        combat.validate().expect("valid Armaments confirm");
+        assert_eq!(combat.piles.hand.len(), 4);
+        assert_eq!(
+            combat.piles.hand.iter().filter(|c| c.combat_only).count(),
+            1,
+            "run/potion.rs must not double-generate Dead Branch for Armaments"
+        );
+        assert!(combat.piles.hand[2].combat_only);
+        assert_eq!(combat.piles.hand[3].id, CardId::new(4));
+
+        // 2. Corrupted Dual Wield CONFIRM
+        let mut run = RunState::combat_fixture_with_relics(vec![Relic::DeadBranch]);
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.player.energy = 3;
+            combat.player.powers.corruption = 1;
+            combat.player.powers.dark_embrace = 1;
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(1), crate::content::cards::DUAL_WIELD_ID),
+                CardInstance::new(CardId::new(2), STRIKE_R_ID),
+                CardInstance::new(CardId::new(3), CLEAVE_ID),
+            ];
+            combat.piles.draw_pile = vec![CardInstance::new(CardId::new(4), BASH_ID)];
+            combat.piles.discard_pile.clear();
+            combat.piles.exhaust_pile.clear();
+        }
+        let opened = apply_combat_action_on_run(
+            &run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Dual Wield opens hand select");
+        let chosen = crate::apply_run_decision_action(
+            &opened,
+            crate::RunDecisionAction::Run(RunAction::ChooseHandSelect { index: 0 }),
+        )
+        .expect("choose Strike_R");
+        let confirmed = crate::apply_run_decision_action(
+            &chosen,
+            crate::RunDecisionAction::Run(RunAction::ConfirmHandSelect),
+        )
+        .expect("confirm Dual Wield");
+        let combat = confirmed.combat.as_ref().expect("combat");
+        combat.validate().expect("valid Dual Wield confirm");
+        assert_eq!(combat.piles.hand.len(), 5);
+        assert_eq!(
+            combat.piles.hand.iter().filter(|c| c.combat_only).count(),
+            2,
+            "Dual Wield produces 1 copy + 1 Dead Branch card (no double-generation)"
+        );
+        assert!(combat.piles.hand[3].combat_only);
+        assert_eq!(combat.piles.hand[4].id, CardId::new(4));
+
+        // 3. True Grit+ CONFIRM
+        let mut run = RunState::combat_fixture_with_relics(vec![Relic::DeadBranch]);
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.player.energy = 3;
+            combat.player.powers.dark_embrace = 1;
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(1), crate::content::cards::TRUE_GRIT_PLUS_ID),
+                CardInstance::new(CardId::new(2), STRIKE_R_ID),
+                CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            ];
+            combat.piles.draw_pile = vec![CardInstance::new(CardId::new(4), BASH_ID)];
+            combat.piles.discard_pile.clear();
+            combat.piles.exhaust_pile.clear();
+        }
+        let opened = apply_combat_action_on_run(
+            &run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("True Grit+ opens exhaust select");
+        let chosen = apply_exhaust_select_choice(&opened, 0).expect("choose Strike_R");
+        let confirmed = apply_exhaust_select_confirm(&chosen).expect("confirm True Grit+");
+        let combat = confirmed.combat.as_ref().expect("combat");
+        combat.validate().expect("valid True Grit+ confirm");
+        assert_eq!(combat.piles.hand.len(), 3);
+        assert_eq!(
+            combat.piles.hand.iter().filter(|c| c.combat_only).count(),
+            1,
+            "run/potion.rs must not double-generate Dead Branch for True Grit+"
+        );
+        assert!(combat.piles.hand[1].combat_only);
+        assert_eq!(combat.piles.hand[2].id, CardId::new(4));
+
+        // 4. Exhume CHOOSE (auto-confirm)
+        let mut run = RunState::combat_fixture_with_relics(vec![Relic::DeadBranch]);
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.player.energy = 3;
+            combat.player.powers.dark_embrace = 1;
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(1), EXHUME_ID),
+                CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            ];
+            combat.piles.exhaust_pile = vec![
+                CardInstance::new(CardId::new(3), DEFEND_R_ID),
+                CardInstance::new(CardId::new(4), CLEAVE_ID),
+            ];
+            combat.piles.draw_pile = vec![CardInstance::new(CardId::new(5), BASH_ID)];
+            combat.piles.discard_pile.clear();
+        }
+        let opened = apply_combat_action_on_run(
+            &run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Exhume opens exhaust select");
+        let confirmed =
+            apply_exhaust_select_choice(&opened, 0).expect("Exhume choose auto-confirms");
+        let combat = confirmed.combat.as_ref().expect("combat");
+        combat.validate().expect("valid Exhume confirm");
+        assert_eq!(combat.piles.hand.len(), 4);
+        assert_eq!(
+            combat.piles.hand.iter().filter(|c| c.combat_only).count(),
+            1,
+            "run/potion.rs must not double-generate Dead Branch for Exhume"
+        );
+        assert!(combat.piles.hand[2].combat_only);
+        assert_eq!(combat.piles.hand[3].id, CardId::new(5));
+
+        // 5. Elixir CONFIRM
+        let mut run = RunState::combat_fixture_with_relics(vec![Relic::DeadBranch]);
+        run.potions = vec![Potion::Elixir];
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.player.powers.dark_embrace = 1;
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(1), STRIKE_R_ID),
+                CardInstance::new(CardId::new(2), DEFEND_R_ID),
+            ];
+            combat.piles.draw_pile = vec![CardInstance::new(CardId::new(3), BASH_ID)];
+            combat.piles.discard_pile.clear();
+            combat.piles.exhaust_pile.clear();
+        }
+        let opened = apply_potion_action(
+            &run,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Elixir opens exhaust select");
+        let chosen = apply_exhaust_select_choice(&opened, 0).expect("choose Strike_R");
+        let confirmed = apply_exhaust_select_confirm(&chosen).expect("confirm Elixir");
+        let combat = confirmed.combat.as_ref().expect("combat");
+        combat.validate().expect("valid Elixir confirm");
+        assert_eq!(combat.piles.hand.len(), 3);
+        assert_eq!(
+            combat.piles.hand.iter().filter(|c| c.combat_only).count(),
+            1,
+            "run/potion.rs must not double-generate Dead Branch for Elixir"
+        );
+        assert!(combat.piles.hand[1].combat_only);
+        assert_eq!(combat.piles.hand[2].id, CardId::new(3));
+    }
 }

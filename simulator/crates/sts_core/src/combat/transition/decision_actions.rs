@@ -160,10 +160,15 @@ pub(super) fn await_hand_select(
                     if state.card_in_use == Some(source_card_id) {
                         state.card_in_use = None;
                     }
-                    super::apply_on_exhaust_effects(state, source_card_id)?;
+                    let _ = super::apply_purity_card_exhausted(state, source_card_id)?;
                 } else {
                     state.piles.hand.push(source);
-                    super::move_delayed_played_source_with_strange_spoon(state, source_card_id)?;
+                    let _ = super::move_delayed_played_source_with_exhaust_policy(
+                        state,
+                        source_card_id,
+                        true,
+                        false,
+                    )?;
                 }
             }
             state.play_top_force_exhaust_active = false;
@@ -175,12 +180,13 @@ pub(super) fn await_hand_select(
         if eligible.len() == 1 {
             // DualWieldAction auto-applies when only one Attack/Power remains.
             // CommunicationMod therefore never publishes a HAND_SELECT frame.
-            super::confirm_dual_wield_select(
+            let _ = super::confirm_dual_wield_select(
                 state,
                 source_card_id,
                 eligible[0],
                 dual_wield_restore_on_confirm,
                 dual_wield_force_exhaust,
+                true,
             )?;
             return Ok(Vec::new());
         }
