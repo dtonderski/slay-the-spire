@@ -919,6 +919,27 @@ pub fn target_boss_combat_gold(rng: &mut StsRng) -> i32 {
         + rng.random_int_range(BOSS_COMBAT_GOLD_VARIANCE_MIN, BOSS_COMBAT_GOLD_VARIANCE_MAX)
 }
 
+/// AbstractRoom.update: A13+ scales boss combat gold by MathUtils.round(tmp * 0.75f)
+/// before Golden Idol applies its +25% bonus.
+pub(crate) fn scale_boss_combat_gold_for_ascension(gold: i32, ascension: u8) -> i32 {
+    if ascension >= 13 {
+        (gold as f32 * 0.75_f32 + 0.5_f32).floor() as i32
+    } else {
+        gold
+    }
+}
+
+/// AbstractDungeon.dungeonTransitionSetup: on act transition, A0-A4 heals to full,
+/// A5+ heals MathUtils.round((maxHealth - currentHealth) * 0.75f).
+pub(crate) fn apply_inter_act_heal(run: &mut RunState) -> SimResult<()> {
+    let heal_amount = if run.ascension >= 5 {
+        ((run.max_hp - run.hp).max(0) as f32 * 0.75_f32 + 0.5_f32).floor() as i32
+    } else {
+        run.max_hp
+    };
+    run.heal_player(heal_amount)
+}
+
 pub(crate) fn combat_gold_offer_with_relics(run: &RunState, amount: i32) -> i32 {
     if run.relics.contains(&Relic::GoldenIdol) {
         amount + (amount as f32 * 0.25).round() as i32
@@ -1608,7 +1629,10 @@ fn enter_boss_combat_reward_screen_inner(run: &mut RunState) -> SimResult<()> {
     run.reserve_card_instance_ids(reward_card_choice_count(run))?;
     let continuation = combat_reward_continuation(run);
     let mut misc_rng = run.rng_for_stream(RunRngStream::Misc);
-    let gold_offer = combat_gold_offer_with_relics(run, target_boss_combat_gold(&mut misc_rng));
+    let gold_offer = combat_gold_offer_with_relics(
+        run,
+        scale_boss_combat_gold_for_ascension(target_boss_combat_gold(&mut misc_rng), run.ascension),
+    );
     run.store_rng_counter(RunRngStream::Misc, &misc_rng);
     let mut potion_rng = run.rng_for_stream(RunRngStream::Potion);
     let potion_capacity = run.potion_capacity();
@@ -1703,20 +1727,24 @@ fn enter_next_act_map(run: &mut RunState) -> SimResult<()> {
     run.event_room_treasure_chance =
         crate::run::state::EventRoomChance::new(DEFAULT_EVENT_ROOM_TREASURE_CHANCE);
     if next_act == 2 {
-        let (mut map, map_rng) = crate::map::target::generate_target_fixed_map_with_rng(
-            run.reward_rng_seed as i64,
-            TargetMapAct::City,
-        );
+        let (mut map, map_rng) =
+            crate::map::target::generate_target_fixed_map_with_rng_for_ascension(
+                run.reward_rng_seed as i64,
+                TargetMapAct::City,
+                run.ascension,
+            );
         map.floor = run.current_floor as u32;
         run.map = Some(map);
         run.map_rng = Some(map_rng);
         generate_city_encounters_for_next_act(run)?;
         run.current_act = 2;
     } else if next_act == 3 {
-        let (mut map, map_rng) = crate::map::target::generate_target_fixed_map_with_rng(
-            run.reward_rng_seed as i64,
-            TargetMapAct::Beyond,
-        );
+        let (mut map, map_rng) =
+            crate::map::target::generate_target_fixed_map_with_rng_for_ascension(
+                run.reward_rng_seed as i64,
+                TargetMapAct::Beyond,
+                run.ascension,
+            );
         map.floor = run.current_floor as u32;
         run.map = Some(map);
         run.map_rng = Some(map_rng);
@@ -1738,9 +1766,7 @@ fn enter_next_act_map(run: &mut RunState) -> SimResult<()> {
     run.colorless_card_pool.clear();
     // Relic pools persist across dungeon constructors after Exordium initializes
     // them; TheCity, TheBeyond, and TheEnding do not call initializeRelicList.
-    if !run.has_mark_of_bloom() {
-        run.hp = run.max_hp;
-    }
+    apply_inter_act_heal(run)?;
     let final_act_available = run.final_act_available;
     run.set_final_act_available(final_act_available)?;
     Ok(())
@@ -4991,5 +5017,52 @@ mod tests {
             Err(SimError::InvalidState("stolen gold reward overflows i32"))
         );
         assert_eq!(run, before);
+    }
+
+    #[test]
+    fn a5_inter_act_heal_restores_75_percent_missing_hp_and_respects_bloom() {
+        let mut a4 = RunState::try_seeded_ironclad(7, 4).expect("A4 run");
+        a4.max_hp = 80;
+        a4.hp = 30;
+        enter_next_act_map(&mut a4).expect("A4 transition");
+        assert_eq!(a4.hp, 80);
+
+        let mut a5 = RunState::try_seeded_ironclad(7, 5).expect("A5 run");
+        a5.max_hp = 80;
+        a5.hp = 30;
+        // missing = 50, 50 * 0.75 = 37.5 -> MathUtils.round = 38 -> 68
+        enter_next_act_map(&mut a5).expect("A5 transition to Act 2");
+        assert_eq!(a5.hp, 68);
+
+        a5.hp = 10;
+        a5.final_act_available = Some(true);
+        a5.has_emerald_key = true;
+        a5.has_ruby_key = true;
+        a5.has_sapphire_key = true;
+        a5.current_act = 3;
+        // missing = 70, 70 * 0.75 = 52.5 -> MathUtils.round = 53 -> 63
+        crate::run::event::enter_act4_map(&mut a5).expect("A5 transition to Act 4");
+        assert_eq!(a5.hp, 63);
+
+        a5.hp = 20;
+        a5.relics.push(Relic::MarkOfBloom);
+        a5.current_act = 1;
+        enter_next_act_map(&mut a5).expect("Mark of the Bloom blocks A5 heal");
+        assert_eq!(a5.hp, 20);
+    }
+
+    #[test]
+    fn a13_scales_boss_combat_gold_before_golden_idol() {
+        assert_eq!(scale_boss_combat_gold_for_ascension(100, 12), 100);
+        assert_eq!(scale_boss_combat_gold_for_ascension(100, 13), 75);
+        // 95 * 0.75 = 71.25 -> 71; Golden Idol adds round(71 * 0.25) = 18 -> 89
+        let mut run = RunState::try_seeded_ironclad(7, 13).expect("A13 run");
+        run.relics.push(Relic::GoldenIdol);
+        let scaled = scale_boss_combat_gold_for_ascension(95, run.ascension);
+        assert_eq!(scaled, 71);
+        assert_eq!(combat_gold_offer_with_relics(&run, scaled), 89);
+        // 99 * 0.75 = 74.25 -> 74; 105 * 0.75 = 78.75 -> 79
+        assert_eq!(scale_boss_combat_gold_for_ascension(99, 13), 74);
+        assert_eq!(scale_boss_combat_gold_for_ascension(105, 13), 79);
     }
 }

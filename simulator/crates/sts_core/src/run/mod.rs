@@ -42,10 +42,11 @@ pub use neow::{
     apply_neow_boss_swap, apply_neow_relic_reward, apply_neow_simple_drawback,
     apply_neow_simple_reward, generate_neow_card_reward, generate_neow_card_reward_with_rng,
     generate_neow_colorless_reward_with_card_rng_counter, generate_neow_colorless_reward_with_rng,
-    generate_neow_options, generate_neow_three_potions, generate_neow_three_potions_with_rng,
-    generate_neow_transform_reward, generate_neow_transform_reward_with_rng, open_neow_reward_grid,
-    GeneratedNeowOption, NeowBossSwapReward, NeowCardReward, NeowColorlessReward, NeowDrawback,
-    NeowPotionReward, NeowRelicReward, NeowRewardType, NeowTransformReward,
+    generate_neow_options, generate_neow_options_with_hp, generate_neow_three_potions,
+    generate_neow_three_potions_with_rng, generate_neow_transform_reward,
+    generate_neow_transform_reward_with_rng, open_neow_reward_grid, GeneratedNeowOption,
+    NeowBossSwapReward, NeowCardReward, NeowColorlessReward, NeowDrawback, NeowPotionReward,
+    NeowRelicReward, NeowRewardType, NeowTransformReward,
 };
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use potion::apply_potion_action;
