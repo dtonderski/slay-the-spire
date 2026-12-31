@@ -93,10 +93,12 @@ pub const GOLDEN_IDOL_MAX_HP_LOSS_PERCENT: f32 = 0.08;
 pub const GOLDEN_IDOL_A15_HP_LOSS_PERCENT: f32 = 0.35;
 pub const GOLDEN_IDOL_A15_MAX_HP_LOSS_PERCENT: f32 = 0.10;
 pub const SSSSSERPENT_GOLD: i32 = 175;
+pub const SSSSSERPENT_A15_GOLD: i32 = 150;
 pub const FACE_TRADER_GOLD: i32 = 75;
 pub const FACE_TRADER_A15_GOLD: i32 = 50;
 pub const BIG_FISH_MAX_HP_GAIN: i32 = 5;
 pub const SHINING_LIGHT_HP_PERCENT: f32 = 0.20;
+pub const SHINING_LIGHT_A15_HP_PERCENT: f32 = 0.30;
 pub const THE_LIBRARY_HEAL_PERCENT: f32 = 0.33;
 pub const THE_LIBRARY_A15_HEAL_PERCENT: f32 = 0.20;
 pub const THE_LIBRARY_READ_CARD_COUNT: usize = 20;
@@ -134,8 +136,22 @@ pub fn golden_shrine_gold(ascension: u8) -> i32 {
 }
 
 #[must_use]
-pub fn shining_light_hp_loss(max_hp: i32) -> i32 {
-    (max_hp as f32 * SHINING_LIGHT_HP_PERCENT).round() as i32
+pub fn ssssserpent_gold(ascension: u8) -> i32 {
+    if ascension >= 15 {
+        SSSSSERPENT_A15_GOLD
+    } else {
+        SSSSSERPENT_GOLD
+    }
+}
+
+#[must_use]
+pub fn shining_light_hp_loss(max_hp: i32, ascension: u8) -> i32 {
+    let percent = if ascension >= 15 {
+        SHINING_LIGHT_A15_HP_PERCENT
+    } else {
+        SHINING_LIGHT_HP_PERCENT
+    };
+    (max_hp as f32 * percent + 0.5_f32).floor() as i32
 }
 
 #[must_use]
@@ -165,7 +181,7 @@ pub fn golden_idol_max_hp_loss(max_hp: i32, ascension: u8) -> i32 {
     } else {
         GOLDEN_IDOL_MAX_HP_LOSS_PERCENT
     };
-    (max_hp as f32 * percent) as i32
+    ((max_hp as f32 * percent) as i32).max(1)
 }
 
 fn open_the_library_read_grid(run: &mut RunState) -> SimResult<()> {
@@ -193,14 +209,16 @@ fn open_the_library_read_grid(run: &mut RunState) -> SimResult<()> {
 }
 
 fn roll_mausoleum_curses_player(run: &mut RunState) -> bool {
-    if run.ascension >= 15 {
-        return true;
-    }
-
+    // TheMausoleum.buttonEffect always calls miscRng.randomBoolean() before
+    // forcing result = true at A15+.
     let mut misc_rng = StsRng::with_counter(run.misc_rng_seed as i64, run.misc_rng_counter);
     let cursed = misc_rng.random_bool();
     run.misc_rng_counter = misc_rng.counter();
-    cursed
+    if run.ascension >= 15 {
+        true
+    } else {
+        cursed
+    }
 }
 
 #[must_use]
@@ -10911,5 +10929,40 @@ mod tests {
         assert!(after_leave.event.is_none(), "event={:?}", after_leave.event);
         assert_eq!(after_leave.phase, RunPhase::Idle);
         assert!(after_leave.deck.iter().any(|c| c.content_id == SHAME_ID));
+    }
+
+    #[test]
+    fn a15_events_shining_light_sssserpent_mausoleum_and_golden_idol() {
+        // Shining Light: MathUtils.round(maxHealth * (0.30 if A15+ else 0.20))
+        assert_eq!(shining_light_hp_loss(80, 14), 16);
+        assert_eq!(shining_light_hp_loss(75, 15), 23); // 75 * 0.30 = 22.5 -> 23
+
+        // Sssserpent: 150 gold on A15+ vs 175 below
+        assert_eq!(ssssserpent_gold(14), 175);
+        assert_eq!(ssssserpent_gold(15), 150);
+        let mut serpent_run = RunState::seeded_ironclad(1, 15);
+        serpent_run.phase = RunPhase::Event;
+        serpent_run.event = Some(EventScreen {
+            event: Event::TheSsssserpent,
+            choices: sssssserpent_choices(1),
+            stage: 1,
+            event_data: 0,
+        });
+        let start_gold = serpent_run.gold;
+        let accepted = apply_event_action(&serpent_run, EventAction::Choose { choice_index: 0 })
+            .expect("Sssserpent A15 accept");
+        assert_eq!(accepted.gold, start_gold + 150);
+
+        // The Mausoleum: always consumes miscRng.randomBoolean() even at A15+,
+        // then forces cursed = true.
+        let mut maus_run = RunState::seeded_ironclad(1, 15);
+        let before_counter = maus_run.misc_rng_counter;
+        assert!(roll_mausoleum_curses_player(&mut maus_run));
+        assert_eq!(maus_run.misc_rng_counter, before_counter + 1);
+
+        // Golden Idol: maxHpLoss is clamped to >= 1.
+        assert_eq!(golden_idol_max_hp_loss(5, 15), 1);
+        assert_eq!(golden_idol_max_hp_loss(5, 0), 1);
+        assert_eq!(golden_idol_max_hp_loss(75, 15), 7);
     }
 }
