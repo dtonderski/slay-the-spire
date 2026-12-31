@@ -211,16 +211,43 @@ fn reduce_blood_for_blood_costs_in_cards(
             continue;
         }
         if card.content_id == BLOOD_FOR_BLOOD_ID || card.content_id == BLOOD_FOR_BLOOD_PLUS_ID {
+            let old_reduction = card.blood_for_blood_cost_reduction;
             card.blood_for_blood_cost_reduction =
-                card.blood_for_blood_cost_reduction.checked_add(1).ok_or(
-                    crate::SimError::InvalidState("Blood for Blood cost reduction overflows i32"),
-                )?;
-            // BloodForBlood.tookDamage calls AbstractCard.updateCost(-1).
-            // updateCost preserves the difference between the printed cost
-            // and costForTurn, so a card with a temporary current-turn
-            // cost must lower that value along with its combat reduction.
+                old_reduction
+                    .checked_add(1)
+                    .ok_or(crate::SimError::InvalidState(
+                        "Blood for Blood cost reduction overflows i32",
+                    ))?;
+            // BloodForBlood.tookDamage calls AbstractCard.updateCost(-1):
+            //   tmpCost = max(0, this.cost - 1);
+            //   if (tmpCost != this.cost) {
+            //       this.cost = tmpCost;
+            //       this.costForTurn = max(0, this.cost - (oldCost - oldCostForTurn));
+            //   }
+            // When a turn-only override hides an underlying combat cost (e.g.
+            // Confusion + Enlightenment or Armaments after Mummified Hand),
+            // reduce both the hidden combat cost and the current-turn cost
+            // whenever the underlying cost was positive (FIDL00729).
             if let Some(temp_cost) = card.temp_cost.as_mut() {
-                *temp_cost = temp_cost.saturating_sub(1);
+                if card.temp_cost_turn_only {
+                    if let Some(under) = card.combat_cost_under_turn_override.as_mut() {
+                        if *under > 0 {
+                            *under -= 1;
+                            *temp_cost = temp_cost.saturating_sub(1);
+                        }
+                    } else {
+                        let base_printed = if card.content_id == BLOOD_FOR_BLOOD_ID {
+                            4
+                        } else {
+                            3
+                        };
+                        if base_printed - old_reduction > 0 {
+                            *temp_cost = temp_cost.saturating_sub(1);
+                        }
+                    }
+                } else {
+                    *temp_cost = temp_cost.saturating_sub(1);
+                }
             }
         }
     }
@@ -284,6 +311,61 @@ mod tests {
             crate::combat::cost::effective_card_cost(&state.piles.hand[0]),
             Ok(1)
         );
+    }
+
+    #[test]
+    fn blood_for_blood_damage_reduces_hidden_combat_cost_under_turn_override_and_after_upgrade() {
+        // FIDL00729: Confusion sets Blood for Blood to cost=3, Enlightenment
+        // sets costForTurn=1 (combat_cost_under_turn_override=Some(3)). Taking
+        // HP loss must reduce the hidden combat cost (3 -> 2) as well as
+        // costForTurn (1 -> 0) so the next turn starts at 2, not 3.
+        let mut state = CombatState::initial_fixture();
+        let mut confused = CardInstance::new(CardId::new(100), BLOOD_FOR_BLOOD_ID);
+        confused.temp_cost = Some(1);
+        confused.temp_cost_turn_only = true;
+        confused.combat_cost_under_turn_override = Some(3);
+        state.piles.hand = vec![confused];
+
+        apply_player_hp_loss_hooks(&mut state, 1).expect("Blood for Blood reduction succeeds");
+        assert_eq!(state.piles.hand[0].temp_cost, Some(0));
+        assert_eq!(state.piles.hand[0].combat_cost_under_turn_override, Some(2));
+        assert_eq!(
+            crate::combat::cost::printed_card_cost(&state.piles.hand[0]),
+            Ok(2)
+        );
+
+        // Unconfused Blood for Blood (reduction=2, live cost=2) hit by
+        // Mummified Hand (costForTurn=0), upgraded by Armaments (cost=1), then
+        // takes 1 HP damage before end of turn -> hidden cost drops 1 -> 0.
+        let mut mummified = CardInstance::new(CardId::new(101), BLOOD_FOR_BLOOD_ID);
+        mummified.blood_for_blood_cost_reduction = 2;
+        mummified.temp_cost = Some(0);
+        mummified.temp_cost_turn_only = true;
+        let upgraded = crate::content::cards::upgrade_card_instance(mummified)
+            .expect("upgrade succeeds")
+            .expect("Blood for Blood is upgradeable");
+        assert_eq!(upgraded.combat_cost_under_turn_override, Some(1));
+        state.piles.hand = vec![upgraded];
+
+        apply_player_hp_loss_hooks(&mut state, 1).expect("post-upgrade reduction succeeds");
+        assert_eq!(state.piles.hand[0].temp_cost, Some(0));
+        assert_eq!(state.piles.hand[0].combat_cost_under_turn_override, Some(0));
+        assert_eq!(
+            crate::combat::cost::printed_card_cost(&state.piles.hand[0]),
+            Ok(0)
+        );
+
+        // Taking HP damage when underlying cost is already 0 must not change
+        // a positive costForTurn (AbstractCard.updateCost checks tmpCost != cost).
+        let mut zero_under = CardInstance::new(CardId::new(102), BLOOD_FOR_BLOOD_PLUS_ID);
+        zero_under.temp_cost = Some(2);
+        zero_under.temp_cost_turn_only = true;
+        zero_under.combat_cost_under_turn_override = Some(0);
+        state.piles.hand = vec![zero_under];
+
+        apply_player_hp_loss_hooks(&mut state, 1).expect("zero underlying cost is no-op");
+        assert_eq!(state.piles.hand[0].temp_cost, Some(2));
+        assert_eq!(state.piles.hand[0].combat_cost_under_turn_override, Some(0));
     }
 
     #[test]
