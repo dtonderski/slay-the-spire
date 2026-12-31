@@ -448,6 +448,89 @@ class TestV1Correctness(unittest.TestCase):
                 sub_l, _ = actor.logits(sub)
                 self.assertTrue(torch.allclose(sub_l[0, :ns], solo_s_l[0, :ns], atol=1e-5))
 
+    def test_pile_folding_forward_and_backward_exact_equivalence(self) -> None:
+        """Multiplicity-aware pile folding preserves exact forward outputs and gradients while bounding tokens."""
+        from unittest.mock import patch
+
+        import combat_encoder
+
+        states = []
+        for s in ("101", "102"):
+            st = State.new(s, ascension=0, final_act=False)
+            dec = st.decision()
+            while dec.observation.kind != "combat":
+                dec = st.step(dec.actions[0])
+            states.append(st)
+
+        raw = NumericBatch(State.numeric_decisions(states))
+        decs = [st.decision() for st in states]
+        ctxs = np.zeros((2, RUN_CONTEXT_DIM), dtype=np.float32)
+
+        # Inject 150 identical copies of a card into owner 0's exhaust pile and 1 copy into owner 1's exhaust pile.
+        draw_tbl = raw.table("draw", 18)
+        sample_row = draw_tbl[draw_tbl[:, 0] == 0][0:1].copy()
+        dup_rows = np.repeat(sample_row, 150, axis=0)
+        other_row = sample_row.copy()
+        other_row[0, 0] = 1
+        raw.tables["exhaust"] = np.concatenate([dup_rows, other_row], axis=0)
+
+        revs = [d.revision for d in decs]
+        counts = [len(d.actions) for d in decs]
+        folded, _ = build_combat_batch(raw, ctxs, revs, counts)
+        with patch.object(combat_encoder, "_PILE_FOLD_MIN_LEN", 10_000):
+            unfolded, _ = build_combat_batch(raw, ctxs, revs, counts)
+
+        self.assertTrue(folded.has_pile_dups)
+        self.assertFalse(unfolded.has_pile_dups)
+        self.assertGreater(unfolded.pile_ids.shape[1], 150)
+        self.assertLess(folded.pile_ids.shape[1], 32)
+
+        dev = torch.device("cpu")
+        tf = folded.to_device(dev)
+        tu = unfolded.to_device(dev)
+
+        torch.manual_seed(7)
+        actor_f = CombatActor(width=32, layers=2, heads=4)
+        actor_u = CombatActor(width=32, layers=2, heads=4)
+        actor_u.load_state_dict(actor_f.state_dict())
+        actor_f.eval()
+        actor_u.eval()
+
+        lf, vf = actor_f.logits(tf)
+        lu, vu = actor_u.logits(tu)
+        self.assertTrue(torch.equal(vf, vu))
+        self.assertLess((lf[vf] - lu[vu]).abs().max().item(), 1e-5)
+
+        weights = torch.linspace(0.5, 1.5, int(vf.sum()))
+        (lf[vf] * weights).sum().backward()
+        (lu[vu] * weights).sum().backward()
+        for (name, pf), (_, pu) in zip(actor_f.named_parameters(), actor_u.named_parameters(), strict=True):
+            if pu.grad is None:
+                self.assertIsNone(pf.grad, name)
+            else:
+                assert pf.grad is not None
+                self.assertLess((pf.grad - pu.grad).abs().max().item(), 1e-5, name)
+
+        # Merging a folded batch with an unfolded batch preserves exact outputs.
+        raw_plain = NumericBatch(State.numeric_decisions(states[:1]))
+        plain, _ = build_combat_batch(raw_plain, ctxs[:1], revs[:1], counts[:1])
+        self.assertFalse(plain.has_pile_dups)
+        merged = merge_combat_batches([folded, plain], dev)
+        self.assertTrue(merged.has_pile_dups)
+        with torch.no_grad():
+            lm, vm = actor_f.logits(merged)
+            lp, vp = actor_f.logits(plain.to_device(dev))
+        self.assertLess((lm[0, vm[0]] - lu[0, vu[0]]).abs().max().item(), 1e-5)
+        self.assertLess((lm[1, vm[1]] - lu[1, vu[1]]).abs().max().item(), 1e-5)
+        self.assertLess((lm[2, vm[2]] - lp[0, vp[0]]).abs().max().item(), 1e-5)
+
+        # index_select preserves exact outputs when slicing out a subset of rows.
+        sub = tf.index_select(np.array([0], dtype=np.int64), torch.tensor([0], device=dev))
+        self.assertTrue(sub.has_pile_dups)
+        with torch.no_grad():
+            ls, vs = actor_f.logits(sub)
+        self.assertLess((ls[0, vs[0]] - lu[0, vu[0]]).abs().max().item(), 1e-5)
+
     def test_vectorized_macro_matches_reference_forward_and_grads(self) -> None:
         """Vectorized MacroActor matches a per-row scalar reference in forward and gradients."""
         torch.manual_seed(11)

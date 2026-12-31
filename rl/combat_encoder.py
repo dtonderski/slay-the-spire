@@ -66,6 +66,8 @@ for _k in (
     _SUPPORTED_KINDS[_k] = True
 
 CARD_STATE_COLS = [2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 17]
+_PILE_KEY_COLS = [0, 1, *CARD_STATE_COLS]
+_PILE_FOLD_MIN_LEN = 64
 CARD_EMBED_DIM = 16
 CARD_FEATURE_DIM = CARD_EMBED_DIM + len(CARD_STATE_COLS)
 ENEMY_EMBED_DIM = 16
@@ -88,6 +90,7 @@ _TENSOR_SPECS: tuple[tuple[str, str | None, int], ...] = (
     ("pile_ids", "pile", 0),
     ("pile_state", "pile", 0),
     ("pile_group", "pile", 2),
+    ("pile_log_count", "pile", 0),
     ("pile_valid", "pile", 0),
     ("sel_ids", "sel", 0),
     ("sel_state", "sel", 0),
@@ -228,6 +231,7 @@ class CombatBatch[A]:
     pile_ids: A
     pile_state: A
     pile_group: A
+    pile_log_count: A
     pile_valid: A
     sel_ids: A
     sel_state: A
@@ -252,6 +256,7 @@ class CombatBatch[A]:
     lens: dict[str, np.ndarray]
     has_stasis: bool
     has_potion_act: bool
+    has_pile_dups: bool = False
 
     @property
     def total_lens(self) -> np.ndarray:
@@ -266,6 +271,7 @@ class CombatBatch[A]:
             lens=self.lens,
             has_stasis=self.has_stasis,
             has_potion_act=self.has_potion_act,
+            has_pile_dups=self.has_pile_dups,
             **kw,
         )
 
@@ -282,8 +288,26 @@ class CombatBatch[A]:
             lens=sub_lens,
             has_stasis=self.has_stasis,
             has_potion_act=self.has_potion_act,
+            has_pile_dups=self.has_pile_dups,
             **kw,
         )
+
+
+def _dedup_pile_table(tbl: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Collapse identical (owner, card_id, state) pile rows while preserving owner order."""
+    if len(tbl) <= 1:
+        return tbl, np.zeros(len(tbl), dtype=np.float32), False
+    keys = np.ascontiguousarray(tbl[:, _PILE_KEY_COLS], dtype=np.int64)
+    key_view = keys.view(np.dtype((np.void, keys.dtype.itemsize * keys.shape[1]))).ravel()
+    _, first_idx, counts = np.unique(key_view, return_index=True, return_counts=True)
+    if len(first_idx) == len(tbl):
+        return tbl, np.zeros(len(tbl), dtype=np.float32), False
+    # Restore owner-sorted order expected by _local_positions.
+    owners = tbl[first_idx, 0]
+    order = np.argsort(owners, kind="stable")
+    first_idx = first_idx[order]
+    counts = counts[order]
+    return tbl[first_idx], np.log(counts.astype(np.float32)), True
 
 
 def build_combat_batch(
@@ -328,14 +352,30 @@ def build_combat_batch(
     ex_lens, ex_pos = _local_positions(exh_tbl[:, 0], bsize)
     pile_lens = d_lens + di_lens + ex_lens
     max_p = int(pile_lens.max()) if bsize else 0
+    has_pile_dups = False
+    d_logc: np.ndarray | None = None
+    di_logc: np.ndarray | None = None
+    ex_logc: np.ndarray | None = None
+    if max_p > _PILE_FOLD_MIN_LEN:
+        draw_tbl, d_logc, d_dup = _dedup_pile_table(draw_tbl)
+        disc_tbl, di_logc, di_dup = _dedup_pile_table(disc_tbl)
+        exh_tbl, ex_logc, ex_dup = _dedup_pile_table(exh_tbl)
+        has_pile_dups = d_dup or di_dup or ex_dup
+        if has_pile_dups:
+            d_lens, d_pos = _local_positions(draw_tbl[:, 0], bsize)
+            di_lens, di_pos = _local_positions(disc_tbl[:, 0], bsize)
+            ex_lens, ex_pos = _local_positions(exh_tbl[:, 0], bsize)
+            pile_lens = d_lens + di_lens + ex_lens
+            max_p = int(pile_lens.max()) if bsize else 0
     pile_ids = np.zeros((bsize, max_p), dtype=np.int64)
     pile_state = np.zeros((bsize, max_p, len(CARD_STATE_COLS)), dtype=np.float32)
     pile_group = np.full((bsize, max_p), 2, dtype=np.int64)
+    pile_log_count = np.zeros((bsize, max_p), dtype=np.float32)
     pile_valid = np.zeros((bsize, max_p), dtype=np.bool_)
-    for tbl, pos_, grp, base in (
-        (draw_tbl, d_pos, 2, None),
-        (disc_tbl, di_pos, 3, d_lens),
-        (exh_tbl, ex_pos, 4, d_lens + di_lens),
+    for tbl, pos_, grp, base, logc in (
+        (draw_tbl, d_pos, 2, None, d_logc),
+        (disc_tbl, di_pos, 3, d_lens, di_logc),
+        (exh_tbl, ex_pos, 4, d_lens + di_lens, ex_logc),
     ):
         if len(tbl):
             _check_cards(tbl[:, 1])
@@ -344,6 +384,8 @@ def build_combat_batch(
             pile_ids[o, p] = tbl[:, 1]
             pile_state[o, p] = tbl[:, CARD_STATE_COLS]
             pile_group[o, p] = grp
+            if has_pile_dups and logc is not None:
+                pile_log_count[o, p] = logc
             pile_valid[o, p] = True
 
     sel_tbl = batch.table("selection_cards", 18)
@@ -512,6 +554,7 @@ def build_combat_batch(
             pile_ids=pile_ids,
             pile_state=pile_state,
             pile_group=pile_group,
+            pile_log_count=pile_log_count,
             pile_valid=pile_valid,
             sel_ids=sel_ids,
             sel_state=sel_state,
@@ -536,6 +579,7 @@ def build_combat_batch(
             lens=lens,
             has_stasis=has_stasis,
             has_potion_act=has_potion_act,
+            has_pile_dups=has_pile_dups,
         ),
         legal_lists,
     )
@@ -548,6 +592,7 @@ def _merge_host_chunks(
     """Generic merge of (wave_batch, dst_indices, src_indices) chunks into one host CombatBatch."""
     has_stasis = any(w.has_stasis for w, _, _ in sources)
     has_potion_act = any(w.has_potion_act for w, _, _ in sources)
+    has_pile_dups = any(w.has_pile_dups for w, _, _ in sources)
     max_e = max(w.e_ids.shape[1] for w, _, _ in sources)
     sample_w = sources[0][0]
     kw: dict[str, Any] = {}
@@ -574,7 +619,14 @@ def _merge_host_chunks(
         for w, dst, src in sources:
             arr_l[dst] = w.lens[k][src]
         lens[k] = arr_l
-    return CombatBatch(bsize=total_n, lens=lens, has_stasis=has_stasis, has_potion_act=has_potion_act, **kw)
+    return CombatBatch(
+        bsize=total_n,
+        lens=lens,
+        has_stasis=has_stasis,
+        has_potion_act=has_potion_act,
+        has_pile_dups=has_pile_dups,
+        **kw,
+    )
 
 
 def collate_combat_refs_host(refs: list[CombatRowRef]) -> CombatBatch[np.ndarray]:
@@ -701,18 +753,56 @@ class CombatTransformer(nn.Module):
         tokens = torch.cat(token_parts, dim=1)
         valid_all = torch.cat(valid_parts, dim=1)
         compact_l = int(batch.total_lens.max())
-        if compact_l < tokens.shape[1]:
-            dst = (valid_all.long().cumsum(dim=1) - 1).clamp(min=0)
-            masked_tok = tokens * valid_all.unsqueeze(-1).to(tokens.dtype)
-            tokens = tokens.new_zeros((bsize, compact_l, self.width)).scatter_add(
-                1, dst.unsqueeze(-1).expand(-1, -1, self.width), masked_tok
-            )
-            padding = torch.arange(compact_l, device=device).unsqueeze(0) >= valid_all.sum(dim=1, keepdim=True)
+        if batch.has_pile_dups:
+            log_w_parts = [p_tok.new_zeros((bsize, 3))]
+            if batch.hand_ids.shape[1] > 0:
+                log_w_parts.append(p_tok.new_zeros((bsize, batch.hand_ids.shape[1])))
+            if batch.pile_ids.shape[1] > 0:
+                log_w_parts.append(batch.pile_log_count.to(p_tok.dtype))
+            if batch.e_ids.shape[1] > 0:
+                log_w_parts.append(p_tok.new_zeros((bsize, batch.e_ids.shape[1])))
+            if batch.r_ids.shape[1] > 0:
+                log_w_parts.append(p_tok.new_zeros((bsize, batch.r_ids.shape[1])))
+            if batch.po_ids.shape[1] > 0:
+                log_w_parts.append(p_tok.new_zeros((bsize, batch.po_ids.shape[1])))
+            if batch.sel_ids.shape[1] > 0:
+                log_w_parts.append(p_tok.new_zeros((bsize, batch.sel_ids.shape[1])))
+            log_w_all = torch.cat(log_w_parts, dim=1)
+            if compact_l < tokens.shape[1]:
+                dst = (valid_all.long().cumsum(dim=1) - 1).clamp(min=0)
+                v_f = valid_all.to(tokens.dtype)
+                masked_tok = tokens * v_f.unsqueeze(-1)
+                tokens = tokens.new_zeros((bsize, compact_l, self.width)).scatter_add(
+                    1, dst.unsqueeze(-1).expand(-1, -1, self.width), masked_tok
+                )
+                log_w = log_w_all.new_zeros((bsize, compact_l)).scatter_add(1, dst, log_w_all * v_f)
+                padding = torch.arange(compact_l, device=device).unsqueeze(0) >= valid_all.sum(dim=1, keepdim=True)
+            else:
+                log_w = log_w_all
+                padding = ~valid_all
+            key_bias = torch.where(padding, torch.full_like(log_w, float("-inf")), log_w)
+            nhead = self.encoder.layers[0].self_attn.num_heads
+            attn_bias = key_bias.unsqueeze(1).expand(bsize, compact_l, compact_l).repeat_interleave(nhead, dim=0)
+            x = tokens
+            for layer in self.encoder.layers:
+                h = layer.norm1(x)
+                attn_out, _ = layer.self_attn(h, h, h, attn_mask=attn_bias, need_weights=False)
+                x = x + attn_out
+                x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+            hidden = self.norm(x)
         else:
-            padding = ~valid_all
+            if compact_l < tokens.shape[1]:
+                dst = (valid_all.long().cumsum(dim=1) - 1).clamp(min=0)
+                masked_tok = tokens * valid_all.unsqueeze(-1).to(tokens.dtype)
+                tokens = tokens.new_zeros((bsize, compact_l, self.width)).scatter_add(
+                    1, dst.unsqueeze(-1).expand(-1, -1, self.width), masked_tok
+                )
+                padding = torch.arange(compact_l, device=device).unsqueeze(0) >= valid_all.sum(dim=1, keepdim=True)
+            else:
+                padding = ~valid_all
 
-        encoder_fn = object.__getattribute__(self, "_encoder_fn")
-        hidden = self.norm(encoder_fn(tokens, src_key_padding_mask=padding))
+            encoder_fn = object.__getattribute__(self, "_encoder_fn")
+            hidden = self.norm(encoder_fn(tokens, src_key_padding_mask=padding))
         return hidden[:, 0], CombatActionFeatures(hand=hand_feat, enemies=e_feat, potions=po_feat, selection=sel_opt_feat)
 
 
