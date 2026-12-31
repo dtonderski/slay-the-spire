@@ -109,6 +109,13 @@ public class ExternalRngCaptureTest {
             assertFalse(GameStateListener.isQuiescentCombatBoundaryReady(true, true, true));
             assertFalse(GameStateListener.isQuiescentCombatBoundaryReady(false, false, true));
             assertFalse(GameStateListener.isQuiescentCombatBoundaryReady(false, true, false));
+
+            // Turn-1 combat modals (e.g. Gambling Chip HAND_SELECT) must also
+            // wait for BattleStartEffect to initialize active monster intents.
+            assertTrue(GameStateListener.isCombatModalBoundaryReady(true, true));
+            assertFalse(GameStateListener.isCombatModalBoundaryReady(true, false));
+            assertFalse(GameStateListener.isCombatModalBoundaryReady(false, true));
+            assertFalse(GameStateListener.isCombatModalBoundaryReady(false, false));
         } finally {
             MathUtils.random = original;
             ExternalRngCapture.clearPending();

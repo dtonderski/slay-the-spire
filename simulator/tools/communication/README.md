@@ -69,8 +69,10 @@ Keep the [upstream license](../../mods/superfastmode-collection/LICENSE).
 - Empty queues alone cannot prove readiness. Wait for key/card acquisition,
   Souls, Recall/Dig, resumed Smith/Toke and Smoke Bomb transitions. Owned
   Codex, Retain and combat selection screens can accept input with pending
-  work. Preserve queued actions and timers. Require fresh diagnostics-off Dig
-  coverage and same-command exhaust/retrieval evidence to qualify the build.
+  work, while still waiting for active monsters to finish intent initialization
+  (`Intent.DEBUG` -> public intent). Preserve queued actions and timers.
+  Require fresh diagnostics-off Dig coverage and same-command exhaust/retrieval
+  evidence to qualify the build.
 - For isolated observation set JVM property `communicationmod.diagnostics.path`
   to a fresh absolute file. `maxRecords`, `tailUpdates` and
   `minCommandExecutionSeq` under the same prefix bound the window. Observe
