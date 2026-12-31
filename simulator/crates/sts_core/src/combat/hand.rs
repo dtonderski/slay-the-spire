@@ -138,7 +138,7 @@ fn apply_end_of_turn_for_playing_cards_in_hand_order(
     let mut hand = hand;
     let mut remaining_indices = Vec::with_capacity(hand.len());
     for index in 0..hand.len() {
-        let card = hand[index];
+        let mut card = hand[index];
         let previous_card_in_use = state.card_in_use;
         let queued = queued_autoplay.is_none_or(|ids| ids.contains(&card.id));
         let is_end_turn_curse = matches!(card.content_id, REGRET_ID | DOUBT_ID | SHAME_ID);
@@ -151,8 +151,10 @@ fn apply_end_of_turn_for_playing_cards_in_hand_order(
         if auto_played {
             // End-turn curses/statuses are queued as cards. AbstractPlayer moves
             // the queued card out of hand into cardInUse before its card action;
-            // UseCardAction returns it to discard only after that action settles.
+            // UseCardAction clears freeToPlayOnce and returns it to discard only
+            // after that action settles.
             state.card_in_use = Some(card.id);
+            card.free_to_play_once = false;
         }
 
         let mut settled_before_draw_follow_ups = false;

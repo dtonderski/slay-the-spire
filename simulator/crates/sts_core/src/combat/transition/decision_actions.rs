@@ -154,8 +154,9 @@ pub(super) fn await_hand_select(
                 .iter()
                 .position(|card| card.id == source_card_id)
             {
-                let source = state.piles.limbo.remove(limbo_index);
+                let mut source = state.piles.limbo.remove(limbo_index);
                 if dual_wield_force_exhaust {
+                    source.free_to_play_once = false;
                     state.piles.push_exhaust(source);
                     if state.card_in_use == Some(source_card_id) {
                         state.card_in_use = None;
