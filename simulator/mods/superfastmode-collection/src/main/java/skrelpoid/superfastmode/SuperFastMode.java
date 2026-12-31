@@ -40,8 +40,9 @@ public class SuperFastMode {
 	public static boolean isInstantLerp = true;
 	public static SpireConfig config;
 
-	// Collection fork: fades/death animations use multiplied delta so
-	// CommunicationMod is not blocked on real-time room transitions.
+	// Collection fork: room fades use multiplied delta so CommunicationMod is
+	// not blocked on real-time room transitions; monster/player death and
+	// escape timers use fixed 60 Hz gameplay delta alongside AbstractGameAction.
 
 	public static void initialize() {
 		logger.info("Initializing SuperFastMode (collection fork)");

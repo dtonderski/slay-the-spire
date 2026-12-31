@@ -56,10 +56,13 @@ Build [SuperFastMode](https://github.com/Skrelpoid/SuperFastMode) with
 Deployment replaces the game's SuperFastMode.jar and requires a restart.
 Keep the [upstream license](../../mods/superfastmode-collection/LICENSE).
 
-- Accelerate visual fades and death animations. Use fixed 1/60 gameplay action
-  ticks so `ExhaustAction` cannot expire while opening its selection. Keep
-  `AbstractDungeon.update` on raw time for playtime. Collection .1/.2 changed
-  that clock and cannot validate time-gated events.
+- Accelerate visual fades. Use fixed 1/60 gameplay ticks for actions and for
+  monster death/escape and player escape timers (`updateDeathAnimation` /
+  `updateEscapeAnimation`) so `ExhaustAction` cannot expire while opening its
+  selection and `endBattle() -> actionManager.clear()` cannot race post-lethal
+  `Thorns`, `HealAction`, or `Burn` actions. Keep `AbstractDungeon.update` on
+  raw time for playtime. Collection .1/.2 changed that clock and cannot
+  validate time-gated events.
 - Raw delta protects Gremlin Match clicks, `AbstractImageEvent`'s strict timer,
   `ShowCardAndObtainEffect` with Omamori, `ExhaustCardEffect` attribute resets
   and Smith/Toke grid ownership. See the [collection fork](../../mods/superfastmode-collection/).
