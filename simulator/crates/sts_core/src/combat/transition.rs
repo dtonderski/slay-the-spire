@@ -5616,7 +5616,9 @@ pub fn confirm_draw_select(state: &mut CombatState) -> SimResult<usize> {
     let draw_select = state
         .take_draw_select()
         .ok_or(SimError::IllegalAction("no draw select is open"))?;
-    let dead_branch_count = match draw_select.purpose {
+    let previous_defer_time_warp = state.defer_time_warp_end_turn;
+    state.defer_time_warp_end_turn = true;
+    let mut dead_branch_count = match draw_select.purpose {
         DrawSelectPurpose::SecretTechniqueSkillToHand
         | DrawSelectPurpose::SecretWeaponAttackToHand => {
             let index = draw_select
@@ -5625,7 +5627,10 @@ pub fn confirm_draw_select(state: &mut CombatState) -> SimResult<usize> {
             confirm_secret_draw_select_choice(state, &draw_select, index)?;
             // AttackFromDeckToHandAction completes first. Actions already on the
             // manager (notably Ink Bottle's DrawCardAction) then run before the
-            // paused UseCardAction settles and exhausts the source.
+            // paused UseCardAction settles and exhausts/discards the source.
+            // Defer Time Warp's forced end-turn until after the source settles
+            // so Secret Technique/Weapon enters exhaust/discard before the hand
+            // is discarded (FIDL00623).
             resume_actions_after_hand_select(state, draw_select.pending_actions)?;
             let source_definition =
                 draw_select_source_definition(state, draw_select.source_card_id)?;
@@ -5644,7 +5649,18 @@ pub fn confirm_draw_select(state: &mut CombatState) -> SimResult<usize> {
             0
         }
     };
+    state.defer_time_warp_end_turn = previous_defer_time_warp;
     state.activate_next_queued_decision_if_idle();
+    let exhaust_before_time_warp = state.piles.exhaust_pile.len();
+    settle_time_warp_end_turn_if_ready(state)?;
+    // end_player_turn handles Dead Branch for any ethereal cards exhausted
+    // during Time Warp's forced end turn; report them as handled so the
+    // run-level fallback does not generate a second Dead Branch card.
+    dead_branch_count += state
+        .piles
+        .exhaust_pile
+        .len()
+        .saturating_sub(exhaust_before_time_warp);
     clear_card_in_use_if_idle(state);
     Ok(dead_branch_count)
 }
@@ -20968,6 +20984,110 @@ mod tests {
         assert!(
             !exhausted_prepared.free_to_play_once,
             "confirm_prepared_discard force_exhaust must clear free_to_play_once"
+        );
+    }
+
+    #[test]
+    fn secret_weapon_plus_twelfth_card_settles_source_before_time_warp_hand_discard() {
+        // FIDL00623: Playing Secret Weapon+ as Time Eater's 12th card opens a
+        // DrawSelect with ApplyDeferredTimeWarpCardPlay pending. On CHOOSE,
+        // UseCardAction must discard Secret Weapon+ BEFORE Time Warp's forced
+        // EndTurnAction discards the remaining hand cards.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.monsters[0].content_id = crate::content::monsters::TIME_EATER_ID;
+        state.monsters[0].hp = 300;
+        state.monsters[0].max_hp = 300;
+        state.monsters[0].powers.time_warp = 11;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), SECRET_WEAPON_PLUS_ID),
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+            CardInstance::new(CardId::new(3), THUNDERCLAP_ID),
+        ];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(10), STRIKE_R_ID),
+            CardInstance::new(CardId::new(11), BASH_ID),
+            CardInstance::new(CardId::new(12), DEFEND_R_ID),
+            CardInstance::new(CardId::new(13), DEFEND_R_ID),
+            CardInstance::new(CardId::new(14), DEFEND_R_ID),
+            CardInstance::new(CardId::new(15), DEFEND_R_ID),
+            CardInstance::new(CardId::new(16), DEFEND_R_ID),
+        ];
+        state.piles.discard_pile.clear();
+
+        let mut next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("play Secret Weapon+ as 12th card");
+        assert!(next.draw_select().is_some());
+        assert_eq!(next.monsters[0].powers.time_warp, 11);
+
+        // Choose draw UI index 0 (await_draw_select orders choices via addToRandomSpot) and confirm.
+        choose_draw_select(&mut next, 0).expect("choose first draw option");
+        confirm_draw_select(&mut next).expect("confirm Secret Weapon+");
+
+        assert_eq!(next.monsters[0].powers.time_warp, 0);
+        assert!(!next.time_warp_end_turn);
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .map(|card| card.content_id)
+                .collect::<Vec<_>>(),
+            vec![
+                SECRET_WEAPON_PLUS_ID,
+                BASH_ID,
+                THUNDERCLAP_ID,
+                DEFEND_R_ID
+            ],
+            "Secret Weapon+ must enter discard_pile BEFORE Time Warp discards hand cards right-to-left"
+        );
+    }
+
+    #[test]
+    fn secret_weapon_time_warp_ethereal_exhaust_counts_as_handled_for_dead_branch() {
+        // When Time Warp's forced end-turn inside confirm_draw_select exhausts
+        // an Ethereal card (Dazed), end_player_turn already fires Dead Branch.
+        // confirm_draw_select must include that exhaust in its returned handled
+        // count so run-level apply_dead_branch_for_exhaust_count does not
+        // generate a second Dead Branch card.
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        state.player.authority.relics.push(Relic::DeadBranch);
+        state.monsters[0].content_id = crate::content::monsters::TIME_EATER_ID;
+        state.monsters[0].hp = 300;
+        state.monsters[0].max_hp = 300;
+        state.monsters[0].powers.time_warp = 11;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), SECRET_WEAPON_PLUS_ID),
+            CardInstance::new(CardId::new(2), DAZED_ID),
+        ];
+        state.piles.draw_pile = (10..=19)
+            .map(|id| CardInstance::new(CardId::new(id), STRIKE_R_ID))
+            .collect();
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let mut next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("play Secret Weapon+ as 12th card");
+        choose_draw_select(&mut next, 0).expect("choose Strike_R");
+        let exhaust_before = next.piles.exhaust_pile.len();
+        let handled = confirm_draw_select(&mut next).expect("confirm Secret Weapon+");
+        let exhaust_delta = next.piles.exhaust_pile.len().saturating_sub(exhaust_before);
+        assert_eq!(exhaust_delta, 1, "Dazed exhausted on Time Warp end-turn");
+        assert_eq!(
+            handled, exhaust_delta,
+            "ethereal Dead Branch trigger must be counted as already handled"
         );
     }
 }
