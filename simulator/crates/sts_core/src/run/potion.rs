@@ -75,6 +75,17 @@ pub fn validate_potion_action(run: &RunState, action: RunAction) -> SimResult<()
                     .ok_or(SimError::InvalidState("combat state is missing"))?;
 
                 if potion.requires_target() {
+                    // Match vanilla PotionPopUp.updateTargetMode() (targetRequired,
+                    // NOT isThrown): Explosive Potion is AoE and has
+                    // targetRequired == false in desktop-1.0.jar, so only Fire,
+                    // Fear, and Weak are blocked while a modal screen is open.
+                    if matches!(potion, Potion::Fire | Potion::Fear | Potion::Weak)
+                        && (combat.decision.is_some() || run.card_grid.is_some())
+                    {
+                        return Err(SimError::IllegalAction(
+                            "targeted potion cannot be used while a selection is open",
+                        ));
+                    }
                     let Some(target) = target else {
                         return Err(SimError::IllegalAction("potion requires a target"));
                     };
@@ -1872,9 +1883,9 @@ mod tests {
     };
 
     #[test]
-    fn lethal_fire_potion_clears_open_discard_select_instead_of_stale_won_decision() {
+    fn lethal_explosive_potion_clears_open_discard_select_instead_of_stale_won_decision() {
         let mut run = RunState::combat_fixture();
-        run.potions = vec![Potion::Fire];
+        run.potions = vec![Potion::Explosive];
         run.empty_potion_slots = vec![1, 2];
         let monster_id;
         {
@@ -1905,7 +1916,7 @@ mod tests {
                 target: Some(monster_id),
             },
         )
-        .expect("lethal fire potion queues behind an open Headbutt select");
+        .expect("lethal explosive potion queues behind an open Headbutt select");
         queued
             .validate()
             .expect("queued potion keeps open Headbutt select valid");
@@ -1913,11 +1924,11 @@ mod tests {
         assert_eq!(
             queued.combat.as_ref().expect("combat").monsters[0].hp,
             5,
-            "FirePotion DamageAction waits behind the open DiscardSelect"
+            "ExplosivePotion DamageAction waits behind the open DiscardSelect"
         );
 
         let next = apply_discard_select_choice(&queued, 0)
-            .expect("confirming Headbutt drains the queued lethal Fire Potion");
+            .expect("confirming Headbutt drains the queued lethal Explosive Potion");
         next.validate()
             .expect("potion victory does not keep a stale combat select");
         assert_ne!(next.phase, crate::RunPhase::Combat);
@@ -5219,7 +5230,7 @@ mod tests {
         run.hp = 50;
         run.max_hp = 80;
         run.relics.push(Relic::ToyOrnithopter);
-        run.potions = vec![Potion::Fire, Potion::Weak, Potion::HeartOfIron];
+        run.potions = vec![Potion::Explosive, Potion::Block, Potion::HeartOfIron];
         run.empty_potion_slots = Vec::new();
         let target_id;
         {
@@ -5228,6 +5239,7 @@ mod tests {
             combat.monsters[0].hp = 60;
             combat.monsters[0].max_hp = 60;
             target_id = combat.monsters[0].id;
+            combat.player.block = 0;
             combat.piles.hand = vec![
                 CardInstance::new(CardId::new(12_000), WARCRY_ID),
                 CardInstance::new(CardId::new(12_001), STRIKE_R_ID),
@@ -5244,24 +5256,24 @@ mod tests {
             },
         )
         .expect("Warcry opens HAND_SELECT");
-        let after_fire = apply_potion_action(
+        let after_explosive = apply_potion_action(
             &selecting,
             RunAction::UsePotion {
                 slot: 0,
                 target: Some(target_id),
             },
         )
-        .expect("Fire Potion queues behind Warcry HAND_SELECT");
-        let after_weak = apply_potion_action(
-            &after_fire,
+        .expect("Explosive Potion queues behind Warcry HAND_SELECT");
+        let after_block = apply_potion_action(
+            &after_explosive,
             RunAction::UsePotion {
                 slot: 1,
-                target: Some(target_id),
+                target: None,
             },
         )
-        .expect("Weak Potion queues behind Warcry HAND_SELECT");
+        .expect("Block Potion queues behind Warcry HAND_SELECT");
         let after_hoi = apply_potion_action(
-            &after_weak,
+            &after_block,
             RunAction::UsePotion {
                 slot: 2,
                 target: None,
@@ -5272,7 +5284,7 @@ mod tests {
         let combat_open = after_hoi.combat.as_ref().expect("combat");
         assert!(combat_open.hand_select().is_some());
         assert_eq!(combat_open.monsters[0].hp, 60);
-        assert_eq!(combat_open.monsters[0].powers.weak, 0);
+        assert_eq!(combat_open.player.block, 0);
         assert_eq!(combat_open.player.powers.metallicize, 0);
         assert_eq!(after_hoi.hp, 50);
 
@@ -5282,13 +5294,109 @@ mod tests {
             apply_run_action(&chosen, RunAction::ConfirmHandSelect).expect("confirm Warcry");
         let combat_done = confirmed.combat.as_ref().expect("combat");
         assert!(combat_done.decision.is_none());
-        assert_eq!(combat_done.monsters[0].hp, 60 - FIRE_POTION_DAMAGE);
-        assert_eq!(combat_done.monsters[0].powers.weak, WEAK_POTION_WEAK);
+        assert_eq!(combat_done.monsters[0].hp, 60 - EXPLOSIVE_POTION_DAMAGE);
+        assert_eq!(combat_done.player.block, BLOCK_POTION_BLOCK);
         assert_eq!(
             combat_done.player.powers.metallicize,
             HEART_OF_IRON_METALLICIZE
         );
         assert_eq!(confirmed.hp, 50 + 3 * crate::relic::TOY_ORNITHOPTER_HEAL);
+    }
+
+    #[test]
+    fn targeted_potions_are_rejected_while_combat_selection_is_open() {
+        use crate::combat::{
+            DrawSelectPurpose, DrawSelectState, ExhaustSelectState, HandSelectState,
+        };
+
+        let mut base = RunState::combat_fixture();
+        base.relics.push(Relic::PotionBelt);
+        base.potions = vec![
+            Potion::Fire,
+            Potion::Fear,
+            Potion::Weak,
+            Potion::Block,
+            Potion::Explosive,
+        ];
+        base.empty_potion_slots = Vec::new();
+        let target_id = base.combat.as_ref().expect("combat").monsters[0].id;
+
+        let decisions = vec![
+            CombatDecisionState::HandSelect {
+                state: HandSelectState {
+                    purpose: HandSelectPurpose::WarcryPutOnDraw,
+                    source_card_id: CardId::new(1),
+                    selected_hand_index: None,
+                    selected_hand_indices: Vec::new(),
+                    dual_wield_restore_on_confirm: Vec::new(),
+                    dual_wield_force_exhaust: false,
+                    copy_owned: false,
+                },
+                pending_actions: Default::default(),
+            },
+            CombatDecisionState::DrawSelect {
+                state: DrawSelectState {
+                    purpose: DrawSelectPurpose::SecretWeaponAttackToHand,
+                    source_card_id: CardId::new(1),
+                    selectable_card_ids: Vec::new(),
+                    selected_draw_index: None,
+                    selected_draw_indices: Vec::new(),
+                    pending_actions: Default::default(),
+                },
+            },
+            CombatDecisionState::ExhaustSelect {
+                state: ExhaustSelectState {
+                    purpose: ExhaustSelectPurpose::BurningPactDraw2,
+                    source_card_id: Some(CardId::new(1)),
+                    source_card: None,
+                    source_card_force_exhaust: false,
+                    selected_hand_indices: Vec::new(),
+                    interrupted_by_cultist_potion: false,
+                    pending_actions: Default::default(),
+                },
+            },
+            CombatDecisionState::ToolboxCardReward {
+                choices: vec![CardInstance::new(CardId::new(12_200), STRIKE_R_ID)],
+                pending_actions: Default::default(),
+            },
+        ];
+
+        for decision in decisions {
+            let mut run = base.clone();
+            run.combat.as_mut().expect("combat").decision = Some(decision);
+            let legal = crate::legal_run_decision_actions(&run).expect("legal actions");
+            for slot in 0..3 {
+                let action = RunAction::UsePotion {
+                    slot,
+                    target: Some(target_id),
+                };
+                assert_eq!(
+                    validate_potion_action(&run, action),
+                    Err(SimError::IllegalAction(
+                        "targeted potion cannot be used while a selection is open"
+                    ))
+                );
+                assert!(!legal.contains(&crate::RunDecisionAction::Run(action)));
+            }
+            // Non-targeted potions (including AoE Explosive, targetRequired==false)
+            // remain legal under modal combat selections.
+            assert!(validate_potion_action(
+                &run,
+                RunAction::UsePotion {
+                    slot: 3,
+                    target: None,
+                },
+            )
+            .is_ok());
+            assert!(validate_potion_action(
+                &run,
+                RunAction::UsePotion {
+                    slot: 4,
+                    target: Some(target_id),
+                },
+            )
+            .is_ok());
+        }
     }
 
     #[test]
@@ -5584,9 +5692,9 @@ mod tests {
             "Evolve and Dark Embrace draws resolve once Elixir closes"
         );
 
-        // 2. Lethal Fire Potion behind Burning Pact cancels post-combat Evolve/Dead Branch draws.
+        // 2. Lethal Explosive Potion behind Burning Pact cancels post-combat Evolve/Dead Branch draws.
         let mut lethal_run = RunState::combat_fixture_with_relics(vec![Relic::DeadBranch]);
-        lethal_run.potions = vec![Potion::Fire];
+        lethal_run.potions = vec![Potion::Explosive];
         lethal_run.empty_potion_slots = vec![1, 2];
         let target_id;
         {
@@ -5615,15 +5723,16 @@ mod tests {
         )
         .expect("Burning Pact opens");
         let bp_chosen = apply_exhaust_select_choice(&bp_open, 0).expect("choose Strike");
-        let with_fire = apply_potion_action(
+        let with_explosive = apply_potion_action(
             &bp_chosen,
             RunAction::UsePotion {
                 slot: 0,
                 target: Some(target_id),
             },
         )
-        .expect("Fire queues behind Burning Pact");
-        let won = apply_exhaust_select_confirm(&with_fire).expect("lethal Fire wins combat");
+        .expect("Explosive queues behind Burning Pact");
+        let won =
+            apply_exhaust_select_confirm(&with_explosive).expect("lethal Explosive wins combat");
         assert_ne!(won.phase, crate::RunPhase::Combat);
 
         // 3. Snecko Oil behind Burning Pact keeps DrawCards(5) after Burning Pact enters discard.

@@ -305,6 +305,9 @@ public class CommandExecutor {
         int monster_index = -1;
         if (use) {
             if (selectedPotion.targetRequired) {
+                if (AbstractDungeon.isScreenUp) {
+                    throw new InvalidCommandException("Targeted potions cannot be used while a screen is open.");
+                }
                 if (tokens.length < 4) {
                     throw new InvalidCommandException(tokens, InvalidCommandException.InvalidCommandFormat.MISSING_ARGUMENT, " Selected potion requires a target.");
                 }
