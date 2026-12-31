@@ -20,8 +20,17 @@ from collector import (
     RustRolloutCollector,
     collect_episodes,
 )
-from models import HL_GAUSS_BINS, HL_GAUSS_SIGMA_RATIO, CombatActor, CombatCritic, MacroActor, MacroCritic
-from ppo import GAE_LAMBDA, PPOConfig, ppo_update
+from models import (
+    HL_GAUSS_BINS,
+    HL_GAUSS_SIGMA_RATIO,
+    CombatActor,
+    CombatCritic,
+    MacroActor,
+    MacroCritic,
+    count_unique_params,
+    unique_parameters,
+)
+from ppo import GAE_LAMBDA, GRAD_PROBE_PAIRS, PPOConfig, ppo_update
 from tracking import (
     DEFAULT_WANDB_PROJECT,
     WandbTracker,
@@ -177,6 +186,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--updates", type=int, default=400)
+    p.add_argument(
+        "--accepted-updates",
+        type=int,
+        default=None,
+        help="Stop after this many accepted PPO updates (aligns eval/probe cadence to accepted updates)",
+    )
     p.add_argument("--eval-every", type=int, default=20)
     p.add_argument("--max-hours", type=float, default=None)
     p.add_argument("--max-actions", type=int, default=None)
@@ -195,6 +210,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--critic-epochs", type=int, default=None, help="Critic update epochs per batch (default: --ppo-epochs)")
     p.add_argument("--target-kl", type=float, default=None, help="Stop further actor PPO epochs after an epoch exceeds this KL")
     p.add_argument("--shared-macro-backbone", action="store_true", help="Share transformer backbone between MacroActor and MacroCritic")
+    p.add_argument(
+        "--shared-transformer",
+        action="store_true",
+        help="Share one transformer trunk across all 4 tasks (separate combat/macro input encoders and 4 heads)",
+    )
+    p.add_argument(
+        "--grad-probe-every",
+        type=int,
+        default=0,
+        help="Run diagnostic shared-transformer gradient interference probe every N accepted updates (0 = off)",
+    )
     p.add_argument("--vf-coef", type=float, default=0.5, help="Value loss weight when sharing a backbone")
     p.add_argument("--macro-logit-cap", type=float, default=None, help="Optional soft cap on MacroActor family logits via cap * tanh(z / cap)")
     p.add_argument("--minibatch-size", type=int, default=512)
@@ -219,6 +245,12 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.macro_logit_cap is not None and args.macro_logit_cap <= 0.0:
         raise ValueError(f"--macro-logit-cap must be > 0, got {args.macro_logit_cap}")
+    if args.shared_transformer and args.shared_macro_backbone:
+        raise ValueError("--shared-transformer and --shared-macro-backbone are mutually exclusive")
+    if args.accepted_updates is not None and args.accepted_updates < 0:
+        raise ValueError(f"--accepted-updates must be >= 0, got {args.accepted_updates}")
+    if args.grad_probe_every < 0:
+        raise ValueError(f"--grad-probe-every must be >= 0, got {args.grad_probe_every}")
     lr_actor = default_actor_lr(args.width) if args.lr_actor is None else args.lr_actor
     if lr_actor <= 0.0:
         raise ValueError(f"--lr-actor must be > 0, got {lr_actor}")
@@ -247,6 +279,103 @@ def main(argv: list[str] | None = None) -> None:
 
     out_dir = args.output_root / args.run_id
     out_dir.mkdir(parents=True, exist_ok=False)
+
+    if args.shared_transformer:
+        combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
+        combat_critic = CombatCritic(
+            width=args.width,
+            layers=args.layers,
+            backbone=combat_actor.backbone,
+            v_min=hl_vmin,
+            v_max=hl_vmax,
+            num_bins=HL_GAUSS_BINS,
+            sigma_ratio=HL_GAUSS_SIGMA_RATIO,
+        ).to(device)
+        macro_actor = MacroActor(
+            width=args.width,
+            layers=args.layers,
+            shared_encoder=combat_actor.backbone.encoder,
+            shared_norm=combat_actor.backbone.norm,
+            logit_cap=args.macro_logit_cap,
+        ).to(device)
+        macro_critic = MacroCritic(
+            width=args.width,
+            layers=args.layers,
+            backbone=macro_actor.backbone,
+            v_min=hl_vmin,
+            v_max=hl_vmax,
+            num_bins=HL_GAUSS_BINS,
+            sigma_ratio=HL_GAUSS_SIGMA_RATIO,
+        ).to(device)
+        shared_transformer_params: list[torch.nn.Parameter] | None = unique_parameters(
+            combat_actor.backbone.encoder, combat_actor.backbone.norm
+        )
+    else:
+        combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
+        combat_critic = CombatCritic(
+            width=args.width,
+            layers=args.layers,
+            v_min=hl_vmin,
+            v_max=hl_vmax,
+            num_bins=HL_GAUSS_BINS,
+            sigma_ratio=HL_GAUSS_SIGMA_RATIO,
+        ).to(device)
+        macro_actor = MacroActor(width=args.width, layers=args.layers, logit_cap=args.macro_logit_cap).to(device)
+        macro_critic = MacroCritic(
+            width=args.width,
+            layers=args.layers,
+            backbone=macro_actor.backbone if args.shared_macro_backbone else None,
+            v_min=hl_vmin,
+            v_max=hl_vmax,
+            num_bins=HL_GAUSS_BINS,
+            sigma_ratio=HL_GAUSS_SIGMA_RATIO,
+        ).to(device)
+        shared_transformer_params = None
+
+    if device.type == "cuda" and not args.no_compile:
+        combat_actor.backbone.compile_encoder()
+        if not args.shared_transformer:
+            combat_critic.backbone.compile_encoder()
+        macro_actor.backbone.compile_encoder()
+        if not args.shared_macro_backbone and not args.shared_transformer:
+            macro_critic.backbone.compile_encoder()
+
+    use_fused = device.type == "cuda"
+    joint_opt: torch.optim.Optimizer | None = None
+    if args.shared_transformer:
+        trunk_and_actor_params = unique_parameters(combat_actor, macro_actor)
+        critic_head_params = unique_parameters(combat_critic.value_head, macro_critic.value_head)
+        all_unique = unique_parameters(combat_actor, combat_critic, macro_actor, macro_critic)
+        if len(trunk_and_actor_params) + len(critic_head_params) != len(all_unique):
+            raise RuntimeError("Shared-transformer optimizer parameter partition mismatch")
+        joint_opt = torch.optim.Adam(
+            [
+                {"params": trunk_and_actor_params, "lr": lr_actor},
+                {"params": critic_head_params, "lr": args.lr_critic},
+            ],
+            fused=use_fused,
+        )
+        combat_actor_opt = joint_opt
+        combat_critic_opt: torch.optim.Optimizer | None = None
+        macro_actor_opt = joint_opt
+        macro_critic_opt: torch.optim.Optimizer | None = None
+    elif args.shared_macro_backbone:
+        combat_actor_opt = torch.optim.Adam(combat_actor.parameters(), lr=lr_actor, fused=use_fused)
+        combat_critic_opt = torch.optim.Adam(combat_critic.parameters(), lr=args.lr_critic, fused=use_fused)
+        macro_actor_opt = torch.optim.Adam(
+            [
+                {"params": list(macro_actor.parameters()), "lr": lr_actor},
+                {"params": list(macro_critic.value_head.parameters()), "lr": args.lr_critic},
+            ],
+            fused=use_fused,
+        )
+        macro_critic_opt = None
+    else:
+        combat_actor_opt = torch.optim.Adam(combat_actor.parameters(), lr=lr_actor, fused=use_fused)
+        combat_critic_opt = torch.optim.Adam(combat_critic.parameters(), lr=args.lr_critic, fused=use_fused)
+        macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=lr_actor, fused=use_fused)
+        macro_critic_opt = torch.optim.Adam(macro_critic.parameters(), lr=args.lr_critic, fused=use_fused)
+
     wandb_group = derive_wandb_group(args.issue, args.wandb_group)
     cli_config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     cli_config["max_actions"] = max_actions
@@ -261,6 +390,16 @@ def main(argv: list[str] | None = None) -> None:
     cli_config["hl_gauss_sigma_ratio"] = HL_GAUSS_SIGMA_RATIO
     cli_config["hl_gauss_vmin"] = hl_vmin
     cli_config["hl_gauss_vmax"] = hl_vmax
+    cli_config["params_total"] = count_unique_params(combat_actor, combat_critic, macro_actor, macro_critic)
+    cli_config["params_shared_transformer"] = (
+        count_unique_params(combat_actor.backbone.encoder, combat_actor.backbone.norm)
+        if args.shared_transformer
+        else 0
+    )
+    cli_config["params_combat_actor"] = count_unique_params(combat_actor)
+    cli_config["params_combat_critic"] = count_unique_params(combat_critic)
+    cli_config["params_macro_actor"] = count_unique_params(macro_actor)
+    cli_config["params_macro_critic"] = count_unique_params(macro_critic)
     config = collect_run_metadata(
         cli_config=cli_config,
         out_dir=out_dir,
@@ -276,6 +415,8 @@ def main(argv: list[str] | None = None) -> None:
     tags = [f"objective:{objective}"]
     if args.issue is not None:
         tags.append(f"issue:{args.issue}")
+    if args.shared_transformer:
+        tags.append("arch:shared_transformer")
     tracker = WandbTracker(
         mode=args.wandb_mode,
         project=args.wandb_project,
@@ -290,48 +431,6 @@ def main(argv: list[str] | None = None) -> None:
             f"[WANDB] run={tracker.run_url}" + (f" group={tracker.group_url}" if tracker.group_url else ""),
             flush=True,
         )
-
-    combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
-    combat_critic = CombatCritic(
-        width=args.width,
-        layers=args.layers,
-        v_min=hl_vmin,
-        v_max=hl_vmax,
-        num_bins=HL_GAUSS_BINS,
-        sigma_ratio=HL_GAUSS_SIGMA_RATIO,
-    ).to(device)
-    macro_actor = MacroActor(width=args.width, layers=args.layers, logit_cap=args.macro_logit_cap).to(device)
-    macro_critic = MacroCritic(
-        width=args.width,
-        layers=args.layers,
-        backbone=macro_actor.backbone if args.shared_macro_backbone else None,
-        v_min=hl_vmin,
-        v_max=hl_vmax,
-        num_bins=HL_GAUSS_BINS,
-        sigma_ratio=HL_GAUSS_SIGMA_RATIO,
-    ).to(device)
-    if device.type == "cuda" and not args.no_compile:
-        combat_actor.backbone.compile_encoder()
-        combat_critic.backbone.compile_encoder()
-        macro_actor.backbone.compile_encoder()
-        if not args.shared_macro_backbone:
-            macro_critic.backbone.compile_encoder()
-
-    use_fused = device.type == "cuda"
-    combat_actor_opt = torch.optim.Adam(combat_actor.parameters(), lr=lr_actor, fused=use_fused)
-    combat_critic_opt = torch.optim.Adam(combat_critic.parameters(), lr=args.lr_critic, fused=use_fused)
-    if args.shared_macro_backbone:
-        macro_actor_opt = torch.optim.Adam(
-            [
-                {"params": list(macro_actor.parameters()), "lr": lr_actor},
-                {"params": list(macro_critic.value_head.parameters()), "lr": args.lr_critic},
-            ],
-            fused=use_fused,
-        )
-        macro_critic_opt: torch.optim.Optimizer | None = None
-    else:
-        macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=lr_actor, fused=use_fused)
-        macro_critic_opt = torch.optim.Adam(macro_critic.parameters(), lr=args.lr_critic, fused=use_fused)
 
     ppo_cfg = PPOConfig(
         epochs=args.ppo_epochs,
@@ -464,8 +563,16 @@ def main(argv: list[str] | None = None) -> None:
                     )
                 return stats["heart_win_rate"] if objective == "heart" else stats["act1_clear_rate"]
 
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            probe_cos_history: dict[str, list[float]] = {pair_name: [] for _, _, pair_name in GRAD_PROBE_PAIRS}
+            max_iterations = args.updates if args.accepted_updates is None else max(args.updates, args.accepted_updates * 4)
+            last_eval_marker = 0
+
             run_eval(0)
-            for iteration in range(1, args.updates + 1):
+            for iteration in range(1, max_iterations + 1):
+                if args.accepted_updates is not None and optimizer_updates >= args.accepted_updates:
+                    break
                 if time.monotonic() >= deadline:
                     break
                 train_seeds: list[str] = []
@@ -496,6 +603,13 @@ def main(argv: list[str] | None = None) -> None:
                         flush=True,
                     )
                 else:
+                    next_upd = optimizer_updates + 1
+                    do_probe = (
+                        args.shared_transformer
+                        and args.grad_probe_every > 0
+                        and (next_upd % args.grad_probe_every == 0)
+                    )
+                    probe_seed = (args.seed * 1_000_003 + next_upd * 97) & ((1 << 63) - 1)
                     upd_stats = ppo_update(
                         collected,
                         combat_actor,
@@ -509,7 +623,23 @@ def main(argv: list[str] | None = None) -> None:
                         ppo_cfg,
                         np_rng,
                         device,
+                        joint_opt=joint_opt,
+                        shared_transformer_params=shared_transformer_params,
+                        run_grad_probe=do_probe,
+                        grad_probe_seed=probe_seed,
                     )
+                    if do_probe:
+                        for _, _, pair_name in GRAD_PROBE_PAIRS:
+                            val = upd_stats.get(f"grad_probe/cos_{pair_name}", float("nan"))
+                            hist = probe_cos_history[pair_name]
+                            if not math.isnan(val):
+                                hist.append(val)
+                            if hist:
+                                upd_stats[f"grad_probe/rolling_med_{pair_name}"] = float(np.median(hist[-10:]))
+                                upd_stats[f"grad_probe/neg_frac_{pair_name}"] = sum(v < 0.0 for v in hist) / len(hist)
+                            else:
+                                upd_stats[f"grad_probe/rolling_med_{pair_name}"] = float("nan")
+                                upd_stats[f"grad_probe/neg_frac_{pair_name}"] = float("nan")
                     upd_stats["batch_discarded"] = 0.0
                     optimizer_updates += 1
                 upd_s = time.monotonic() - t1
@@ -525,6 +655,9 @@ def main(argv: list[str] | None = None) -> None:
                     **{f"train/{k}": v for k, v in ep_stats.items()},
                     **{f"train/{k}": v for k, v in upd_stats.items()},
                 }
+                if device.type == "cuda":
+                    row["cuda/peak_alloc_mb"] = torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+                    row["cuda/peak_reserved_mb"] = torch.cuda.max_memory_reserved(device) / (1024.0 * 1024.0)
                 log_row(row)
 
                 if iteration == 1 or iteration % 10 == 0:
@@ -540,7 +673,12 @@ def main(argv: list[str] | None = None) -> None:
                         flush=True,
                     )
 
-                if iteration % args.eval_every == 0:
+                should_eval = (
+                    (not incomplete and optimizer_updates > 0 and optimizer_updates % args.eval_every == 0)
+                    if args.accepted_updates is not None
+                    else (iteration % args.eval_every == 0)
+                )
+                if should_eval:
                     save_checkpoint(
                         out_dir / "latest.pt",
                         iteration=iteration,
@@ -552,6 +690,7 @@ def main(argv: list[str] | None = None) -> None:
                         config=config,
                     )
                     run_eval(iteration)
+                    last_eval_marker = optimizer_updates if args.accepted_updates is not None else iteration
 
             latest_path = out_dir / "latest.pt"
             save_checkpoint(
@@ -564,24 +703,27 @@ def main(argv: list[str] | None = None) -> None:
                 macro_critic=macro_critic,
                 config=config,
             )
-            if last_iteration > 0 and last_iteration % args.eval_every != 0 and time.monotonic() < deadline:
+            cur_marker = optimizer_updates if args.accepted_updates is not None else last_iteration
+            if cur_marker > 0 and cur_marker != last_eval_marker and time.monotonic() < deadline:
                 run_eval(last_iteration)
     finally:
         if pool is not None:
             pool.close()
         wall_s = time.monotonic() - started
-        tracker.update_summary(
-            {
-                "wall_seconds": wall_s,
-                "wall_minutes": wall_s / 60.0,
-                "final_iteration": last_iteration,
-                "optimizer_updates": optimizer_updates,
-                "skipped_batches": skipped_batches,
-                "total_train_episodes": total_train_episodes,
-                "checkpoint_dir": str(out_dir.resolve()),
-                "latest_checkpoint": str((out_dir / "latest.pt").resolve()),
-            }
-        )
+        summary_data: dict[str, object] = {
+            "wall_seconds": wall_s,
+            "wall_minutes": wall_s / 60.0,
+            "final_iteration": last_iteration,
+            "optimizer_updates": optimizer_updates,
+            "skipped_batches": skipped_batches,
+            "total_train_episodes": total_train_episodes,
+            "checkpoint_dir": str(out_dir.resolve()),
+            "latest_checkpoint": str((out_dir / "latest.pt").resolve()),
+        }
+        if device.type == "cuda":
+            summary_data["cuda/peak_alloc_mb"] = torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+            summary_data["cuda/peak_reserved_mb"] = torch.cuda.max_memory_reserved(device) / (1024.0 * 1024.0)
+        tracker.update_summary(summary_data)
         tracker.finish()
 
 

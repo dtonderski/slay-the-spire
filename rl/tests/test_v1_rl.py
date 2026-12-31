@@ -1641,6 +1641,278 @@ class TestV1Correctness(unittest.TestCase):
         self.assertIsNone(ma_sh.backbone._amp_dtype)
         self.assertFalse(ma_sh.backbone._amp_allow_eval)
 
+    def test_shared_transformer_joint_update_and_grad_probe_safety(self) -> None:
+        """Shared transformer shares one trunk across all 4 tasks; grad probe leaves weights/opt/RNG bit-exact."""
+        import copy
+
+        from models import count_unique_params, unique_parameters
+        from ppo import GRAD_PROBE_PAIRS
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        def make_shared_system(seed: int):
+            torch.manual_seed(seed)
+            ca = CombatActor(width=32, layers=2, heads=4).to(device)
+            cc = CombatCritic(width=32, layers=2, heads=4, backbone=ca.backbone).to(device)
+            ma = MacroActor(
+                width=32,
+                layers=2,
+                heads=4,
+                shared_encoder=ca.backbone.encoder,
+                shared_norm=ca.backbone.norm,
+            ).to(device)
+            mc = MacroCritic(width=32, layers=2, heads=4, backbone=ma.backbone).to(device)
+            if device.type == "cuda":
+                ca.backbone.compile_encoder()
+                ma.backbone.compile_encoder()
+            shared_params = unique_parameters(ca.backbone.encoder, ca.backbone.norm)
+            trunk_actor_p = unique_parameters(ca, ma)
+            critic_head_p = unique_parameters(cc.value_head, mc.value_head)
+            self.assertEqual(len(trunk_actor_p) + len(critic_head_p), len(unique_parameters(ca, cc, ma, mc)))
+            opt = torch.optim.Adam(
+                [
+                    {"params": trunk_actor_p, "lr": 1e-4},
+                    {"params": critic_head_p, "lr": 1e-3},
+                ],
+                fused=(device.type == "cuda"),
+            )
+            return ca, cc, ma, mc, shared_params, opt
+
+        ca1, cc1, ma1, mc1, sp1, opt1 = make_shared_system(42)
+        ca2, cc2, ma2, mc2, sp2, opt2 = make_shared_system(42)
+
+        # Verify structural sharing: 1 shared transformer, 2 input encoders, 4 heads
+        self.assertIs(ca1.backbone, cc1.backbone)
+        self.assertIs(ma1.backbone, mc1.backbone)
+        self.assertIs(ca1.backbone.encoder, ma1.backbone.encoder)
+        self.assertIs(ca1.backbone.norm, ma1.backbone.norm)
+        self.assertIsNot(ca1.backbone, ma1.backbone)
+        self.assertLess(
+            count_unique_params(ca1, cc1, ma1, mc1),
+            count_unique_params(ca1) + count_unique_params(cc1) + count_unique_params(ma1) + count_unique_params(mc1),
+        )
+
+        # Collect one real batch
+        with RustRolloutCollector(num_threads=2) as pool:
+            batch = pool.collect(
+                ["201", "202", "203", "204"],
+                [11, 12, 13, 14],
+                ca1,
+                ma1,
+                device=device,
+                objective="act1",
+                greedy=False,
+                record_steps=True,
+            )
+
+        cfg = PPOConfig(
+            epochs=2,
+            critic_epochs=1,
+            minibatch_size=64,
+            vf_coef=0.5,
+            precision="fp16" if device.type == "cuda" else "fp32",
+        )
+        rng1 = np.random.default_rng(777)
+        rng2 = np.random.default_rng(777)
+
+        m_noprobe = ppo_update(
+            batch,
+            ca1,
+            cc1,
+            ma1,
+            mc1,
+            opt1,
+            None,
+            opt1,
+            None,
+            cfg,
+            rng1,
+            device,
+            joint_opt=opt1,
+            shared_transformer_params=sp1,
+            run_grad_probe=False,
+        )
+        m_probe = ppo_update(
+            batch,
+            ca2,
+            cc2,
+            ma2,
+            mc2,
+            opt2,
+            None,
+            opt2,
+            None,
+            cfg,
+            rng2,
+            device,
+            joint_opt=opt2,
+            shared_transformer_params=sp2,
+            run_grad_probe=True,
+            grad_probe_seed=999,
+        )
+
+        # Exact invariance on CPU (bit-exact) and tight FP tolerance on CUDA (atomicAdd ULP)
+        self.assertEqual(rng1.bit_generator.state, rng2.bit_generator.state)
+        for p1, p2 in zip(unique_parameters(ca1, cc1, ma1, mc1), unique_parameters(ca2, cc2, ma2, mc2), strict=True):
+            if device.type == "cpu":
+                self.assertTrue(torch.equal(p1, p2), "Gradient probe mutated CPU parameter updates!")
+            else:
+                self.assertTrue(torch.allclose(p1, p2, atol=1e-6, rtol=1e-6), "Gradient probe mutated CUDA parameter updates!")
+        s1 = opt1.state_dict()["state"]
+        s2 = opt2.state_dict()["state"]
+        self.assertEqual(set(s1.keys()), set(s2.keys()))
+        for k in s1:
+            for field in s1[k]:
+                v1, v2 = s1[k][field], s2[k][field]
+                if isinstance(v1, torch.Tensor):
+                    if device.type == "cpu":
+                        self.assertTrue(torch.equal(v1, v2), f"CPU optimizer state {k}.{field} differed!")
+                    else:
+                        self.assertTrue(
+                            torch.allclose(v1, v2, atol=1e-6, rtol=1e-6),
+                            f"CUDA optimizer state {k}.{field} differed: max={(v1 - v2).abs().max().item()}",
+                        )
+                else:
+                    self.assertEqual(v1, v2)
+        for k, v in m_noprobe.items():
+            if math.isnan(v):
+                self.assertTrue(math.isnan(m_probe[k]))
+            else:
+                self.assertAlmostEqual(v, m_probe[k], places=5, msg=f"Metric {k} differed")
+
+        # Also verify bit-exact (0-ULP) probe invariance on deterministic CPU
+        if device.type == "cuda":
+            cpu = torch.device("cpu")
+            torch.manual_seed(99)
+            c1 = CombatActor(width=16, layers=1, heads=2)
+            cc1_c = CombatCritic(width=16, layers=1, heads=2, backbone=c1.backbone)
+            m1 = MacroActor(width=16, layers=1, heads=2, shared_encoder=c1.backbone.encoder, shared_norm=c1.backbone.norm)
+            mc1_c = MacroCritic(width=16, layers=1, heads=2, backbone=m1.backbone)
+            o1 = torch.optim.Adam(unique_parameters(c1, cc1_c, m1, mc1_c), lr=1e-4)
+            torch.manual_seed(99)
+            c2 = CombatActor(width=16, layers=1, heads=2)
+            cc2_c = CombatCritic(width=16, layers=1, heads=2, backbone=c2.backbone)
+            m2 = MacroActor(width=16, layers=1, heads=2, shared_encoder=c2.backbone.encoder, shared_norm=c2.backbone.norm)
+            mc2_c = MacroCritic(width=16, layers=1, heads=2, backbone=m2.backbone)
+            o2 = torch.optim.Adam(unique_parameters(c2, cc2_c, m2, mc2_c), lr=1e-4)
+            with RustRolloutCollector(num_threads=1) as cpool:
+                cbatch = cpool.collect(["205", "206"], [21, 22], c1, m1, device=cpu, objective="act1", record_steps=True)
+            ccfg = PPOConfig(epochs=2, critic_epochs=1, minibatch_size=32, vf_coef=0.5, precision="fp32")
+            ppo_update(
+                cbatch, c1, cc1_c, m1, mc1_c, o1, None, o1, None, ccfg, np.random.default_rng(12), cpu,
+                joint_opt=o1, shared_transformer_params=unique_parameters(c1.backbone.encoder, c1.backbone.norm),
+                run_grad_probe=False,
+            )
+            ppo_update(
+                cbatch, c2, cc2_c, m2, mc2_c, o2, None, o2, None, ccfg, np.random.default_rng(12), cpu,
+                joint_opt=o2, shared_transformer_params=unique_parameters(c2.backbone.encoder, c2.backbone.norm),
+                run_grad_probe=True, grad_probe_seed=555,
+            )
+            for p1, p2 in zip(unique_parameters(c1, cc1_c, m1, mc1_c), unique_parameters(c2, cc2_c, m2, mc2_c), strict=True):
+                self.assertTrue(torch.equal(p1, p2))
+            cs1, cs2 = o1.state_dict()["state"], o2.state_dict()["state"]
+            for k in cs1:
+                for field in cs1[k]:
+                    if isinstance(cs1[k][field], torch.Tensor):
+                        self.assertTrue(torch.equal(cs1[k][field], cs2[k][field]))
+
+        # Verify probe outputs, loss-weight scaling, cosines, and cross-domain final policy drift
+        self.assertEqual(m_probe["grad_probe/combat_samples"], m_probe["grad_probe/macro_samples"])
+        self.assertGreaterEqual(m_probe["grad_probe/combat_samples"], 2.0)
+        self.assertAlmostEqual(
+            m_probe["grad_probe/norm_weighted_combat_value"],
+            0.5 * m_probe["grad_probe/norm_raw_combat_value"],
+            places=6,
+        )
+        self.assertAlmostEqual(
+            m_probe["grad_probe/norm_weighted_macro_value"],
+            0.5 * m_probe["grad_probe/norm_raw_macro_value"],
+            places=6,
+        )
+        self.assertAlmostEqual(
+            m_probe["grad_probe/norm_weighted_combat_policy"],
+            m_probe["grad_probe/norm_raw_combat_policy"],
+            places=6,
+        )
+        for _, _, pair_name in GRAD_PROBE_PAIRS:
+            cval = m_probe[f"grad_probe/cos_{pair_name}"]
+            self.assertTrue(math.isnan(cval) or (-1.0 <= cval <= 1.0))
+        self.assertTrue(math.isfinite(m_probe["combat/final_kl"]))
+        self.assertTrue(math.isfinite(m_probe["macro/final_kl"]))
+        self.assertGreater(m_probe["combat/actor_opt_steps"], 0.0)
+        self.assertGreater(m_probe["macro/actor_opt_steps"], 0.0)
+
+        # Verify strict=True state_dict compatibility into independent eval actors
+        ca_eval = CombatActor(width=32, layers=2, heads=4)
+        ma_eval = MacroActor(width=32, layers=2, heads=4)
+        ca_eval.load_state_dict(copy.deepcopy({k: v.cpu() for k, v in ca1.state_dict().items()}), strict=True)
+        ma_eval.load_state_dict(copy.deepcopy({k: v.cpu() for k, v in ma1.state_dict().items()}), strict=True)
+
+        # Verify end-to-end train.main() with --shared-transformer --accepted-updates 1 --grad-probe-every 1
+        import json
+        import tempfile
+        from pathlib import Path
+        import train as train_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            seeds_path = tmp_path / "val.json"
+            seeds_path.write_text(json.dumps(["301", "302"]))
+            train_mod.main(
+                [
+                    "--run-id",
+                    "e2e-shared",
+                    "--validation-seeds",
+                    str(seeds_path),
+                    "--output-root",
+                    str(tmp_path),
+                    "--device",
+                    "cpu",
+                    "--batch-size",
+                    "4",
+                    "--minibatch-size",
+                    "32",
+                    "--accepted-updates",
+                    "1",
+                    "--eval-every",
+                    "1",
+                    "--grad-probe-every",
+                    "1",
+                    "--width",
+                    "16",
+                    "--layers",
+                    "1",
+                    "--ppo-epochs",
+                    "1",
+                    "--critic-epochs",
+                    "1",
+                    "--collect-workers",
+                    "1",
+                    "--shared-transformer",
+                    "--wandb-mode",
+                    "disabled",
+                ]
+            )
+            run_dir = tmp_path / "e2e-shared"
+            cfg_out = json.loads((run_dir / "config.json").read_text())
+            self.assertTrue(cfg_out["shared_transformer"])
+            self.assertGreater(cfg_out["params_shared_transformer"], 0)
+            self.assertLess(
+                cfg_out["params_total"],
+                cfg_out["params_combat_actor"]
+                + cfg_out["params_combat_critic"]
+                + cfg_out["params_macro_actor"]
+                + cfg_out["params_macro_critic"],
+            )
+            rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines() if line.strip()]
+            train_rows = [r for r in rows if r["kind"] == "train"]
+            self.assertEqual(len(train_rows), 1)
+            self.assertEqual(train_rows[0]["updates"], 1)
+            self.assertIn("train/grad_probe/rolling_med_combat_policy_vs_macro_policy", train_rows[0])
+            self.assertIn("train/grad_probe/neg_frac_combat_policy_vs_macro_policy", train_rows[0])
+            self.assertIn("train/combat/final_kl", train_rows[0])
+            self.assertIn("train/macro/final_kl", train_rows[0])
+
 
 if __name__ == "__main__":
     unittest.main()

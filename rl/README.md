@@ -45,6 +45,12 @@ training compiles explicit pre-norm SDPA transformer encoders by default
 (`--no-compile` to disable) and supports opt-in encoder-only FP16 updates via
 `--precision fp16` (rollouts, baseline value/log-prob checks, losses, and
 optimizer state remain FP32, with FP16 epoch-0 log-prob drift logged alongside).
+Optional `--shared-transformer` shares one transformer trunk across combat and
+macro actors and critics (keeping the two input encoders and four task heads
+separate, with a single optimizer and interleaved minibatches),
+`--grad-probe-every N` runs a read-only FP32 diagnostic gradient interference
+probe every `N` accepted updates, and `--accepted-updates N` stops after `N`
+accepted PPO updates while aligning eval/probe cadence to accepted updates.
 
 W&B tracking is enabled automatically (`--wandb-mode online|offline|disabled`,
 project `--wandb-project sts-rl`) and **fail-open**: W&B errors warn once and

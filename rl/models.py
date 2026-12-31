@@ -49,12 +49,48 @@ def _sample_categorical_inverse_cdf(probs: Tensor, uniforms: Tensor) -> Tensor:
     return (cdf <= u).sum(dim=-1).clamp(max=probs.shape[-1] - 1)
 
 
-class CombatActor(nn.Module):
-    """Independent combat policy network."""
+def unique_parameters(*modules: nn.Module) -> list[nn.Parameter]:
+    """Return deduplicated parameters across modules preserving discovery order."""
+    seen: set[int] = set()
+    params: list[nn.Parameter] = []
+    for mod in modules:
+        for p in mod.parameters():
+            pid = id(p)
+            if pid not in seen:
+                seen.add(pid)
+                params.append(p)
+    return params
 
-    def __init__(self, width: int = 64, layers: int = 2, heads: int = 4) -> None:
+
+def count_unique_params(*modules: nn.Module) -> int:
+    return sum(p.numel() for p in unique_parameters(*modules))
+
+
+class CombatActor(nn.Module):
+    """Independent (or optionally shared-backbone) combat policy network."""
+
+    def __init__(
+        self,
+        width: int = 64,
+        layers: int = 2,
+        heads: int = 4,
+        *,
+        backbone: CombatTransformer | None = None,
+        shared_encoder: nn.TransformerEncoder | None = None,
+        shared_norm: nn.LayerNorm | None = None,
+    ) -> None:
         super().__init__()
-        self.backbone = CombatTransformer(width=width, layers=layers, heads=heads)
+        self.backbone = (
+            CombatTransformer(
+                width=width,
+                layers=layers,
+                heads=heads,
+                shared_encoder=shared_encoder,
+                shared_norm=shared_norm,
+            )
+            if backbone is None
+            else backbone
+        )
         self.policy_query = nn.Linear(width, width)
         self.action_encoder = CombatActionEncoder(width=width)
         nn.init.zeros_(self.policy_query.weight)
@@ -121,7 +157,7 @@ class CombatActor(nn.Module):
 
 
 class CombatCritic(nn.Module):
-    """Independent HL-Gauss distributional combat value network predicting remaining run return."""
+    """Independent (or optionally shared-backbone) HL-Gauss distributional combat value network."""
 
     def __init__(
         self,
@@ -129,13 +165,14 @@ class CombatCritic(nn.Module):
         layers: int = 2,
         heads: int = 4,
         *,
+        backbone: CombatTransformer | None = None,
         v_min: float = -2.0,
         v_max: float = 46.0,
         num_bins: int = HL_GAUSS_BINS,
         sigma_ratio: float = HL_GAUSS_SIGMA_RATIO,
     ) -> None:
         super().__init__()
-        self.backbone = CombatTransformer(width=width, layers=layers, heads=heads)
+        self.backbone = CombatTransformer(width=width, layers=layers, heads=heads) if backbone is None else backbone
         edges = hl_gauss_edges(v_min, v_max, num_bins)
         self._hl_sigma = sigma_ratio * float((v_max - v_min) / num_bins)
         self.register_buffer("_bin_edges", edges)
@@ -163,15 +200,26 @@ class CombatCritic(nn.Module):
 
 
 class _MacroBackbone(nn.Module):
-    def __init__(self, width: int = 64, layers: int = 2, heads: int = 4) -> None:
+    def __init__(
+        self,
+        width: int = 64,
+        layers: int = 2,
+        heads: int = 4,
+        *,
+        shared_encoder: nn.TransformerEncoder | None = None,
+        shared_norm: nn.LayerNorm | None = None,
+    ) -> None:
         super().__init__()
         self.embedding = nn.Embedding(MACRO_VOCABULARY, width, padding_idx=0)
         self.numbers = nn.Linear(MACRO_NUMBERS, width)
-        layer = nn.TransformerEncoderLayer(
-            d_model=width, nhead=heads, dim_feedforward=4 * width, dropout=0.0, norm_first=True, batch_first=True
-        )
-        self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
-        self.norm = nn.LayerNorm(width)
+        if shared_encoder is None:
+            layer = nn.TransformerEncoderLayer(
+                d_model=width, nhead=heads, dim_feedforward=4 * width, dropout=0.0, norm_first=True, batch_first=True
+            )
+            self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
+        else:
+            self.encoder = shared_encoder
+        self.norm = nn.LayerNorm(width) if shared_norm is None else shared_norm
         self._amp_dtype: torch.dtype | None = None
         self._amp_allow_eval: bool = False
         object.__setattr__(self, "_encoder_fn", self._encode_sdpa)
@@ -222,7 +270,7 @@ class _MacroBackbone(nn.Module):
 
 
 class MacroActor(nn.Module):
-    """Independent macro policy network with hierarchical campfire smithing and family-level entropy."""
+    """Independent (or shared-backbone) macro policy network with hierarchical campfire smithing."""
 
     def __init__(
         self,
@@ -230,13 +278,26 @@ class MacroActor(nn.Module):
         layers: int = 2,
         heads: int = 4,
         *,
+        backbone: _MacroBackbone | None = None,
+        shared_encoder: nn.TransformerEncoder | None = None,
+        shared_norm: nn.LayerNorm | None = None,
         logit_cap: float | None = None,
     ) -> None:
         super().__init__()
         if logit_cap is not None and logit_cap <= 0.0:
             raise ValueError(f"logit_cap must be > 0, got {logit_cap}")
         self.logit_cap = logit_cap
-        self.backbone = _MacroBackbone(width=width, layers=layers, heads=heads)
+        self.backbone = (
+            _MacroBackbone(
+                width=width,
+                layers=layers,
+                heads=heads,
+                shared_encoder=shared_encoder,
+                shared_norm=shared_norm,
+            )
+            if backbone is None
+            else backbone
+        )
         self.policy_head = nn.Linear(width, 1)
         self.smith_card_head = nn.Linear(width, 1)
         for head in (self.policy_head, self.smith_card_head):

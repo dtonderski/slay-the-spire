@@ -763,7 +763,15 @@ class CombatActionFeatures:
 class CombatTransformer(nn.Module):
     """Independent combat entity transformer producing summary [B, width] and action features."""
 
-    def __init__(self, width: int = 64, layers: int = 2, heads: int = 4) -> None:
+    def __init__(
+        self,
+        width: int = 64,
+        layers: int = 2,
+        heads: int = 4,
+        *,
+        shared_encoder: nn.TransformerEncoder | None = None,
+        shared_norm: nn.LayerNorm | None = None,
+    ) -> None:
         super().__init__()
         self.width = width
         self.player_proj = nn.Linear(PLAYER_FEATURE_DIM, width)
@@ -779,11 +787,14 @@ class CombatTransformer(nn.Module):
         self.sel_flag_proj = nn.Linear(1, width, bias=False)
         self.group_embed = nn.Embedding(10, width)
         self.summary_embed = nn.Embedding(1, width)
-        layer = nn.TransformerEncoderLayer(
-            d_model=width, nhead=heads, dim_feedforward=4 * width, dropout=0.0, norm_first=True, batch_first=True
-        )
-        self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
-        self.norm = nn.LayerNorm(width)
+        if shared_encoder is None:
+            layer = nn.TransformerEncoderLayer(
+                d_model=width, nhead=heads, dim_feedforward=4 * width, dropout=0.0, norm_first=True, batch_first=True
+            )
+            self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
+        else:
+            self.encoder = shared_encoder
+        self.norm = nn.LayerNorm(width) if shared_norm is None else shared_norm
         self._amp_dtype: torch.dtype | None = None
         self._amp_allow_eval: bool = False
         object.__setattr__(self, "_encoder_fn", self._encode_sdpa)

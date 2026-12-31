@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import time
 from typing import Any, Literal
 
 import numpy as np
@@ -11,10 +12,19 @@ from torch import Tensor, nn
 from collector import CollectedBatch
 from combat_encoder import merge_combat_batches
 from macro_encoder import merge_macro_batches
-from models import CombatActor, CombatCritic, MacroActor, MacroCritic
+from models import CombatActor, CombatCritic, MacroActor, MacroCritic, unique_parameters
 
 RATIO_CHECK_ATOL = 1e-3
 GAE_LAMBDA = 0.99
+
+GRAD_PROBE_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("combat_policy", "combat_value", "combat_policy_vs_combat_value"),
+    ("macro_policy", "macro_value", "macro_policy_vs_macro_value"),
+    ("combat_policy", "macro_policy", "combat_policy_vs_macro_policy"),
+    ("combat_value", "macro_value", "combat_value_vs_macro_value"),
+    ("combat_policy", "macro_value", "combat_policy_vs_macro_value"),
+    ("macro_policy", "combat_value", "macro_policy_vs_combat_value"),
+)
 
 
 @dataclass
@@ -266,6 +276,11 @@ def _update_domain(
     actor_stopped = False
     actor_epochs_run = 0
     scaler_overflows = 0
+    skipped_opt_steps = 0
+    actor_opt_steps = 0
+    critic_opt_steps = 0
+    actor_examples = 0
+    critic_examples = 0
 
     actor_scaler = torch.amp.GradScaler("cuda", init_scale=4096.0) if use_fp16 else None
     critic_scaler = torch.amp.GradScaler("cuda", init_scale=4096.0) if (use_fp16 and not shared_opt) else None
@@ -360,6 +375,10 @@ def _update_domain(
                             c_loss.backward()
 
                 if shared_opt:
+                    if do_actor:
+                        actor_examples += mb_n
+                    if do_critic:
+                        critic_examples += mb_n
                     if actor_scaler is not None:
                         old_sc = actor_scaler.get_scale()
                         actor_scaler.unscale_(actor_opt)
@@ -368,9 +387,19 @@ def _update_domain(
                         actor_scaler.update()
                         if actor_scaler.get_scale() < old_sc:
                             scaler_overflows += 1
+                            skipped_opt_steps += 1
+                        else:
+                            if do_actor:
+                                actor_opt_steps += 1
+                            if do_critic:
+                                critic_opt_steps += 1
                     else:
                         gn = torch.nn.utils.clip_grad_norm_(shared_params, cfg.max_grad_norm, error_if_nonfinite=True)
                         actor_opt.step()
+                        if do_actor:
+                            actor_opt_steps += 1
+                        if do_critic:
+                            critic_opt_steps += 1
                     if do_actor:
                         kls_t.append(kl_acc)
                         epoch_kls_t.append(kl_acc)
@@ -381,6 +410,7 @@ def _update_domain(
                         c_gnorms_t.append(gn)
                 else:
                     if do_actor:
+                        actor_examples += mb_n
                         if actor_scaler is not None:
                             old_sc = actor_scaler.get_scale()
                             actor_scaler.unscale_(actor_opt)
@@ -389,9 +419,13 @@ def _update_domain(
                             actor_scaler.update()
                             if actor_scaler.get_scale() < old_sc:
                                 scaler_overflows += 1
+                                skipped_opt_steps += 1
+                            else:
+                                actor_opt_steps += 1
                         else:
                             agn = torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
                             actor_opt.step()
+                            actor_opt_steps += 1
                         kls_t.append(kl_acc)
                         epoch_kls_t.append(kl_acc)
                         clip_fracs_t.append(clip_acc)
@@ -399,6 +433,7 @@ def _update_domain(
                         a_gnorms_t.append(agn)
                     if do_critic:
                         assert critic_opt is not None
+                        critic_examples += mb_n
                         if critic_scaler is not None:
                             old_sc = critic_scaler.get_scale()
                             critic_scaler.unscale_(critic_opt)
@@ -407,9 +442,13 @@ def _update_domain(
                             critic_scaler.update()
                             if critic_scaler.get_scale() < old_sc:
                                 scaler_overflows += 1
+                                skipped_opt_steps += 1
+                            else:
+                                critic_opt_steps += 1
                         else:
                             cgn = torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
                             critic_opt.step()
+                            critic_opt_steps += 1
                         c_gnorms_t.append(cgn)
 
             if do_actor and cfg.target_kl is not None and epoch_kls_t:
@@ -483,7 +522,746 @@ def _update_domain(
         f"{prefix}/fp16_epoch0_max_lp_err": fp16_max_lp_err,
         f"{prefix}/fp16_epoch0_mean_lp_err": fp16_mean_lp_err,
         f"{prefix}/scaler_overflows": float(scaler_overflows),
+        f"{prefix}/skipped_opt_steps": float(skipped_opt_steps),
+        f"{prefix}/actor_opt_steps": float(actor_opt_steps),
+        f"{prefix}/critic_opt_steps": float(critic_opt_steps),
+        f"{prefix}/actor_examples": float(actor_examples),
+        f"{prefix}/critic_examples": float(critic_examples),
     }
+
+
+def _eval_final_policy_drift(
+    prefix: str,
+    full_batch: Any,
+    actions_gpu: Tensor,
+    old_lp_gpu: Tensor,
+    eval_order: np.ndarray,
+    eval_order_gpu: Tensor,
+    actor: nn.Module,
+    actor_eval: Callable[[Any, Tensor, bool], tuple[Tensor, Tensor]],
+    cfg: PPOConfig,
+    device: torch.device,
+) -> dict[str, float]:
+    """Measure final FP32 policy drift relative to rollout log-probs after ALL updates finish."""
+    n = full_batch.bsize
+    if n == 0:
+        return {}
+    actor.eval()
+    kl_sum = torch.zeros((), dtype=torch.float32, device=device)
+    clip_sum = torch.zeros((), dtype=torch.float32, device=device)
+    max_abs_dlp = torch.zeros((), dtype=torch.float32, device=device)
+    with torch.no_grad():
+        for start in range(0, n, cfg.eval_batch_size):
+            end = start + cfg.eval_batch_size
+            idx = eval_order[start:end]
+            idx_gpu = eval_order_gpu[start:end]
+            mbatch = full_batch.index_select(idx, idx_gpu)
+            new_lp, _ = actor_eval(mbatch, actions_gpu.index_select(0, idx_gpu), False)
+            log_ratio = new_lp - old_lp_gpu.index_select(0, idx_gpu)
+            ratio = log_ratio.exp()
+            kl_sum = kl_sum + ((ratio - 1.0) - log_ratio).sum()
+            clip_sum = clip_sum + ((ratio - 1.0).abs() > cfg.clip_eps).float().sum()
+            max_abs_dlp = torch.maximum(max_abs_dlp, log_ratio.abs().max())
+    inv_n = 1.0 / float(n)
+    return {
+        f"{prefix}/final_kl": float((kl_sum * inv_n).item()),
+        f"{prefix}/final_clip_fraction": float((clip_sum * inv_n).item()),
+        f"{prefix}/final_max_abs_dlp": float(max_abs_dlp.item()),
+    }
+
+
+def _eval_post_critic(
+    prefix: str,
+    full_batch: Any,
+    eval_order: np.ndarray,
+    eval_order_gpu: Tensor,
+    mc_returns: np.ndarray,
+    target_returns: np.ndarray,
+    critic: nn.Module,
+    critic_eval: Callable[[Any, bool], Tensor],
+    cfg: PPOConfig,
+    device: torch.device,
+) -> tuple[float, float, float]:
+    n = full_batch.bsize
+    critic.eval()
+    post_values_gpu = torch.empty(n, dtype=torch.float32, device=device)
+    with torch.no_grad():
+        for start in range(0, n, cfg.eval_batch_size):
+            end = start + cfg.eval_batch_size
+            idx = eval_order[start:end]
+            idx_gpu = eval_order_gpu[start:end]
+            post_values_gpu.scatter_(0, idx_gpu, critic_eval(full_batch.index_select(idx, idx_gpu), False))
+    post_values = post_values_gpu.cpu().numpy()
+    if not bool(np.all(np.isfinite(post_values))):
+        raise ValueError(f"Non-finite post-update {prefix} critic output")
+    post_mse, post_r2 = _critic_r2(post_values, mc_returns)
+    _, post_target_r2 = _critic_r2(post_values, target_returns)
+    return post_mse, post_r2, post_target_r2
+
+
+def _build_minibatch_slices(
+    n: int,
+    tok_lens: np.ndarray,
+    minibatch_size: int,
+    rng: np.random.Generator,
+    device: torch.device,
+) -> tuple[Tensor, list[tuple[np.ndarray, int, int, tuple[tuple[int, int], ...]]]]:
+    perm = rng.permutation(n)
+    sorted_perm = np.empty_like(perm)
+    mb_slices: list[tuple[np.ndarray, int, int, tuple[tuple[int, int], ...]]] = []
+    for start in range(0, n, minibatch_size):
+        end = min(start + minibatch_size, n)
+        idx = perm[start:end]
+        mb_n = len(idx)
+        if mb_n < 2:
+            sorted_perm[start:end] = idx
+            continue
+        if mb_n >= 128:
+            idx_s = idx[np.argsort(tok_lens[idx], kind="mergesort")]
+            cut = (mb_n * 3) // 4
+            sub_ranges: tuple[tuple[int, int], ...] = ((0, cut), (cut, mb_n))
+        else:
+            idx_s = idx
+            sub_ranges = ((0, mb_n),)
+        sorted_perm[start:end] = idx_s
+        mb_slices.append((idx_s, start, end, sub_ranges))
+    return torch.from_numpy(sorted_perm).to(device), mb_slices
+
+
+def _flat_autograd(
+    loss_fn: Callable[[np.ndarray, Tensor, int, int], Tensor],
+    idx_sorted: np.ndarray,
+    idx_gpu: Tensor,
+    shared_params: list[nn.Parameter],
+    *,
+    chunk_size: int = 512,
+) -> Tensor:
+    """Compute exact FP32 autograd vector on `shared_params` over chunks without mutating `.grad`."""
+    total_k = len(idx_sorted)
+    acc: list[Tensor] | None = None
+    for s0 in range(0, total_k, chunk_size):
+        s1 = min(s0 + chunk_size, total_k)
+        chunk_loss = loss_fn(idx_sorted[s0:s1], idx_gpu[s0:s1], s0, s1)
+        grads = torch.autograd.grad(chunk_loss, shared_params, retain_graph=False, allow_unused=True)
+        if acc is None:
+            acc = [
+                torch.zeros_like(p, dtype=torch.float32) if g is None else g.detach().float()
+                for p, g in zip(shared_params, grads, strict=True)
+            ]
+        else:
+            for j, g in enumerate(grads):
+                if g is not None:
+                    acc[j] = acc[j] + g.detach().float()
+    assert acc is not None
+    return torch.cat([t.reshape(-1) for t in acc])
+
+
+def _run_shared_grad_probe(
+    *,
+    c_full: Any,
+    c_act_gpu: Tensor,
+    c_old_lp_gpu: Tensor,
+    c_adv: np.ndarray,
+    c_td_ret: np.ndarray,
+    m_full: Any,
+    m_act_gpu: Tensor,
+    m_old_lp_gpu: Tensor,
+    m_adv: np.ndarray,
+    m_td_ret: np.ndarray,
+    combat_actor: CombatActor,
+    combat_critic: CombatCritic,
+    macro_actor: MacroActor,
+    macro_critic: MacroCritic,
+    shared_params: list[nn.Parameter],
+    cfg: PPOConfig,
+    probe_seed: int,
+    device: torch.device,
+) -> dict[str, float]:
+    """Diagnostic FP32 gradient probe on frozen shared transformer params before first optimizer step.
+
+    Uses an isolated RNG and `torch.autograd.grad`, leaving training RNG, `.grad`, and optimizer state untouched.
+    """
+    t0 = time.monotonic()
+    k = min(cfg.minibatch_size, c_full.bsize, m_full.bsize)
+    if k < 2 or not shared_params:
+        out: dict[str, float] = {
+            "grad_probe/combat_samples": float(k),
+            "grad_probe/macro_samples": float(k),
+            "grad_probe/seconds": time.monotonic() - t0,
+        }
+        for name in ("combat_policy", "combat_value", "macro_policy", "macro_value"):
+            out[f"grad_probe/norm_raw_{name}"] = float("nan")
+            out[f"grad_probe/norm_weighted_{name}"] = float("nan")
+        for _, _, pair_name in GRAD_PROBE_PAIRS:
+            out[f"grad_probe/cos_{pair_name}"] = float("nan")
+        return out
+
+    probe_rng = np.random.default_rng(probe_seed)
+    c_idx = probe_rng.choice(c_full.bsize, size=k, replace=False)
+    c_idx = c_idx[np.argsort(c_full.total_lens[c_idx], kind="mergesort")]
+    m_idx = probe_rng.choice(m_full.bsize, size=k, replace=False)
+    m_idx = m_idx[np.argsort(m_full.total_lens[m_idx], kind="mergesort")]
+
+    c_idx_gpu = torch.from_numpy(c_idx).to(device)
+    m_idx_gpu = torch.from_numpy(m_idx).to(device)
+
+    c_adv_t = torch.from_numpy(c_adv[c_idx]).to(device)
+    c_adv_norm = (c_adv_t - c_adv_t.mean()) / (c_adv_t.std(unbiased=False) + 1e-8)
+    c_ret_t = torch.from_numpy(c_td_ret[c_idx]).to(device)
+
+    m_adv_t = torch.from_numpy(m_adv[m_idx]).to(device)
+    m_adv_norm = (m_adv_t - m_adv_t.mean()) / (m_adv_t.std(unbiased=False) + 1e-8)
+    m_ret_t = torch.from_numpy(m_td_ret[m_idx]).to(device)
+
+    inv_k = 1.0 / float(k)
+    mods = (combat_actor, combat_critic, macro_actor, macro_critic)
+    prev_modes = [m.training for m in mods]
+    for m in mods:
+        m.train()
+        bb = getattr(m, "backbone", None)
+        if bb is not None and hasattr(bb, "set_amp_dtype"):
+            bb.set_amp_dtype(None)
+
+    try:
+        def cp_loss(sub_np: np.ndarray, sub_gpu: Tensor, s0: int, s1: int) -> Tensor:
+            mb = c_full.index_select(sub_np, sub_gpu)
+            new_lp, ent = combat_actor.evaluate(mb, c_act_gpu.index_select(0, sub_gpu), check_finite=False)
+            log_ratio = new_lp - c_old_lp_gpu.index_select(0, sub_gpu)
+            ratio = log_ratio.exp()
+            adv = c_adv_norm[s0:s1]
+            surr1 = ratio * adv
+            surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv
+            return (-torch.minimum(surr1, surr2).sum() - cfg.entropy_coef * ent.sum()) * inv_k
+
+        def cv_loss(sub_np: np.ndarray, sub_gpu: Tensor, s0: int, s1: int) -> Tensor:
+            mb = c_full.index_select(sub_np, sub_gpu)
+            return combat_critic.value_loss(mb, c_ret_t[s0:s1], check_finite=False).sum() * inv_k
+
+        def mp_loss(sub_np: np.ndarray, sub_gpu: Tensor, s0: int, s1: int) -> Tensor:
+            mb = m_full.index_select(sub_np, sub_gpu)
+            new_lp, ent = macro_actor.evaluate(mb, m_act_gpu.index_select(0, sub_gpu), check_valid=False, check_finite=False)
+            log_ratio = new_lp - m_old_lp_gpu.index_select(0, sub_gpu)
+            ratio = log_ratio.exp()
+            adv = m_adv_norm[s0:s1]
+            surr1 = ratio * adv
+            surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv
+            return (-torch.minimum(surr1, surr2).sum() - cfg.effective_macro_entropy_coef * ent.sum()) * inv_k
+
+        def mv_loss(sub_np: np.ndarray, sub_gpu: Tensor, s0: int, s1: int) -> Tensor:
+            mb = m_full.index_select(sub_np, sub_gpu)
+            return macro_critic.value_loss(mb, m_ret_t[s0:s1], check_finite=False).sum() * inv_k
+
+        vecs = {
+            "combat_policy": _flat_autograd(cp_loss, c_idx, c_idx_gpu, shared_params),
+            "combat_value": _flat_autograd(cv_loss, c_idx, c_idx_gpu, shared_params),
+            "macro_policy": _flat_autograd(mp_loss, m_idx, m_idx_gpu, shared_params),
+            "macro_value": _flat_autograd(mv_loss, m_idx, m_idx_gpu, shared_params),
+        }
+    finally:
+        for m, was_train in zip(mods, prev_modes, strict=True):
+            m.train(was_train)
+
+    weights = {
+        "combat_policy": 1.0,
+        "combat_value": float(cfg.vf_coef),
+        "macro_policy": 1.0,
+        "macro_value": float(cfg.vf_coef),
+    }
+    norms = {name: float(vec.norm(2).item()) for name, vec in vecs.items()}
+    out = {
+        "grad_probe/combat_samples": float(k),
+        "grad_probe/macro_samples": float(k),
+        "grad_probe/seconds": time.monotonic() - t0,
+    }
+    for name, raw_norm in norms.items():
+        out[f"grad_probe/norm_raw_{name}"] = raw_norm
+        out[f"grad_probe/norm_weighted_{name}"] = raw_norm * weights[name]
+    for a, b, pair_name in GRAD_PROBE_PAIRS:
+        na, nb = norms[a], norms[b]
+        if na <= 1e-12 or nb <= 1e-12 or not (np.isfinite(na) and np.isfinite(nb)):
+            out[f"grad_probe/cos_{pair_name}"] = float("nan")
+        else:
+            dot = float(torch.dot(vecs[a], vecs[b]).item())
+            out[f"grad_probe/cos_{pair_name}"] = max(-1.0, min(1.0, dot / (na * nb)))
+    return out
+
+
+def _update_shared_transformer(
+    *,
+    c_full: Any,
+    c_act_gpu: Tensor | None,
+    c_old_lp_gpu: Tensor | None,
+    c_eval_order: np.ndarray | None,
+    c_eval_order_gpu: Tensor | None,
+    c_old_v: np.ndarray,
+    c_lp_err: float,
+    c_fp16_max_err: float,
+    c_fp16_mean_err: float,
+    c_adv: np.ndarray,
+    c_td_ret: np.ndarray,
+    c_mc_ret: np.ndarray,
+    m_full: Any,
+    m_act_gpu: Tensor | None,
+    m_old_lp_gpu: Tensor | None,
+    m_eval_order: np.ndarray | None,
+    m_eval_order_gpu: Tensor | None,
+    m_old_v: np.ndarray,
+    m_lp_err: float,
+    m_fp16_max_err: float,
+    m_fp16_mean_err: float,
+    m_adv: np.ndarray,
+    m_td_ret: np.ndarray,
+    m_mc_ret: np.ndarray,
+    combat_actor: CombatActor,
+    combat_critic: CombatCritic,
+    macro_actor: MacroActor,
+    macro_critic: MacroCritic,
+    joint_opt: torch.optim.Optimizer,
+    cfg: PPOConfig,
+    rng: np.random.Generator,
+    device: torch.device,
+) -> dict[str, float]:
+    """Single-optimizer interleaved combat + macro PPO update for a shared transformer backbone."""
+    use_fp16 = cfg.precision == "fp16" and device.type == "cuda"
+    all_params = unique_parameters(combat_actor, combat_critic, macro_actor, macro_critic)
+    critic_epochs = cfg.effective_critic_epochs
+    if cfg.epochs < 0 or critic_epochs < 0:
+        raise ValueError("PPO epochs and critic_epochs must be non-negative")
+    total_epochs = max(cfg.epochs, critic_epochs)
+
+    c_n = c_full.bsize if c_full is not None else 0
+    m_n = m_full.bsize if m_full is not None else 0
+
+    c_adv_gpu = torch.from_numpy(c_adv).to(device) if c_n > 0 else None
+    c_ret_gpu = torch.from_numpy(c_td_ret).to(device) if c_n > 0 else None
+    m_adv_gpu = torch.from_numpy(m_adv).to(device) if m_n > 0 else None
+    m_ret_gpu = torch.from_numpy(m_td_ret).to(device) if m_n > 0 else None
+
+    c_mse, c_r2 = _critic_r2(c_old_v, c_mc_ret) if c_n > 0 else (float("nan"), float("nan"))
+    _, c_tr2 = _critic_r2(c_old_v, c_td_ret) if c_n > 0 else (float("nan"), float("nan"))
+    m_mse, m_r2 = _critic_r2(m_old_v, m_mc_ret) if m_n > 0 else (float("nan"), float("nan"))
+    _, m_tr2 = _critic_r2(m_old_v, m_td_ret) if m_n > 0 else (float("nan"), float("nan"))
+
+    for mod in (combat_actor, combat_critic, macro_actor, macro_critic):
+        mod.train()
+
+    scaler = torch.amp.GradScaler("cuda", init_scale=4096.0) if use_fp16 else None
+    if use_fp16:
+        for mod in (combat_actor, combat_critic, macro_actor, macro_critic):
+            bb = getattr(mod, "backbone", None)
+            if bb is not None and hasattr(bb, "set_amp_dtype"):
+                bb.set_amp_dtype(torch.float16)
+
+    c_kls: list[Tensor] = []
+    c_clips: list[Tensor] = []
+    c_ents: list[Tensor] = []
+    c_gnorms: list[Tensor] = []
+    c_cgnorms: list[Tensor] = []
+    m_kls: list[Tensor] = []
+    m_clips: list[Tensor] = []
+    m_ents: list[Tensor] = []
+    m_gnorms: list[Tensor] = []
+    m_cgnorms: list[Tensor] = []
+
+    c_actor_stopped = False
+    m_actor_stopped = False
+    c_actor_epochs_run = 0
+    m_actor_epochs_run = 0
+    c_overflows = 0
+    m_overflows = 0
+    c_actor_steps = 0
+    c_critic_steps = 0
+    m_actor_steps = 0
+    m_critic_steps = 0
+    c_actor_examples = 0
+    c_critic_examples = 0
+    m_actor_examples = 0
+    m_critic_examples = 0
+
+    try:
+        for epoch in range(total_epochs):
+            c_do_actor = c_n > 0 and epoch < cfg.epochs and not c_actor_stopped
+            c_do_critic = c_n > 0 and epoch < critic_epochs
+            m_do_actor = m_n > 0 and epoch < cfg.epochs and not m_actor_stopped
+            m_do_critic = m_n > 0 and epoch < critic_epochs
+            if not (c_do_actor or c_do_critic or m_do_actor or m_do_critic):
+                break
+
+            if c_do_actor:
+                c_actor_epochs_run += 1
+            if m_do_actor:
+                m_actor_epochs_run += 1
+
+            c_ep_kls: list[Tensor] = []
+            m_ep_kls: list[Tensor] = []
+
+            if c_do_actor or c_do_critic:
+                c_perm_gpu, c_slices = _build_minibatch_slices(c_n, c_full.total_lens, cfg.minibatch_size, rng, device)
+            else:
+                c_perm_gpu, c_slices = None, []
+            if m_do_actor or m_do_critic:
+                m_perm_gpu, m_slices = _build_minibatch_slices(m_n, m_full.total_lens, cfg.minibatch_size, rng, device)
+            else:
+                m_perm_gpu, m_slices = None, []
+
+            # Deterministically interleave macro minibatches evenly across combat minibatches within each epoch.
+            schedule: list[tuple[str, tuple[np.ndarray, int, int, tuple[tuple[int, int], ...]]]] = []
+            ci, mi = 0, 0
+            nc, nm = len(c_slices), len(m_slices)
+            while ci < nc or mi < nm:
+                if mi < nm and (ci >= nc or (mi + 0.5) / nm <= (ci + 0.5) / nc):
+                    schedule.append(("macro", m_slices[mi]))
+                    mi += 1
+                else:
+                    schedule.append(("combat", c_slices[ci]))
+                    ci += 1
+
+            for domain, (idx_s, start, end, sub_ranges) in schedule:
+                mb_n = end - start
+                inv_n = 1.0 / float(mb_n)
+                joint_opt.zero_grad(set_to_none=True)
+
+                if domain == "combat":
+                    assert c_perm_gpu is not None and c_act_gpu is not None and c_old_lp_gpu is not None
+                    assert c_adv_gpu is not None and c_ret_gpu is not None
+                    idx_all_gpu = c_perm_gpu[start:end]
+                    do_a, do_c = c_do_actor, c_do_critic
+                    if do_a:
+                        adv_all = c_adv_gpu.index_select(0, idx_all_gpu)
+                        adv_norm_all = (adv_all - adv_all.mean()) / (adv_all.std(unbiased=False) + 1e-8)
+                        kl_acc = adv_all.new_zeros(())
+                        clip_acc = adv_all.new_zeros(())
+                        ent_acc = adv_all.new_zeros(())
+                        c_actor_examples += mb_n
+                    if do_c:
+                        c_critic_examples += mb_n
+
+                    for s0, s1 in sub_ranges:
+                        sub_gpu = idx_all_gpu[s0:s1]
+                        mbatch = c_full.index_select(idx_s[s0:s1], sub_gpu)
+                        loss_total: Tensor | None = None
+                        if do_a:
+                            act_t = c_act_gpu.index_select(0, sub_gpu)
+                            old_lp_t = c_old_lp_gpu.index_select(0, sub_gpu)
+                            adv_norm = adv_norm_all[s0:s1]
+                            new_lp, ent = combat_actor.evaluate(mbatch, act_t, check_finite=False)
+                            log_ratio = new_lp - old_lp_t
+                            ratio = log_ratio.exp()
+                            surr1 = ratio * adv_norm
+                            surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_norm
+                            loss_total = (-torch.minimum(surr1, surr2).sum() - cfg.entropy_coef * ent.sum()) * inv_n
+                            with torch.no_grad():
+                                kl_acc = kl_acc + ((ratio - 1.0) - log_ratio).sum() * inv_n
+                                clip_acc = clip_acc + ((ratio - 1.0).abs() > cfg.clip_eps).float().sum() * inv_n
+                                ent_acc = ent_acc + ent.sum() * inv_n
+                        if do_c:
+                            ret_t = c_ret_gpu.index_select(0, sub_gpu)
+                            c_loss = combat_critic.value_loss(mbatch, ret_t, check_finite=False).sum() * (
+                                cfg.vf_coef * inv_n
+                            )
+                            loss_total = c_loss if loss_total is None else (loss_total + c_loss)
+                        assert loss_total is not None
+                        if scaler is not None:
+                            scaler.scale(loss_total).backward()
+                        else:
+                            loss_total.backward()
+
+                    if scaler is not None:
+                        old_sc = scaler.get_scale()
+                        scaler.unscale_(joint_opt)
+                        gn = torch.nn.utils.clip_grad_norm_(all_params, cfg.max_grad_norm, error_if_nonfinite=False)
+                        scaler.step(joint_opt)
+                        scaler.update()
+                        if scaler.get_scale() < old_sc:
+                            c_overflows += 1
+                        else:
+                            if do_a:
+                                c_actor_steps += 1
+                            if do_c:
+                                c_critic_steps += 1
+                    else:
+                        gn = torch.nn.utils.clip_grad_norm_(all_params, cfg.max_grad_norm, error_if_nonfinite=True)
+                        joint_opt.step()
+                        if do_a:
+                            c_actor_steps += 1
+                        if do_c:
+                            c_critic_steps += 1
+
+                    if do_a:
+                        c_kls.append(kl_acc)
+                        c_ep_kls.append(kl_acc)
+                        c_clips.append(clip_acc)
+                        c_ents.append(ent_acc)
+                        c_gnorms.append(gn)
+                    if do_c:
+                        c_cgnorms.append(gn)
+                else:
+                    assert m_perm_gpu is not None and m_act_gpu is not None and m_old_lp_gpu is not None
+                    assert m_adv_gpu is not None and m_ret_gpu is not None
+                    idx_all_gpu = m_perm_gpu[start:end]
+                    do_a, do_c = m_do_actor, m_do_critic
+                    if do_a:
+                        adv_all = m_adv_gpu.index_select(0, idx_all_gpu)
+                        adv_norm_all = (adv_all - adv_all.mean()) / (adv_all.std(unbiased=False) + 1e-8)
+                        kl_acc = adv_all.new_zeros(())
+                        clip_acc = adv_all.new_zeros(())
+                        ent_acc = adv_all.new_zeros(())
+                        m_actor_examples += mb_n
+                    if do_c:
+                        m_critic_examples += mb_n
+
+                    for s0, s1 in sub_ranges:
+                        sub_gpu = idx_all_gpu[s0:s1]
+                        mbatch = m_full.index_select(idx_s[s0:s1], sub_gpu)
+                        loss_total = None
+                        if do_a:
+                            act_t = m_act_gpu.index_select(0, sub_gpu)
+                            old_lp_t = m_old_lp_gpu.index_select(0, sub_gpu)
+                            adv_norm = adv_norm_all[s0:s1]
+                            new_lp, ent = macro_actor.evaluate(mbatch, act_t, check_valid=False, check_finite=False)
+                            log_ratio = new_lp - old_lp_t
+                            ratio = log_ratio.exp()
+                            surr1 = ratio * adv_norm
+                            surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_norm
+                            loss_total = (
+                                -torch.minimum(surr1, surr2).sum() - cfg.effective_macro_entropy_coef * ent.sum()
+                            ) * inv_n
+                            with torch.no_grad():
+                                kl_acc = kl_acc + ((ratio - 1.0) - log_ratio).sum() * inv_n
+                                clip_acc = clip_acc + ((ratio - 1.0).abs() > cfg.clip_eps).float().sum() * inv_n
+                                ent_acc = ent_acc + ent.sum() * inv_n
+                        if do_c:
+                            ret_t = m_ret_gpu.index_select(0, sub_gpu)
+                            c_loss = macro_critic.value_loss(mbatch, ret_t, check_finite=False).sum() * (
+                                cfg.vf_coef * inv_n
+                            )
+                            loss_total = c_loss if loss_total is None else (loss_total + c_loss)
+                        assert loss_total is not None
+                        if scaler is not None:
+                            scaler.scale(loss_total).backward()
+                        else:
+                            loss_total.backward()
+
+                    if scaler is not None:
+                        old_sc = scaler.get_scale()
+                        scaler.unscale_(joint_opt)
+                        gn = torch.nn.utils.clip_grad_norm_(all_params, cfg.max_grad_norm, error_if_nonfinite=False)
+                        scaler.step(joint_opt)
+                        scaler.update()
+                        if scaler.get_scale() < old_sc:
+                            m_overflows += 1
+                        else:
+                            if do_a:
+                                m_actor_steps += 1
+                            if do_c:
+                                m_critic_steps += 1
+                    else:
+                        gn = torch.nn.utils.clip_grad_norm_(all_params, cfg.max_grad_norm, error_if_nonfinite=True)
+                        joint_opt.step()
+                        if do_a:
+                            m_actor_steps += 1
+                        if do_c:
+                            m_critic_steps += 1
+
+                    if do_a:
+                        m_kls.append(kl_acc)
+                        m_ep_kls.append(kl_acc)
+                        m_clips.append(clip_acc)
+                        m_ents.append(ent_acc)
+                        m_gnorms.append(gn)
+                    if do_c:
+                        m_cgnorms.append(gn)
+
+            if cfg.target_kl is not None:
+                if c_do_actor and c_ep_kls and float(torch.stack(c_ep_kls).mean().item()) > cfg.target_kl:
+                    c_actor_stopped = True
+                if m_do_actor and m_ep_kls and float(torch.stack(m_ep_kls).mean().item()) > cfg.target_kl:
+                    m_actor_stopped = True
+    finally:
+        if use_fp16:
+            for mod in (combat_actor, combat_critic, macro_actor, macro_critic):
+                bb = getattr(mod, "backbone", None)
+                if bb is not None and hasattr(bb, "set_amp_dtype"):
+                    bb.set_amp_dtype(None)
+
+    def _agg_domain(
+        prefix: str,
+        n: int,
+        mse: float,
+        r2: float,
+        tr2: float,
+        post_mse: float,
+        post_r2: float,
+        post_tr2: float,
+        old_v: np.ndarray,
+        adv: np.ndarray,
+        mc_ret: np.ndarray,
+        lp_err: float,
+        fp16_max_err: float,
+        fp16_mean_err: float,
+        kls: list[Tensor],
+        clips: list[Tensor],
+        ents: list[Tensor],
+        gnorms: list[Tensor],
+        cgnorms: list[Tensor],
+        epochs_run: int,
+        overflows: int,
+        a_steps: int,
+        c_steps: int,
+        a_ex: int,
+        c_ex: int,
+    ) -> dict[str, float]:
+        if n == 0:
+            return {f"{prefix}/decisions": 0.0}
+        if kls:
+            a_gn = torch.stack(gnorms)
+            a_gn_fin = a_gn[torch.isfinite(a_gn)]
+            a_stats = (
+                float(torch.stack(kls).mean().item()),
+                float(torch.stack(clips).mean().item()),
+                float(torch.stack(ents).mean().item()),
+                float(a_gn_fin.mean().item()) if a_gn_fin.numel() else 0.0,
+                float((a_gn_fin > cfg.max_grad_norm).float().mean().item()) if a_gn_fin.numel() else 0.0,
+            )
+        else:
+            a_stats = (0.0,) * 5
+        if cgnorms:
+            c_gn = torch.stack(cgnorms)
+            c_gn_fin = c_gn[torch.isfinite(c_gn)]
+            c_stats = (
+                float(c_gn_fin.mean().item()) if c_gn_fin.numel() else 0.0,
+                float((c_gn_fin > cfg.max_grad_norm).float().mean().item()) if c_gn_fin.numel() else 0.0,
+            )
+        else:
+            c_stats = (0.0, 0.0)
+        return {
+            f"{prefix}/decisions": float(n),
+            f"{prefix}/critic_mse": mse,
+            f"{prefix}/critic_r2": r2,
+            f"{prefix}/critic_mse_post": post_mse,
+            f"{prefix}/critic_r2_post": post_r2,
+            f"{prefix}/critic_target_r2": tr2,
+            f"{prefix}/critic_target_r2_post": post_tr2,
+            f"{prefix}/adv_std": float(adv.std()),
+            f"{prefix}/value_mean": float(old_v.mean()),
+            f"{prefix}/value_std": float(old_v.std()),
+            f"{prefix}/return_mean": float(mc_ret.mean()),
+            f"{prefix}/approx_kl": a_stats[0],
+            f"{prefix}/clip_fraction": a_stats[1],
+            f"{prefix}/entropy": a_stats[2],
+            f"{prefix}/actor_grad_norm": a_stats[3],
+            f"{prefix}/critic_grad_norm": c_stats[0],
+            f"{prefix}/actor_clip_rate": a_stats[4],
+            f"{prefix}/critic_clip_rate": c_stats[1],
+            f"{prefix}/actor_epochs_run": float(epochs_run),
+            f"{prefix}/epoch0_max_lp_err": lp_err,
+            f"{prefix}/fp16_epoch0_max_lp_err": fp16_max_err,
+            f"{prefix}/fp16_epoch0_mean_lp_err": fp16_mean_err,
+            f"{prefix}/scaler_overflows": float(overflows),
+            f"{prefix}/skipped_opt_steps": float(overflows),
+            f"{prefix}/actor_opt_steps": float(a_steps),
+            f"{prefix}/critic_opt_steps": float(c_steps),
+            f"{prefix}/actor_examples": float(a_ex),
+            f"{prefix}/critic_examples": float(c_ex),
+        }
+
+    out: dict[str, float] = {}
+    if c_n > 0:
+        assert c_eval_order is not None and c_eval_order_gpu is not None
+        c_pmse, c_pr2, c_ptr2 = _eval_post_critic(
+            "combat",
+            c_full,
+            c_eval_order,
+            c_eval_order_gpu,
+            c_mc_ret,
+            c_td_ret,
+            combat_critic,
+            lambda b, chk: combat_critic(b, check_finite=chk),
+            cfg,
+            device,
+        )
+        out.update(
+            _agg_domain(
+                "combat",
+                c_n,
+                c_mse,
+                c_r2,
+                c_tr2,
+                c_pmse,
+                c_pr2,
+                c_ptr2,
+                c_old_v,
+                c_adv,
+                c_mc_ret,
+                c_lp_err,
+                c_fp16_max_err,
+                c_fp16_mean_err,
+                c_kls,
+                c_clips,
+                c_ents,
+                c_gnorms,
+                c_cgnorms,
+                c_actor_epochs_run,
+                c_overflows,
+                c_actor_steps,
+                c_critic_steps,
+                c_actor_examples,
+                c_critic_examples,
+            )
+        )
+    else:
+        out["combat/decisions"] = 0.0
+
+    if m_n > 0:
+        assert m_eval_order is not None and m_eval_order_gpu is not None
+        m_pmse, m_pr2, m_ptr2 = _eval_post_critic(
+            "macro",
+            m_full,
+            m_eval_order,
+            m_eval_order_gpu,
+            m_mc_ret,
+            m_td_ret,
+            macro_critic,
+            lambda b, chk: macro_critic(b, check_finite=chk),
+            cfg,
+            device,
+        )
+        out.update(
+            _agg_domain(
+                "macro",
+                m_n,
+                m_mse,
+                m_r2,
+                m_tr2,
+                m_pmse,
+                m_pr2,
+                m_ptr2,
+                m_old_v,
+                m_adv,
+                m_mc_ret,
+                m_lp_err,
+                m_fp16_max_err,
+                m_fp16_mean_err,
+                m_kls,
+                m_clips,
+                m_ents,
+                m_gnorms,
+                m_cgnorms,
+                m_actor_epochs_run,
+                m_overflows,
+                m_actor_steps,
+                m_critic_steps,
+                m_actor_examples,
+                m_critic_examples,
+            )
+        )
+    else:
+        out["macro/decisions"] = 0.0
+
+    out["joint/scaler_overflows"] = float(c_overflows + m_overflows)
+    out["joint/skipped_opt_steps"] = float(c_overflows + m_overflows)
+    out["joint/opt_steps"] = float(c_actor_steps + m_actor_steps)
+    return out
 
 
 def ppo_update(
@@ -499,6 +1277,11 @@ def ppo_update(
     cfg: PPOConfig,
     rng: np.random.Generator,
     device: torch.device,
+    *,
+    joint_opt: torch.optim.Optimizer | None = None,
+    shared_transformer_params: list[nn.Parameter] | None = None,
+    run_grad_probe: bool = False,
+    grad_probe_seed: int = 0,
 ) -> dict[str, float]:
     """Run unified cross-domain GAE + PPO updates on all combat and macro steps of a complete batch."""
     if not batch.episodes or any(ep.total_reward is None for ep in batch.episodes):
@@ -538,6 +1321,9 @@ def ppo_update(
         )
     else:
         c_old_v = np.empty(0, dtype=np.float32)
+        c_lp_err = c_fp16_max_err = c_fp16_mean_err = 0.0
+        c_eval_order = None
+        c_eval_order_gpu = c_act_gpu = c_old_lp_gpu = None
 
     if m_full is not None:
         (
@@ -563,6 +1349,9 @@ def ppo_update(
         )
     else:
         m_old_v = np.empty(0, dtype=np.float32)
+        m_lp_err = m_fp16_max_err = m_fp16_mean_err = 0.0
+        m_eval_order = None
+        m_eval_order_gpu = m_act_gpu = m_old_lp_gpu = None
 
     # 2. Compute frozen unified cross-domain GAE (gamma=1, lambda=cfg.gae_lambda).
     c_adv, c_td_ret, m_adv, m_td_ret = compute_unified_gae(
@@ -574,65 +1363,162 @@ def ppo_update(
         gae_lambda=cfg.gae_lambda,
     )
 
-    # 3. Run PPO epochs on each domain using the frozen advantages and TD(lambda) targets.
-    c_metrics = (
-        _update_domain(
-            "combat",
-            c_full,
-            c_act_gpu,
-            c_old_lp_gpu,
-            c_eval_order,
-            c_eval_order_gpu,
-            c_old_v,
-            c_lp_err,
-            c_fp16_max_err,
-            c_fp16_mean_err,
-            c_adv,
-            c_td_ret,
-            batch.combat_returns,
-            combat_actor,
-            combat_critic,
-            combat_actor_opt,
-            combat_critic_opt,
-            c_actor_eval,
-            c_critic_eval,
-            c_critic_loss_eval,
-            cfg.entropy_coef,
-            cfg,
-            rng,
-            device,
+    # 2b. Optional diagnostic gradient interference probe on frozen shared transformer BEFORE first optimizer step.
+    probe_metrics: dict[str, float] = {}
+    if run_grad_probe and shared_transformer_params and c_full is not None and m_full is not None:
+        assert c_act_gpu is not None and c_old_lp_gpu is not None
+        assert m_act_gpu is not None and m_old_lp_gpu is not None
+        probe_metrics = _run_shared_grad_probe(
+            c_full=c_full,
+            c_act_gpu=c_act_gpu,
+            c_old_lp_gpu=c_old_lp_gpu,
+            c_adv=c_adv,
+            c_td_ret=c_td_ret,
+            m_full=m_full,
+            m_act_gpu=m_act_gpu,
+            m_old_lp_gpu=m_old_lp_gpu,
+            m_adv=m_adv,
+            m_td_ret=m_td_ret,
+            combat_actor=combat_actor,
+            combat_critic=combat_critic,
+            macro_actor=macro_actor,
+            macro_critic=macro_critic,
+            shared_params=shared_transformer_params,
+            cfg=cfg,
+            probe_seed=grad_probe_seed,
+            device=device,
         )
-        if c_full is not None
-        else {"combat/decisions": 0.0}
-    )
-    m_metrics = (
-        _update_domain(
-            "macro",
-            m_full,
-            m_act_gpu,
-            m_old_lp_gpu,
-            m_eval_order,
-            m_eval_order_gpu,
-            m_old_v,
-            m_lp_err,
-            m_fp16_max_err,
-            m_fp16_mean_err,
-            m_adv,
-            m_td_ret,
-            batch.macro_returns,
-            macro_actor,
-            macro_critic,
-            macro_actor_opt,
-            macro_critic_opt,
-            m_actor_eval,
-            m_critic_eval,
-            m_critic_loss_eval,
-            cfg.effective_macro_entropy_coef,
-            cfg,
-            rng,
-            device,
+
+    # 3. Run PPO epochs using frozen advantages and TD(lambda) targets.
+    if joint_opt is not None:
+        metrics = _update_shared_transformer(
+            c_full=c_full,
+            c_act_gpu=c_act_gpu,
+            c_old_lp_gpu=c_old_lp_gpu,
+            c_eval_order=c_eval_order,
+            c_eval_order_gpu=c_eval_order_gpu,
+            c_old_v=c_old_v,
+            c_lp_err=c_lp_err,
+            c_fp16_max_err=c_fp16_max_err,
+            c_fp16_mean_err=c_fp16_mean_err,
+            c_adv=c_adv,
+            c_td_ret=c_td_ret,
+            c_mc_ret=batch.combat_returns,
+            m_full=m_full,
+            m_act_gpu=m_act_gpu,
+            m_old_lp_gpu=m_old_lp_gpu,
+            m_eval_order=m_eval_order,
+            m_eval_order_gpu=m_eval_order_gpu,
+            m_old_v=m_old_v,
+            m_lp_err=m_lp_err,
+            m_fp16_max_err=m_fp16_max_err,
+            m_fp16_mean_err=m_fp16_mean_err,
+            m_adv=m_adv,
+            m_td_ret=m_td_ret,
+            m_mc_ret=batch.macro_returns,
+            combat_actor=combat_actor,
+            combat_critic=combat_critic,
+            macro_actor=macro_actor,
+            macro_critic=macro_critic,
+            joint_opt=joint_opt,
+            cfg=cfg,
+            rng=rng,
+            device=device,
         )
-        if m_full is not None
-        else {"macro/decisions": 0.0}
-    )
-    return {**c_metrics, **m_metrics}
+    else:
+        c_metrics = (
+            _update_domain(
+                "combat",
+                c_full,
+                c_act_gpu,
+                c_old_lp_gpu,
+                c_eval_order,
+                c_eval_order_gpu,
+                c_old_v,
+                c_lp_err,
+                c_fp16_max_err,
+                c_fp16_mean_err,
+                c_adv,
+                c_td_ret,
+                batch.combat_returns,
+                combat_actor,
+                combat_critic,
+                combat_actor_opt,
+                combat_critic_opt,
+                c_actor_eval,
+                c_critic_eval,
+                c_critic_loss_eval,
+                cfg.entropy_coef,
+                cfg,
+                rng,
+                device,
+            )
+            if c_full is not None and c_act_gpu is not None and c_old_lp_gpu is not None and c_eval_order is not None and c_eval_order_gpu is not None
+            else {"combat/decisions": 0.0}
+        )
+        m_metrics = (
+            _update_domain(
+                "macro",
+                m_full,
+                m_act_gpu,
+                m_old_lp_gpu,
+                m_eval_order,
+                m_eval_order_gpu,
+                m_old_v,
+                m_lp_err,
+                m_fp16_max_err,
+                m_fp16_mean_err,
+                m_adv,
+                m_td_ret,
+                batch.macro_returns,
+                macro_actor,
+                macro_critic,
+                macro_actor_opt,
+                macro_critic_opt,
+                m_actor_eval,
+                m_critic_eval,
+                m_critic_loss_eval,
+                cfg.effective_macro_entropy_coef,
+                cfg,
+                rng,
+                device,
+            )
+            if m_full is not None and m_act_gpu is not None and m_old_lp_gpu is not None and m_eval_order is not None and m_eval_order_gpu is not None
+            else {"macro/decisions": 0.0}
+        )
+        metrics = {**c_metrics, **m_metrics}
+
+    # 4. Measure final FP32 policy drift in BOTH domains after ALL updates finish.
+    if c_full is not None and c_act_gpu is not None and c_old_lp_gpu is not None and c_eval_order is not None and c_eval_order_gpu is not None:
+        metrics.update(
+            _eval_final_policy_drift(
+                "combat",
+                c_full,
+                c_act_gpu,
+                c_old_lp_gpu,
+                c_eval_order,
+                c_eval_order_gpu,
+                combat_actor,
+                c_actor_eval,
+                cfg,
+                device,
+            )
+        )
+    if m_full is not None and m_act_gpu is not None and m_old_lp_gpu is not None and m_eval_order is not None and m_eval_order_gpu is not None:
+        metrics.update(
+            _eval_final_policy_drift(
+                "macro",
+                m_full,
+                m_act_gpu,
+                m_old_lp_gpu,
+                m_eval_order,
+                m_eval_order_gpu,
+                macro_actor,
+                m_actor_eval,
+                cfg,
+                device,
+            )
+        )
+    if probe_metrics:
+        metrics.update(probe_metrics)
+    return metrics
