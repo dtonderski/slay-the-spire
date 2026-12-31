@@ -1922,6 +1922,14 @@ impl Relic {
 }
 
 pub fn apply_start_of_combat_relics(combat: &mut CombatState, relics: &[Relic]) -> SimResult<()> {
+    // Snecko Eye's atPreBattle hook runs during AbstractPlayer.preBattlePrep()
+    // before AbstractRoom invokes atBattleStart() relics (such as Bag of
+    // Preparation), so Confusion is already active when Bag of Preparation
+    // draws its opening cards regardless of relic-bar order (QLFM00071).
+    if relics.contains(&Relic::SneckoEye) {
+        crate::power::apply_player_confusion(&mut combat.player.powers)?;
+    }
+
     // AbstractPlayer visits relics in acquisition order, while each addToTop
     // inserts at the front of one shared action queue. Preserve that stack
     // discipline across relic boundaries rather than applying queued effects
@@ -1961,12 +1969,8 @@ pub fn apply_start_of_combat_relics(combat: &mut CombatState, relics: &[Relic]) 
             Relic::CursedKey => {}
             Relic::TinyChest => {}
             Relic::Orrery => {}
-            // Snecko Eye's atPreBattle hook applies Confusion once. The relic
-            // does not itself randomize every later draw after that power is
-            // removed (for example by Orange Pellets).
-            Relic::SneckoEye => {
-                crate::power::apply_player_confusion(&mut combat.player.powers)?;
-            }
+            // Applied in the pre-battle pass above before atBattleStart relics.
+            Relic::SneckoEye => {}
             Relic::StrangeSpoon => {}
             Relic::WingBoots => {}
             Relic::CallingBell => {}
