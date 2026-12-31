@@ -4,6 +4,9 @@ Train Ironclad from scratch on natural A0 starts. Combat and macro each have
 an independent actor and 51-bin HL-Gauss distributional critic ($\sigma = 0.75$
 bins). Both learn from the same run using undiscounted unified cross-domain GAE
 ($\gamma = 1.0, \lambda = 0.99$). Optional `--macro-logit-cap` is off by default.
+When `--lr-actor` is omitted, it defaults to inverse-width scaling
+`1e-4 * (64 / width)` (`1e-4` at `width=64`, `5e-5` at `width=128`), with critic
+LR defaulting to `1e-3`.
 
 - `--objective act1` (default): `final_act=False`, `+1/16` per newly observed
   Act-1 floor up to 16, `+5` on accepted Act-2 entry, `0` on death.
@@ -22,7 +25,7 @@ uv run --project rl --no-sync python rl/train.py \
   --run-id my-heart-run --objective heart --issue 207 \
   --validation-seeds /path/to/validation-seeds.json \
   --device cuda --seed 101 --batch-size 128 --minibatch-size 1024 \
-  --updates 500 --eval-every 25 --lr-actor 1e-4 --critic-epochs 1 \
+  --updates 500 --eval-every 25 --critic-epochs 1 \
   --entropy-coef 0.01 --macro-entropy-coef 0.01
 ```
 

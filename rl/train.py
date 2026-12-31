@@ -129,6 +129,17 @@ def _fmt(v: float, fmt: str = ".3f") -> str:
     return "nan" if (isinstance(v, float) and math.isnan(v)) else format(v, fmt)
 
 
+BASE_ACTOR_LR = 1e-4
+BASE_ACTOR_WIDTH = 64
+
+
+def default_actor_lr(width: int) -> float:
+    """Inverse-width actor LR heuristic (1e-4 at width=64, 5e-5 at width=128)."""
+    if width <= 0:
+        raise ValueError(f"width must be > 0, got {width}")
+    return BASE_ACTOR_LR * (BASE_ACTOR_WIDTH / float(width))
+
+
 def save_checkpoint(
     path: Path,
     *,
@@ -169,7 +180,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--eval-every", type=int, default=20)
     p.add_argument("--max-hours", type=float, default=None)
     p.add_argument("--max-actions", type=int, default=None)
-    p.add_argument("--lr-actor", type=float, default=3e-4)
+    p.add_argument(
+        "--lr-actor",
+        type=float,
+        default=None,
+        help="Actor Adam learning rate (default: inverse-width 1e-4 * 64 / --width)",
+    )
     p.add_argument("--lr-critic", type=float, default=1e-3)
     p.add_argument("--entropy-coef", type=float, default=0.01)
     p.add_argument("--macro-entropy-coef", type=float, default=None)
@@ -197,6 +213,9 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.macro_logit_cap is not None and args.macro_logit_cap <= 0.0:
         raise ValueError(f"--macro-logit-cap must be > 0, got {args.macro_logit_cap}")
+    lr_actor = default_actor_lr(args.width) if args.lr_actor is None else args.lr_actor
+    if lr_actor <= 0.0:
+        raise ValueError(f"--lr-actor must be > 0, got {lr_actor}")
 
     if args.collect_workers is None:
         args.collect_workers = min(12, max(0, (os.cpu_count() or 1) // 2)) if args.batch_size >= 16 else 0
@@ -228,6 +247,7 @@ def main(argv: list[str] | None = None) -> None:
     cli_config["effective_macro_entropy_coef"] = (
         args.entropy_coef if args.macro_entropy_coef is None else args.macro_entropy_coef
     )
+    cli_config["effective_lr_actor"] = lr_actor
     cli_config["effective_critic_epochs"] = args.ppo_epochs if args.critic_epochs is None else args.critic_epochs
     cli_config["gae_lambda"] = GAE_LAMBDA
     cli_config["hl_gauss"] = True
@@ -292,19 +312,19 @@ def main(argv: list[str] | None = None) -> None:
             macro_critic.backbone.compile_encoder()
 
     use_fused = device.type == "cuda"
-    combat_actor_opt = torch.optim.Adam(combat_actor.parameters(), lr=args.lr_actor, fused=use_fused)
+    combat_actor_opt = torch.optim.Adam(combat_actor.parameters(), lr=lr_actor, fused=use_fused)
     combat_critic_opt = torch.optim.Adam(combat_critic.parameters(), lr=args.lr_critic, fused=use_fused)
     if args.shared_macro_backbone:
         macro_actor_opt = torch.optim.Adam(
             [
-                {"params": list(macro_actor.parameters()), "lr": args.lr_actor},
+                {"params": list(macro_actor.parameters()), "lr": lr_actor},
                 {"params": list(macro_critic.value_head.parameters()), "lr": args.lr_critic},
             ],
             fused=use_fused,
         )
         macro_critic_opt: torch.optim.Optimizer | None = None
     else:
-        macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=args.lr_actor, fused=use_fused)
+        macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=lr_actor, fused=use_fused)
         macro_critic_opt = torch.optim.Adam(macro_critic.parameters(), lr=args.lr_critic, fused=use_fused)
 
     ppo_cfg = PPOConfig(
