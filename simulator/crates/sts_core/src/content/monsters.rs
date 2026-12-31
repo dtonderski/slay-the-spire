@@ -5,7 +5,6 @@ use crate::{
         upgrade_burns_and_add_upgraded_to_discard,
     },
     combat::{CardPiles, MonsterIntent, MonsterState, SlimeSize},
-    content::ascension::AscensionConfig,
     content::cards::{
         card_matches_stasis_rarity, get_card_definition, BURN_ID, DAZED_ID, SLIMED_ID,
     },
@@ -3707,17 +3706,95 @@ pub fn monster_state_for_ascension(
     id: MonsterId,
     ascension: u8,
 ) -> MonsterState {
-    let config = AscensionConfig::new(ascension);
-    let max_hp = if definition.content_id == SPHERIC_GUARDIAN_ID {
-        definition.hp
-    } else if definition.content_id == SPIRE_GROWTH_ID {
-        spire_growth_max_hp(ascension)
-    } else if definition.content_id == GIANT_HEAD_ID {
-        giant_head_max_hp(ascension)
-    } else if definition.content_id == NEMESIS_ID {
-        nemesis_max_hp(ascension)
-    } else {
-        config.scaled_enemy_hp(definition.hp)
+    let max_hp = match definition.content_id {
+        HEXAGHOST_ID => {
+            if ascension >= 9 {
+                264
+            } else {
+                250
+            }
+        }
+        SLIME_BOSS_ID => {
+            if ascension >= 9 {
+                150
+            } else {
+                140
+            }
+        }
+        GUARDIAN_ID => {
+            if ascension >= 9 {
+                250
+            } else {
+                240
+            }
+        }
+        BRONZE_AUTOMATON_ID => {
+            if ascension >= 9 {
+                320
+            } else {
+                300
+            }
+        }
+        CHAMP_ID => {
+            if ascension >= 9 {
+                440
+            } else {
+                420
+            }
+        }
+        THE_COLLECTOR_ID => {
+            if ascension >= 9 {
+                300
+            } else {
+                282
+            }
+        }
+        AWAKENED_ONE_ID => {
+            if ascension >= 9 {
+                320
+            } else {
+                300
+            }
+        }
+        TIME_EATER_ID => {
+            if ascension >= 9 {
+                480
+            } else {
+                456
+            }
+        }
+        DONU_ID | DECA_ID => {
+            if ascension >= 9 {
+                265
+            } else {
+                250
+            }
+        }
+        CORRUPT_HEART_ID => {
+            if ascension >= 9 {
+                800
+            } else {
+                750
+            }
+        }
+        SPIRE_SHIELD_ID => {
+            if ascension >= 8 {
+                125
+            } else {
+                110
+            }
+        }
+        SPIRE_SPEAR_ID => {
+            if ascension >= 8 {
+                180
+            } else {
+                160
+            }
+        }
+        SPIRE_GROWTH_ID => spire_growth_max_hp(ascension),
+        GIANT_HEAD_ID => giant_head_max_hp(ascension),
+        NEMESIS_ID => nemesis_max_hp(ascension),
+        _ => definition.hp,
     };
     MonsterState {
         id,
@@ -3936,7 +4013,7 @@ pub fn boss_monsters_for_ascension(
         MonsterId::new(1),
         ascension,
     )];
-    if AscensionConfig::new(ascension).double_boss() {
+    if crate::content::ascension::AscensionConfig::new(ascension).double_boss() {
         monsters.push(monster_state_for_ascension(
             definition,
             MonsterId::new(2),
@@ -10163,47 +10240,6 @@ fn apply_monster_intent_with_card_rng_inner(
         reduce_player_strength_with_temporary,
     };
 
-    let config = AscensionConfig::new(ascension);
-    let source_scaled_damage = matches!(
-        monster.content_id,
-        SPHERIC_GUARDIAN_ID
-            | MUGGER_ID
-            | BOOK_OF_STABBING_ID
-            | SNECKO_ID
-            | CENTURION_ID
-            | HEALER_ID
-            | CHOSEN_ID
-            | SNAKE_PLANT_ID
-            | BYRD_ID
-            | SHELLED_PARASITE_ID
-            | FUNGI_BEAST_ID
-            | SLAVER_BLUE_ID
-            | SLAVER_RED_ID
-            | GREMLIN_LEADER_ID
-            | GREMLIN_WARRIOR_ID
-            | GREMLIN_THIEF_ID
-            | GREMLIN_FAT_ID
-            | GREMLIN_TSUNDERE_ID
-            | GREMLIN_WIZARD_ID
-            | MAW_ID
-            | SPIRE_GROWTH_ID
-            | GIANT_HEAD_ID
-            | NEMESIS_ID
-            | TIME_EATER_ID
-            | SPIRE_SHIELD_ID
-            | SPIRE_SPEAR_ID
-    );
-    let scale_damage = |damage: i32| -> SimResult<i32> {
-        let damage = if source_scaled_damage {
-            damage
-        } else {
-            damage
-                .checked_add(config.normal_enemy_damage_bonus())
-                .and_then(|damage| damage.checked_add(config.deadly_enemies_damage_bonus()))
-                .ok_or(SimError::InvalidState("monster intent arithmetic overflow"))?
-        };
-        Ok(damage)
-    };
     let mut block_after_thorns = 0;
     let total_thorns = checked_monster_intent_add(player.powers.thorns, player.temp_thorns)?;
     let mut thorns_already_applied = false;
@@ -10263,8 +10299,7 @@ fn apply_monster_intent_with_card_rng_inner(
             ));
         }
         MonsterIntent::Attack { damage } => {
-            let damage_taken =
-                monster_damage_to_player(player_before, monster, scale_damage(damage)?)?;
+            let damage_taken = monster_damage_to_player(player_before, monster, damage)?;
             (damage_taken, 1)
         }
         MonsterIntent::Block { block } => {
@@ -10276,7 +10311,7 @@ fn apply_monster_intent_with_card_rng_inner(
             (0, 0)
         }
         MonsterIntent::AttackAndBlock { damage, block } => {
-            let damage = monster_damage_to_player(player_before, monster, scale_damage(damage)?)?;
+            let damage = monster_damage_to_player(player_before, monster, damage)?;
             if monster.content_id == SPHERIC_GUARDIAN_ID {
                 // Target SphericGuardian move 3 queues GainBlockAction before
                 // DamageAction, so reactive thorns damage lands into the newly
@@ -10350,14 +10385,12 @@ fn apply_monster_intent_with_card_rng_inner(
         | MonsterIntent::AttackApplyPlayerWeakAndVulnerable { damage, .. }
         | MonsterIntent::AttackApplyPlayerFrailAndVulnerable { damage, .. }
         | MonsterIntent::AttackApplyPlayerFrailAndWeak { damage, .. }
-        | MonsterIntent::AttackApplyPlayerFrail { damage, .. } => (
-            monster_damage_to_player(player_before, monster, scale_damage(damage)?)?,
-            1,
-        ),
-        MonsterIntent::AttackHealSelf { damage } => (
-            monster_damage_to_player(player_before, monster, scale_damage(damage)?)?,
-            0,
-        ),
+        | MonsterIntent::AttackApplyPlayerFrail { damage, .. } => {
+            (monster_damage_to_player(player_before, monster, damage)?, 1)
+        }
+        MonsterIntent::AttackHealSelf { damage } => {
+            (monster_damage_to_player(player_before, monster, damage)?, 0)
+        }
         MonsterIntent::ApplyPlayerHex { amount } => {
             apply_player_hex_from_monster(&mut player.powers, amount)?;
             (0, 0)
@@ -10451,13 +10484,11 @@ fn apply_monster_intent_with_card_rng_inner(
         | MonsterIntent::EncourageGremlins { .. }
         | MonsterIntent::SummonCollectorTorchHeads { .. }
         | MonsterIntent::SummonGremlins { .. } => (0, 0),
-        MonsterIntent::AttackAddSlimedToDiscard { damage, .. } => (
-            monster_damage_to_player(player_before, monster, scale_damage(damage)?)?,
-            1,
-        ),
+        MonsterIntent::AttackAddSlimedToDiscard { damage, .. } => {
+            (monster_damage_to_player(player_before, monster, damage)?, 1)
+        }
         MonsterIntent::AttackAddVoidToDraw { damage, count } => {
-            let damage_taken =
-                monster_damage_to_player(player_before, monster, scale_damage(damage)?)?;
+            let damage_taken = monster_damage_to_player(player_before, monster, damage)?;
             let _ = count;
             // AwakenedOne.takeTurn queues DamageAction before
             // MakeTempCardInDrawPileAction. Insert Void after the damage
@@ -10470,8 +10501,7 @@ fn apply_monster_intent_with_card_rng_inner(
             (0, 0)
         }
         MonsterIntent::AttackAddWoundsToDiscard { damage, .. } => {
-            let damage_taken =
-                monster_damage_to_player(player_before, monster, scale_damage(damage)?)?;
+            let damage_taken = monster_damage_to_player(player_before, monster, damage)?;
             if monster.content_id == TASKMASTER_ID && ascension >= 18 {
                 checked_add_monster_strength_value(
                     &mut monster.powers.strength,
@@ -10482,10 +10512,7 @@ fn apply_monster_intent_with_card_rng_inner(
         }
         MonsterIntent::AttackStealGold { damage, amount } => {
             checked_add_monster_intent_value(&mut monster.stolen_gold, amount.max(0))?;
-            (
-                monster_damage_to_player(player_before, monster, scale_damage(damage)?)?,
-                1,
-            )
+            (monster_damage_to_player(player_before, monster, damage)?, 1)
         }
         MonsterIntent::Escape => {
             monster.alive = false;
@@ -10557,7 +10584,7 @@ fn apply_monster_intent_with_card_rng_inner(
             add_cards_to_discard(piles, BURN_ID, count, allocated_card_id_through)?;
             let thorns_hits = i32::from(damage > 0);
             let damage_taken = if damage > 0 {
-                monster_damage_to_player(player_before, monster, scale_damage(damage)?)?
+                monster_damage_to_player(player_before, monster, damage)?
             } else {
                 // A pure status/debuff move does not attack. In particular,
                 // Nemesis's Burn move carries damage 0; feeding that zero
@@ -10566,18 +10593,16 @@ fn apply_monster_intent_with_card_rng_inner(
             };
             (damage_taken, thorns_hits)
         }
-        MonsterIntent::AddBurnToDiscardAndDraw { damage, .. } => (
-            monster_damage_to_player(player_before, monster, scale_damage(damage)?)?,
-            1,
-        ),
+        MonsterIntent::AddBurnToDiscardAndDraw { damage, .. } => {
+            (monster_damage_to_player(player_before, monster, damage)?, 1)
+        }
         MonsterIntent::AttackMultipleUpgradeBurns {
             damage,
             hits,
             count,
         } => {
             upgrade_burns_and_add_upgraded_to_discard(piles, count, allocated_card_id_through)?;
-            let hit_damage =
-                monster_damage_to_player(player_before, monster, scale_damage(damage)?)?;
+            let hit_damage = monster_damage_to_player(player_before, monster, damage)?;
             let effective_hits = apply_multi_hit_thorns(
                 monster,
                 player.powers.thorns,
@@ -10601,8 +10626,7 @@ fn apply_monster_intent_with_card_rng_inner(
             )
         }
         MonsterIntent::AttackMultiple { damage, hits } => {
-            let hit_damage =
-                monster_damage_to_player(player_before, monster, scale_damage(damage)?)?;
+            let hit_damage = monster_damage_to_player(player_before, monster, damage)?;
             let effective_hits = apply_multi_hit_thorns(
                 monster,
                 player.powers.thorns,
@@ -10625,8 +10649,7 @@ fn apply_monster_intent_with_card_rng_inner(
             )
         }
         MonsterIntent::AttackMultipleApplyPlayerWeak { damage, hits, weak } => {
-            let hit_damage =
-                monster_damage_to_player(player_before, monster, scale_damage(damage)?)?;
+            let hit_damage = monster_damage_to_player(player_before, monster, damage)?;
             let effective_hits = apply_multi_hit_thorns(
                 monster,
                 player.powers.thorns,
@@ -10654,8 +10677,7 @@ fn apply_monster_intent_with_card_rng_inner(
             hits,
             count,
         } => {
-            let hit_damage =
-                monster_damage_to_player(player_before, monster, scale_damage(damage)?)?;
+            let hit_damage = monster_damage_to_player(player_before, monster, damage)?;
             let effective_hits = apply_multi_hit_thorns(
                 monster,
                 player.powers.thorns,
