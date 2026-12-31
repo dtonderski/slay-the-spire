@@ -180,6 +180,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--target-kl", type=float, default=None, help="Stop further actor PPO epochs after an epoch exceeds this KL")
     p.add_argument("--shared-macro-backbone", action="store_true", help="Share transformer backbone between MacroActor and MacroCritic")
     p.add_argument("--vf-coef", type=float, default=0.5, help="Value loss weight when sharing a backbone")
+    p.add_argument("--gae-lambda", type=float, default=1.0, help="Unified cross-domain GAE lambda in [0, 1] (1.0 = undiscounted MC)")
     p.add_argument("--minibatch-size", type=int, default=512)
     p.add_argument("--issue", type=int, default=None, help="GitHub issue number (derives W&B group issue-<N>)")
     p.add_argument("--wandb-project", default=DEFAULT_WANDB_PROJECT)
@@ -193,6 +194,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--no-compile", action="store_true", help="Disable torch.compile on CUDA encoders")
     args = p.parse_args(argv)
+
+    if not (0.0 <= args.gae_lambda <= 1.0):
+        raise ValueError(f"--gae-lambda must be in [0, 1], got {args.gae_lambda}")
 
     if args.collect_workers is None:
         args.collect_workers = min(12, max(0, (os.cpu_count() or 1) // 2)) if args.batch_size >= 16 else 0
@@ -292,6 +296,7 @@ def main(argv: list[str] | None = None) -> None:
         macro_entropy_coef=args.macro_entropy_coef,
         target_kl=args.target_kl,
         vf_coef=args.vf_coef,
+        gae_lambda=args.gae_lambda,
     )
 
     started = time.monotonic()

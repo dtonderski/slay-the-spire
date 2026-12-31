@@ -426,7 +426,7 @@ def _advance_forced_combat_numeric(
 
 @dataclass
 class CollectedBatch:
-    """Episode summaries plus host-collated combat/macro batches for PPO handoff."""
+    """Episode summaries plus host-collated combat/macro batches and unified step stream."""
 
     episodes: list[EpisodeResult]
     combat_chunks: list[CombatBatch[np.ndarray]]
@@ -437,14 +437,38 @@ class CollectedBatch:
     macro_actions: np.ndarray
     macro_log_probs: np.ndarray
     macro_returns: np.ndarray
+    step_is_macro: np.ndarray
+    step_rewards: np.ndarray
+    step_dones: np.ndarray
+
+
+def _empty_collected_batch(episodes: list[EpisodeResult]) -> CollectedBatch:
+    empty_i = np.empty(0, dtype=np.int64)
+    empty_f = np.empty(0, dtype=np.float32)
+    empty_b = np.empty(0, dtype=np.bool_)
+    return CollectedBatch(
+        episodes=episodes,
+        combat_chunks=[],
+        combat_actions=empty_i,
+        combat_log_probs=empty_f,
+        combat_returns=empty_f,
+        macro_chunks=[],
+        macro_actions=empty_i,
+        macro_log_probs=empty_f,
+        macro_returns=empty_f,
+        step_is_macro=empty_b,
+        step_rewards=empty_f,
+        step_dones=empty_b,
+    )
 
 
 def _pack_collected_batch(episodes: list[EpisodeResult], record_steps: bool) -> CollectedBatch:
     stripped = [replace(ep, steps=[]) for ep in episodes]
+    if not record_steps or any(ep.total_reward is None for ep in episodes):
+        return _empty_collected_batch(stripped)
     empty_i = np.empty(0, dtype=np.int64)
     empty_f = np.empty(0, dtype=np.float32)
-    if not record_steps or any(ep.total_reward is None for ep in episodes):
-        return CollectedBatch(stripped, [], empty_i, empty_f, empty_f, [], empty_i, empty_f, empty_f)
+    empty_b = np.empty(0, dtype=np.bool_)
     c_rets, m_rets = compute_mc_returns(episodes)
     c_refs: list[CombatRowRef] = []
     c_acts: list[int] = []
@@ -452,8 +476,15 @@ def _pack_collected_batch(episodes: list[EpisodeResult], record_steps: bool) -> 
     m_inps: list[MacroInput] = []
     m_acts: list[int] = []
     m_lps: list[float] = []
+    s_is_macro: list[bool] = []
+    s_rewards: list[float] = []
+    s_dones: list[bool] = []
     for ep in episodes:
-        for st in ep.steps:
+        n_steps = len(ep.steps)
+        for idx, st in enumerate(ep.steps):
+            s_is_macro.append(st.owner == "macro")
+            s_rewards.append(st.reward)
+            s_dones.append(idx == n_steps - 1)
             if st.owner == "combat":
                 assert isinstance(st.sample, CombatRowRef)
                 c_refs.append(st.sample)
@@ -474,6 +505,9 @@ def _pack_collected_batch(episodes: list[EpisodeResult], record_steps: bool) -> 
         macro_actions=np.asarray(m_acts, dtype=np.int64) if m_inps else empty_i,
         macro_log_probs=np.asarray(m_lps, dtype=np.float32) if m_inps else empty_f,
         macro_returns=np.asarray(m_rets, dtype=np.float32) if m_inps else empty_f,
+        step_is_macro=np.asarray(s_is_macro, dtype=np.bool_) if s_is_macro else empty_b,
+        step_rewards=np.asarray(s_rewards, dtype=np.float32) if s_rewards else empty_f,
+        step_dones=np.asarray(s_dones, dtype=np.bool_) if s_dones else empty_b,
     )
 
 
@@ -775,41 +809,21 @@ class RolloutWorkerPool:
                 msg = f"Worker {w} timed out after {self.batch_timeout_s:.0f}s{dump_note}"
                 print(f"[WARN watchdog] {msg}", flush=True)
                 self._respawn_worker(w)
-                empty_i = np.empty(0, dtype=np.int64)
-                empty_f = np.empty(0, dtype=np.float32)
-                raw[w] = CollectedBatch(
-                    episodes=[
+                raw[w] = _empty_collected_batch(
+                    [
                         EpisodeResult(s, "error", [], None, 0, 0, 0, 0, BehaviorCounts(), error=msg)
                         for s in worker_seeds[w]
-                    ],
-                    combat_chunks=[],
-                    combat_actions=empty_i,
-                    combat_log_probs=empty_f,
-                    combat_returns=empty_f,
-                    macro_chunks=[],
-                    macro_actions=empty_i,
-                    macro_log_probs=empty_f,
-                    macro_returns=empty_f,
+                    ]
                 )
 
         for w in range(active):
             if raw[w] is None:
                 self._respawn_worker(w)
-                empty_i = np.empty(0, dtype=np.int64)
-                empty_f = np.empty(0, dtype=np.float32)
-                raw[w] = CollectedBatch(
-                    episodes=[
+                raw[w] = _empty_collected_batch(
+                    [
                         EpisodeResult(s, "error", [], None, 0, 0, 0, 0, BehaviorCounts(), error=f"Worker {w} exited unexpectedly")
                         for s in worker_seeds[w]
-                    ],
-                    combat_chunks=[],
-                    combat_actions=empty_i,
-                    combat_log_probs=empty_f,
-                    combat_returns=empty_f,
-                    macro_chunks=[],
-                    macro_actions=empty_i,
-                    macro_log_probs=empty_f,
-                    macro_returns=empty_f,
+                    ]
                 )
 
         completed = [b for b in raw if b is not None]
@@ -818,21 +832,10 @@ class RolloutWorkerPool:
             for j, ep in enumerate(b.episodes):
                 ordered[w + j * active] = ep
         if any(ep is None or ep.total_reward is None for ep in ordered):
-            empty_i = np.empty(0, dtype=np.int64)
-            empty_f = np.empty(0, dtype=np.float32)
-            return CollectedBatch(
-                episodes=[ep for ep in ordered if ep is not None],
-                combat_chunks=[],
-                combat_actions=empty_i,
-                combat_log_probs=empty_f,
-                combat_returns=empty_f,
-                macro_chunks=[],
-                macro_actions=empty_i,
-                macro_log_probs=empty_f,
-                macro_returns=empty_f,
-            )
+            return _empty_collected_batch([ep for ep in ordered if ep is not None])
         c_with = [b for b in completed if b.combat_chunks]
         m_with = [b for b in completed if b.macro_chunks]
+        s_with = [b for b in completed if len(b.step_is_macro) > 0]
 
         return CollectedBatch(
             episodes=[ep for ep in ordered if ep is not None],
@@ -844,6 +847,9 @@ class RolloutWorkerPool:
             macro_actions=np.concatenate([b.macro_actions for b in m_with]) if m_with else np.empty(0, dtype=np.int64),
             macro_log_probs=np.concatenate([b.macro_log_probs for b in m_with]) if m_with else np.empty(0, dtype=np.float32),
             macro_returns=np.concatenate([b.macro_returns for b in m_with]) if m_with else np.empty(0, dtype=np.float32),
+            step_is_macro=np.concatenate([b.step_is_macro for b in s_with]) if s_with else np.empty(0, dtype=np.bool_),
+            step_rewards=np.concatenate([b.step_rewards for b in s_with]) if s_with else np.empty(0, dtype=np.float32),
+            step_dones=np.concatenate([b.step_dones for b in s_with]) if s_with else np.empty(0, dtype=np.bool_),
         )
 
     def close(self) -> None:

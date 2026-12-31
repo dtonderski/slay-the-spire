@@ -35,7 +35,7 @@ from macro_encoder import (
     pack_macro_inputs,
 )
 from models import CombatActor, CombatCritic, MacroActor, MacroCritic, _sample_categorical_inverse_cdf
-from ppo import PPOConfig, ppo_update
+from ppo import PPOConfig, compute_unified_gae, ppo_update
 
 
 def _make_campfire_input(n_smith: int = 15, n_other: int = 2) -> MacroInput:
@@ -210,6 +210,111 @@ class TestV1Correctness(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             compute_mc_returns([ep, bad_ep])
+
+    def test_unified_cross_domain_gae_exact_and_boundaries(self) -> None:
+        # Two episodes across macro <-> combat transitions:
+        # Ep 1: M0(r=0.1, V=1.0) -> C0(r=0.0, V=2.0) -> C1(r=0.5, V=1.5) -> M1(r=2.0, V=3.0, done)
+        # Ep 2: M2(r=0.2, V=0.5) -> C2(r=1.0, V=1.0, done)
+        step_is_macro = np.array([True, False, False, True, True, False], dtype=np.bool_)
+        step_rewards = np.array([0.1, 0.0, 0.5, 2.0, 0.2, 1.0], dtype=np.float32)
+        step_dones = np.array([False, False, False, True, False, True], dtype=np.bool_)
+        c_vals = np.array([2.0, 1.5, 1.0], dtype=np.float32)
+        m_vals = np.array([1.0, 3.0, 0.5], dtype=np.float32)
+
+        # 1. lambda = 1.0 telescopes exactly to MC returns and (MC - V)
+        c_adv1, c_ret1, m_adv1, m_ret1 = compute_unified_gae(
+            step_rewards, step_dones, step_is_macro, c_vals, m_vals, gae_lambda=1.0
+        )
+        np.testing.assert_allclose(m_ret1, [2.6, 2.0, 1.2], atol=1e-6)
+        np.testing.assert_allclose(c_ret1, [2.5, 2.5, 1.0], atol=1e-6)
+        np.testing.assert_allclose(m_adv1, [1.6, -1.0, 0.7], atol=1e-6)
+        np.testing.assert_allclose(c_adv1, [0.5, 1.0, 0.0], atol=1e-6)
+
+        # 2. lambda = 0.0 is exact 1-step TD across domain boundaries with V_T = 0 at done
+        # Ep 1 deltas: d3 = 2.0 + 0 - 3.0 = -1.0 (NO leak from Ep 2's V=0.5!)
+        #              d2 = 0.5 + 3.0 - 1.5 = 2.0
+        #              d1 = 0.0 + 1.5 - 2.0 = -0.5
+        #              d0 = 0.1 + 2.0 - 1.0 = 1.1
+        # Ep 2 deltas: d5 = 1.0 + 0 - 1.0 = 0.0
+        #              d4 = 0.2 + 1.0 - 0.5 = 0.7
+        c_adv0, c_ret0, m_adv0, m_ret0 = compute_unified_gae(
+            step_rewards, step_dones, step_is_macro, c_vals, m_vals, gae_lambda=0.0
+        )
+        np.testing.assert_allclose(m_adv0, [1.1, -1.0, 0.7], atol=1e-6)
+        np.testing.assert_allclose(c_adv0, [-0.5, 2.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(m_ret0, m_vals + m_adv0, atol=1e-6)
+        np.testing.assert_allclose(c_ret0, c_vals + c_adv0, atol=1e-6)
+
+        # 3. lambda = 0.9 exact backward recursion
+        # Ep 1: A3 = -1.0
+        #       A2 = 2.0 + 0.9 * (-1.0) = 1.1
+        #       A1 = -0.5 + 0.9 * 1.1 = 0.49
+        #       A0 = 1.1 + 0.9 * 0.49 = 1.541
+        # Ep 2: A5 = 0.0
+        #       A4 = 0.7 + 0.9 * 0.0 = 0.7
+        c_adv9, c_ret9, m_adv9, m_ret9 = compute_unified_gae(
+            step_rewards, step_dones, step_is_macro, c_vals, m_vals, gae_lambda=0.9
+        )
+        np.testing.assert_allclose(m_adv9, [1.541, -1.0, 0.7], atol=1e-5)
+        np.testing.assert_allclose(c_adv9, [0.49, 1.1, 0.0], atol=1e-5)
+        np.testing.assert_allclose(m_ret9, [2.541, 2.0, 1.2], atol=1e-5)
+        np.testing.assert_allclose(c_ret9, [2.49, 2.6, 1.0], atol=1e-5)
+
+        # 4. Fail-fast guards
+        with self.assertRaises(ValueError):
+            compute_unified_gae(step_rewards, step_dones, step_is_macro, c_vals, m_vals, gae_lambda=1.01)
+        with self.assertRaises(ValueError):
+            bad_dones = step_dones.copy()
+            bad_dones[-1] = False
+            compute_unified_gae(step_rewards, bad_dones, step_is_macro, c_vals, m_vals, gae_lambda=0.99)
+        with self.assertRaises(ValueError):
+            compute_unified_gae(step_rewards, step_dones, step_is_macro, c_vals[:-1], m_vals, gae_lambda=0.99)
+
+    def test_worker_pool_unified_gae_ppo_update(self) -> None:
+        torch.manual_seed(41)
+        device = torch.device("cpu")
+        ca = CombatActor(width=32, layers=1, heads=4).to(device)
+        cc = CombatCritic(width=32, layers=1, heads=4).to(device)
+        ma = MacroActor(width=32, layers=1, heads=4).to(device)
+        mc = MacroCritic(width=32, layers=1, heads=4).to(device)
+        with torch.no_grad():
+            cc.value_head.weight.normal_(0, 0.3)
+            mc.value_head.weight.normal_(0, 0.3)
+        init_sds = [
+            {k: v.detach().clone() for k, v in net.state_dict().items()}
+            for net in (ca, cc, ma, mc)
+        ]
+
+        with RolloutWorkerPool(2, width=32, layers=1) as pool:
+            batch = pool.collect(["4001", "4002", "4003", "4004"], [41, 42, 43, 44], ca, ma, objective="act1", greedy=False)
+        self.assertEqual(int((~batch.step_is_macro).sum()), len(batch.combat_returns))
+        self.assertEqual(int(batch.step_is_macro.sum()), len(batch.macro_returns))
+        self.assertEqual(int(batch.step_dones.sum()), len(batch.episodes))
+
+        # lambda=1.0: critic_target_r2 matches critic_r2 (MC returns)
+        opts1 = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
+        m1 = ppo_update(
+            batch, ca, cc, ma, mc, *opts1,
+            PPOConfig(epochs=2, critic_epochs=1, minibatch_size=64, gae_lambda=1.0),
+            np.random.default_rng(13), device,
+        )
+        self.assertAlmostEqual(m1["combat/critic_r2"], m1["combat/critic_target_r2"], places=5)
+        self.assertAlmostEqual(m1["macro/critic_r2"], m1["macro/critic_target_r2"], places=5)
+
+        # Reset and run lambda=0.95 on the exact same batch
+        for net, sd in zip((ca, cc, ma, mc), init_sds, strict=True):
+            net.load_state_dict(sd)
+        opts95 = [torch.optim.Adam(net.parameters(), lr=1e-3) for net in (ca, cc, ma, mc)]
+        m95 = ppo_update(
+            batch, ca, cc, ma, mc, *opts95,
+            PPOConfig(epochs=2, critic_epochs=1, minibatch_size=64, gae_lambda=0.95),
+            np.random.default_rng(13), device,
+        )
+        self.assertAlmostEqual(m95["combat/critic_r2"], m1["combat/critic_r2"], places=5)
+        self.assertAlmostEqual(m95["macro/critic_r2"], m1["macro/critic_r2"], places=5)
+        self.assertNotAlmostEqual(m95["combat/critic_target_r2"], m95["combat/critic_r2"], places=3)
+        self.assertGreater(m95["combat/adv_std"], 0.0)
+        self.assertGreater(m95["macro/adv_std"], 0.0)
 
     def test_combat_batch_collate_shuffle_equivalence(self) -> None:
         """Collating real simulator CombatBatch rows in reversed order matches direct forward."""

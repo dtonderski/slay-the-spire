@@ -1,4 +1,4 @@
-"""Monte Carlo causal return-to-go + strict FP32 PPO updates for four independent networks."""
+"""Undiscounted unified cross-domain GAE (lambda=1 -> exact MC) + strict FP32 PPO updates."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,6 +26,7 @@ class PPOConfig:
     macro_entropy_coef: float | None = None
     target_kl: float | None = None
     vf_coef: float = 0.5
+    gae_lambda: float = 1.0
     max_grad_norm: float = 0.5
     eval_batch_size: int = 512
 
@@ -44,12 +45,126 @@ def _critic_r2(values: np.ndarray, returns: np.ndarray) -> tuple[float, float]:
     return mse, (1.0 - mse / var if var > 1e-12 else float("nan"))
 
 
-def _update_domain(
+def compute_unified_gae(
+    step_rewards: np.ndarray,
+    step_dones: np.ndarray,
+    step_is_macro: np.ndarray,
+    combat_values: np.ndarray,
+    macro_values: np.ndarray,
+    *,
+    gae_lambda: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Undiscounted (gamma=1) cross-domain GAE over the unified chronological step stream.
+
+    Bridges combat <-> macro transitions via each step's own critic value V(s_t), with
+    terminal bootstrap V_T = 0 on every episode boundary (`step_dones[t] == True`).
+    When `gae_lambda == 1.0`, telescopes exactly to MC returns G_t and A_t = G_t - V(s_t).
+    Returns `(combat_adv, combat_td_returns, macro_adv, macro_td_returns)` in float32.
+    """
+    if not (0.0 <= gae_lambda <= 1.0):
+        raise ValueError(f"gae_lambda must be in [0, 1], got {gae_lambda}")
+    n = len(step_rewards)
+    if len(step_dones) != n or len(step_is_macro) != n:
+        raise ValueError("Unified step arrays must have identical lengths")
+    if n == 0:
+        empty = np.empty(0, dtype=np.float32)
+        if len(combat_values) != 0 or len(macro_values) != 0:
+            raise ValueError("Non-empty domain values for empty step stream")
+        return empty, empty, empty, empty
+    if not bool(step_dones[-1]):
+        raise ValueError("Unified GAE requires complete terminal episodes (last step_done must be True)")
+
+    m_mask = np.asarray(step_is_macro, dtype=np.bool_)
+    c_mask = ~m_mask
+    if int(c_mask.sum()) != len(combat_values) or int(m_mask.sum()) != len(macro_values):
+        raise ValueError(
+            f"Unified step count mismatch: mask combat={int(c_mask.sum())} vs {len(combat_values)}, "
+            f"macro={int(m_mask.sum())} vs {len(macro_values)}"
+        )
+
+    values = np.empty(n, dtype=np.float64)
+    if len(combat_values) > 0:
+        values[c_mask] = combat_values
+    if len(macro_values) > 0:
+        values[m_mask] = macro_values
+    rewards = np.asarray(step_rewards, dtype=np.float64)
+    if not (np.all(np.isfinite(values)) and np.all(np.isfinite(rewards))):
+        raise ValueError("Non-finite values or rewards passed to compute_unified_gae")
+
+    adv = np.empty(n, dtype=np.float64)
+    next_v = 0.0
+    gae = 0.0
+    lam = float(gae_lambda)
+    dones_list = step_dones.tolist()
+    rew_list = rewards.tolist()
+    val_list = values.tolist()
+    for t in range(n - 1, -1, -1):
+        if dones_list[t]:
+            next_v = 0.0
+            gae = 0.0
+        v_t = val_list[t]
+        delta = rew_list[t] + next_v - v_t
+        gae = delta + lam * gae
+        adv[t] = gae
+        next_v = v_t
+
+    td_returns = values + adv
+    return (
+        adv[c_mask].astype(np.float32),
+        td_returns[c_mask].astype(np.float32),
+        adv[m_mask].astype(np.float32),
+        td_returns[m_mask].astype(np.float32),
+    )
+
+
+def _eval_domain_baseline(
     prefix: str,
     full_batch: Any,
     actions: np.ndarray,
     old_log_probs: np.ndarray,
-    returns: np.ndarray,
+    actor: nn.Module,
+    critic: nn.Module,
+    actor_eval: Callable[[Any, Tensor, bool], tuple[Tensor, Tensor]],
+    critic_eval: Callable[[Any, bool], Tensor],
+    cfg: PPOConfig,
+    device: torch.device,
+) -> tuple[np.ndarray, float, np.ndarray, Tensor, Tensor]:
+    """Freeze pre-update V(s) and verify epoch-0 PPO log-prob invariant (length-sorted eval)."""
+    n = full_batch.bsize
+    actions_gpu = torch.from_numpy(actions).to(device)
+    old_lp_gpu = torch.from_numpy(old_log_probs).to(device)
+    eval_order = np.argsort(full_batch.total_lens, kind="mergesort")
+
+    actor.eval()
+    critic.eval()
+    old_values = np.empty(n, dtype=np.float32)
+    max_lp_err = 0.0
+    with torch.no_grad():
+        for start in range(0, n, cfg.eval_batch_size):
+            idx = eval_order[start : start + cfg.eval_batch_size]
+            idx_gpu = torch.from_numpy(idx).to(device)
+            mbatch = full_batch.index_select(idx, idx_gpu)
+            old_values[idx] = critic_eval(mbatch, True).cpu().numpy()
+            lp_now, _ = actor_eval(mbatch, actions_gpu.index_select(0, idx_gpu), True)
+            err = float((lp_now.cpu().numpy() - old_log_probs[idx]).__abs__().max())
+            if err > max_lp_err:
+                max_lp_err = err
+    if max_lp_err > RATIO_CHECK_ATOL:
+        raise RuntimeError(f"{prefix.title()} epoch-0 log-prob mismatch: max |Δlp| = {max_lp_err:.6f} > {RATIO_CHECK_ATOL}")
+    return old_values, max_lp_err, eval_order, actions_gpu, old_lp_gpu
+
+
+def _update_domain(
+    prefix: str,
+    full_batch: Any,
+    actions_gpu: Tensor,
+    old_lp_gpu: Tensor,
+    eval_order: np.ndarray,
+    old_values: np.ndarray,
+    max_lp_err: float,
+    advantages: np.ndarray,
+    target_returns: np.ndarray,
+    mc_returns: np.ndarray,
     actor: nn.Module,
     critic: nn.Module,
     actor_opt: torch.optim.Optimizer,
@@ -75,32 +190,12 @@ def _update_domain(
     else:
         shared_params = []
 
-    actions_gpu = torch.from_numpy(actions).to(device)
-    old_lp_gpu = torch.from_numpy(old_log_probs).to(device)
-    returns_gpu = torch.from_numpy(returns).to(device)
+    target_returns_gpu = torch.from_numpy(target_returns).to(device)
+    advantages_gpu = torch.from_numpy(advantages).to(device)
     tok_lens: np.ndarray = full_batch.total_lens
-    eval_order = np.argsort(tok_lens, kind="mergesort")
 
-    # 1. Freeze critic baseline V(s) and verify epoch-0 PPO log-prob invariant (length-sorted eval).
-    actor.eval()
-    critic.eval()
-    old_values = np.empty(n, dtype=np.float32)
-    max_lp_err = 0.0
-    with torch.no_grad():
-        for start in range(0, n, cfg.eval_batch_size):
-            idx = eval_order[start : start + cfg.eval_batch_size]
-            idx_gpu = torch.from_numpy(idx).to(device)
-            mbatch = full_batch.index_select(idx, idx_gpu)
-            old_values[idx] = critic_eval(mbatch, True).cpu().numpy()
-            lp_now, _ = actor_eval(mbatch, actions_gpu.index_select(0, idx_gpu), True)
-            err = float((lp_now.cpu().numpy() - old_log_probs[idx]).__abs__().max())
-            if err > max_lp_err:
-                max_lp_err = err
-    if max_lp_err > RATIO_CHECK_ATOL:
-        raise RuntimeError(f"{prefix.title()} epoch-0 log-prob mismatch: max |Δlp| = {max_lp_err:.6f} > {RATIO_CHECK_ATOL}")
-
-    mse, r2 = _critic_r2(old_values, returns)
-    advantages_gpu = torch.from_numpy((returns - old_values).astype(np.float32)).to(device)
+    mse, r2 = _critic_r2(old_values, mc_returns)
+    _, target_r2 = _critic_r2(old_values, target_returns)
 
     actor.train()
     critic.train()
@@ -178,7 +273,7 @@ def _update_domain(
                         ent_acc = ent_acc + ent.sum() * inv_n
 
                 if do_critic:
-                    ret_t = returns_gpu.index_select(0, sub_gpu)
+                    ret_t = target_returns_gpu.index_select(0, sub_gpu)
                     pred_v = critic_eval(mbatch, False)
                     ((pred_v - ret_t).square().sum() * v_scale).backward()
 
@@ -212,7 +307,7 @@ def _update_domain(
             if float(torch.stack(epoch_kls_t).mean().item()) > cfg.target_kl:
                 actor_stopped = True
 
-    # Post-update (in-batch) critic R².
+    # Post-update (in-batch) critic R² against true MC returns and TD(lambda) targets.
     critic.eval()
     post_values = np.empty(n, dtype=np.float32)
     with torch.no_grad():
@@ -220,7 +315,8 @@ def _update_domain(
             idx = eval_order[start : start + cfg.eval_batch_size]
             idx_gpu = torch.from_numpy(idx).to(device)
             post_values[idx] = critic_eval(full_batch.index_select(idx, idx_gpu), True).cpu().numpy()
-    post_mse, post_r2 = _critic_r2(post_values, returns)
+    post_mse, post_r2 = _critic_r2(post_values, mc_returns)
+    _, post_target_r2 = _critic_r2(post_values, target_returns)
 
     if kls_t:
         a_gn = torch.stack(a_gnorms_t)
@@ -248,9 +344,12 @@ def _update_domain(
         f"{prefix}/critic_r2": r2,
         f"{prefix}/critic_mse_post": post_mse,
         f"{prefix}/critic_r2_post": post_r2,
+        f"{prefix}/critic_target_r2": target_r2,
+        f"{prefix}/critic_target_r2_post": post_target_r2,
+        f"{prefix}/adv_std": float(advantages.std()),
         f"{prefix}/value_mean": float(old_values.mean()),
         f"{prefix}/value_std": float(old_values.std()),
-        f"{prefix}/return_mean": float(returns.mean()),
+        f"{prefix}/return_mean": float(mc_returns.mean()),
         f"{prefix}/approx_kl": a_stats[0],
         f"{prefix}/clip_fraction": a_stats[1],
         f"{prefix}/entropy": a_stats[2],
@@ -277,25 +376,84 @@ def ppo_update(
     rng: np.random.Generator,
     device: torch.device,
 ) -> dict[str, float]:
-    """Run causal MC return-to-go + PPO updates on all combat and macro steps of a complete batch."""
+    """Run unified cross-domain GAE + PPO updates on all combat and macro steps of a complete batch."""
     if not batch.episodes or any(ep.total_reward is None for ep in batch.episodes):
         raise ValueError("Whole-batch quarantine violated: incomplete/errored episode passed to ppo_update")
     c_full = merge_combat_batches(batch.combat_chunks, device) if batch.combat_chunks else None
     m_full = merge_macro_batches(batch.macro_chunks, device) if batch.macro_chunks else None
 
-    c_metrics = (
-        _update_domain(
+    c_actor_eval = lambda b, a, chk: combat_actor.evaluate(b, a, check_finite=chk)
+    c_critic_eval = lambda b, chk: combat_critic(b, check_finite=chk)
+    m_actor_eval = lambda b, a, chk: macro_actor.evaluate(b, a, check_valid=chk, check_finite=chk)
+    m_critic_eval = lambda b, chk: macro_critic(b, check_finite=chk)
+
+    # 1. Freeze both critics' pre-update V(s) and check epoch-0 ratios BEFORE any optimizer step.
+    if c_full is not None:
+        c_old_v, c_lp_err, c_eval_order, c_act_gpu, c_old_lp_gpu = _eval_domain_baseline(
             "combat",
             c_full,
             batch.combat_actions,
             batch.combat_log_probs,
+            combat_actor,
+            combat_critic,
+            c_actor_eval,
+            c_critic_eval,
+            cfg,
+            device,
+        )
+    else:
+        c_old_v = np.empty(0, dtype=np.float32)
+
+    if m_full is not None:
+        m_old_v, m_lp_err, m_eval_order, m_act_gpu, m_old_lp_gpu = _eval_domain_baseline(
+            "macro",
+            m_full,
+            batch.macro_actions,
+            batch.macro_log_probs,
+            macro_actor,
+            macro_critic,
+            m_actor_eval,
+            m_critic_eval,
+            cfg,
+            device,
+        )
+    else:
+        m_old_v = np.empty(0, dtype=np.float32)
+
+    # 2. Compute frozen unified cross-domain GAE (gamma=1, lambda=cfg.gae_lambda).
+    c_adv, c_td_ret, m_adv, m_td_ret = compute_unified_gae(
+        batch.step_rewards,
+        batch.step_dones,
+        batch.step_is_macro,
+        c_old_v,
+        m_old_v,
+        gae_lambda=cfg.gae_lambda,
+    )
+    if cfg.gae_lambda == 1.0:
+        if len(c_td_ret) > 0 and not np.allclose(c_td_ret, batch.combat_returns, atol=1e-4, rtol=1e-4):
+            raise RuntimeError("Unified GAE (lambda=1.0) diverged from exact combat MC returns")
+        if len(m_td_ret) > 0 and not np.allclose(m_td_ret, batch.macro_returns, atol=1e-4, rtol=1e-4):
+            raise RuntimeError("Unified GAE (lambda=1.0) diverged from exact macro MC returns")
+
+    # 3. Run PPO epochs on each domain using the frozen advantages and TD(lambda) targets.
+    c_metrics = (
+        _update_domain(
+            "combat",
+            c_full,
+            c_act_gpu,
+            c_old_lp_gpu,
+            c_eval_order,
+            c_old_v,
+            c_lp_err,
+            c_adv,
+            c_td_ret,
             batch.combat_returns,
             combat_actor,
             combat_critic,
             combat_actor_opt,
             combat_critic_opt,
-            lambda b, a, chk: combat_actor.evaluate(b, a, check_finite=chk),
-            lambda b, chk: combat_critic(b, check_finite=chk),
+            c_actor_eval,
+            c_critic_eval,
             cfg.entropy_coef,
             cfg,
             rng,
@@ -308,15 +466,20 @@ def ppo_update(
         _update_domain(
             "macro",
             m_full,
-            batch.macro_actions,
-            batch.macro_log_probs,
+            m_act_gpu,
+            m_old_lp_gpu,
+            m_eval_order,
+            m_old_v,
+            m_lp_err,
+            m_adv,
+            m_td_ret,
             batch.macro_returns,
             macro_actor,
             macro_critic,
             macro_actor_opt,
             macro_critic_opt,
-            lambda b, a, chk: macro_actor.evaluate(b, a, check_valid=chk, check_finite=chk),
-            lambda b, chk: macro_critic(b, check_finite=chk),
+            m_actor_eval,
+            m_critic_eval,
             cfg.effective_macro_entropy_coef,
             cfg,
             rng,
