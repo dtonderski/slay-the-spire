@@ -920,12 +920,31 @@ pub(super) fn play_top_draw_card_queue(
     } else {
         top_draw_card_destination(definition, force_exhaust, shared_destination, state)
     };
+    // Top-play keeps Burning Pact in cardInUse while its ExhaustSelect screen
+    // is open; the decision owns the staged source until CONFIRM settles it.
+    // Havoc still force-exhausts on CONFIRM (FIDL01636 Charon's Ashes).
+    let burning_pact_opens_deferred_source_select = queue.iter().any(|action| {
+        matches!(
+            action,
+            InternalAction::AwaitExhaustSelect {
+                source_card_id,
+                purpose: crate::combat::ExhaustSelectPurpose::BurningPactDraw2
+                    | crate::combat::ExhaustSelectPurpose::BurningPactDraw3,
+            } if *source_card_id == card.id
+        )
+    });
+    let emits_source_move = !delayed_hand_select_moves_source
+        && !force_exhaust_opens_deferred_source_select
+        && !burning_pact_opens_deferred_source_select
+        && !discovery_reward_defers_source_settlement;
     // PlayTop sets exhaustOnUseOnce, but Strange Spoon's onExhaust callback
     // does not roll until UseCardAction settles the forced card. Keep that roll
     // behind every action produced by the card (random hits and generated-card
     // inserts included) instead of deciding the destination while expanding
-    // the card-queue item.
-    if destination == CardPile::ExhaustPile
+    // the card-queue item. Only defer onto MoveCard when MoveCard is actually
+    // emitted; deferred-source selectors roll Strange Spoon on close.
+    if emits_source_move
+        && destination == CardPile::ExhaustPile
         && definition.id != crate::content::cards::FOREIGN_INFLUENCE_ANY_COLOR_ID
         && definition.card_type != CardType::Power
         && queued_state.relics.contains(&Relic::StrangeSpoon)
@@ -943,19 +962,6 @@ pub(super) fn play_top_draw_card_queue(
         from: CardPile::Hand,
         to: destination,
     };
-    // Top-play keeps Burning Pact in cardInUse while its ExhaustSelect screen
-    // is open; the decision owns the staged source until CONFIRM settles it.
-    // Havoc still force-exhausts on CONFIRM (FIDL01636 Charon's Ashes).
-    let burning_pact_opens_deferred_source_select = queue.iter().any(|action| {
-        matches!(
-            action,
-            InternalAction::AwaitExhaustSelect {
-                source_card_id,
-                purpose: crate::combat::ExhaustSelectPurpose::BurningPactDraw2
-                    | crate::combat::ExhaustSelectPurpose::BurningPactDraw3,
-            } if *source_card_id == card.id
-        )
-    });
     let played_index = queue
         .iter()
         .position(
@@ -964,11 +970,7 @@ pub(super) fn play_top_draw_card_queue(
         .ok_or(SimError::InvalidState(
             "top-draw card queue has no play action",
         ))?;
-    if !delayed_hand_select_moves_source
-        && !force_exhaust_opens_deferred_source_select
-        && !burning_pact_opens_deferred_source_select
-        && !discovery_reward_defers_source_settlement
-    {
+    if emits_source_move {
         // Hand-play builders place MoveCard at the UseCardAction slot among *that*
         // card's bot actions (after damage, before nothing, etc.). Nested Havoc /
         // Mayhem are special: card.use() queues PlayTop before UseCardAction, so a

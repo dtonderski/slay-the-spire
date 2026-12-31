@@ -1154,6 +1154,26 @@ fn push_follow_up(
         }
     }
 
+    if matches!(follow_up, InternalAction::SettleStagedSourceCard { .. }) {
+        // Non-modal exhaust-select sources (Exhume, True Grit+, Recycle)
+        // settle via UseCardAction behind onUseCard actions (Hex Dazed
+        // inserts) and ahead of PlayTop completion, sibling top-draw cards,
+        // and any queued card copy.
+        if let Some(index) = queue.iter().position(|action| {
+            matches!(
+                action,
+                InternalAction::EndPlayTopCardResolution { .. }
+                    | InternalAction::ResolveTopDrawCard { .. }
+                    | InternalAction::SkipCopiedCardEffectsIfTargetDead { .. }
+                    | InternalAction::SkipCopiedCardEffectsIfCombatDone
+                    | InternalAction::PlayCardCopy { .. }
+            )
+        }) {
+            queue.insert(index, follow_up);
+            return;
+        }
+    }
+
     // ResolveTopDrawCard represents a parked card-queue item. The target action
     // manager drains every action already queued by the outer card—including
     // exhaust callbacks—before servicing that card queue. Keep this as a lane
@@ -4546,16 +4566,28 @@ fn resolve_top_draw_card(
         get_card_definition(card.content_id).ok_or(SimError::UnknownContent(card.content_id))?;
 
     // Havoc's PlayTop can already have parked this card in limbo before Time
-    // Warp's onUseCard increment arms the forced end. The leftover resolve must
-    // still settle/exhaust without calling use() (FIDL01285 True Grit).
+    // Warp's onUseCard increment arms the forced end. callEndTurnEarlySequence
+    // still queues new UseCardAction(card) with dontTriggerOnUseCard = true:
+    // Power cards empower (disappear without exhausting/discarding or rolling
+    // Strange Spoon), while exhausting non-Power cards roll Strange Spoon
+    // (FIDL00636, QLFL00003, FIDL01285).
     if state.time_warp_end_turn {
         // callEndTurnEarlySequence queues UseCardAction, whose update() always
         // clears targetCard.freeToPlayOnce before moving the card.
         card.free_to_play_once = false;
         let mut follow_ups = Vec::new();
+        if definition.card_type == CardType::Power {
+            return Ok(follow_ups);
+        }
         if exhaust_played_card || definition.keywords.exhaust {
-            state.piles.push_exhaust(card);
-            follow_ups.push(InternalAction::CardExhausted { card_id });
+            let spoon_saves = state.player.authority.relics.contains(&Relic::StrangeSpoon)
+                && state.rng.card_random_rng.random_bool();
+            if spoon_saves {
+                state.piles.push_discard(card);
+            } else {
+                state.piles.push_exhaust(card);
+                follow_ups.push(InternalAction::CardExhausted { card_id });
+            }
         } else if !card.combat_only {
             state.piles.push_discard(card);
         }
@@ -4673,6 +4705,12 @@ fn resolve_top_draw_card(
                 *state = transition.state;
                 follow_ups = Vec::new();
             }
+        }
+        if definition.card_type == CardType::Power {
+            // UseCardAction.update() empowers Power cards before the exhaust/discard
+            // branch, removing them from combat piles without rolling Strange Spoon
+            // or firing onExhaust callbacks.
+            return Ok(follow_ups);
         }
         if exhaust_played_card || definition.keywords.exhaust {
             // PlayTop still constructs UseCardAction with exhaustOnUseOnce.
@@ -7555,7 +7593,9 @@ fn settle_staged_source_card(
         .iter()
         .position(|card| card.id == card_id)
         .ok_or(SimError::UnknownCard(card_id))?;
-    let card = state.piles.limbo.remove(limbo_index);
+    let mut card = state.piles.limbo.remove(limbo_index);
+    card.free_to_play_once = false;
+    clear_card_in_use_if_matches(state, card_id);
     let definition =
         get_card_definition(card.content_id).ok_or(SimError::UnknownContent(card.content_id))?;
     state
@@ -7567,14 +7607,9 @@ fn settle_staged_source_card(
         delayed_source_card_destination(state, definition)
     };
     let mut follow_ups = Vec::new();
-    match destination {
-        CardPile::ExhaustPile => {
-            state.piles.exhaust_pile.push(card);
-            follow_ups.push(InternalAction::CardExhausted { card_id });
-        }
-        CardPile::DiscardPile => state.piles.discard_pile.push(card),
-        CardPile::Hand => state.piles.hand.push(card),
-        CardPile::DrawPile => state.piles.push_draw_top(card),
+    push_card_to_pile(state, card, destination);
+    if destination == CardPile::ExhaustPile {
+        follow_ups.push(InternalAction::CardExhausted { card_id });
     }
     if state.piles.hand.is_empty()
         && state
@@ -8374,15 +8409,24 @@ fn confirm_exhume_select(
     state.defer_time_warp_end_turn = true;
     if !pending_before_source.is_empty() {
         let exhaust_before = state.piles.exhaust_pile.len();
-        let transition = process_internal_queue(state, pending_before_source)?;
-        *state = transition.state;
+        match process_internal_queue(state, pending_before_source) {
+            Ok(transition) => {
+                *state = transition.state;
+                state.defer_time_warp_end_turn = previous_defer_time_warp;
+            }
+            Err(err) => {
+                state.defer_time_warp_end_turn = previous_defer_time_warp;
+                return Err(err);
+            }
+        }
         dead_branch_count += state
             .piles
             .exhaust_pile
             .len()
             .saturating_sub(exhaust_before);
+    } else {
+        state.defer_time_warp_end_turn = previous_defer_time_warp;
     }
-    state.defer_time_warp_end_turn = previous_defer_time_warp;
     if held_source_in_limbo {
         let pos = state
             .piles
@@ -8423,24 +8467,34 @@ fn move_exhume_source_to_exhaust(
     exhaust_select: crate::combat::ExhaustSelectState,
     source_card_id: CardId,
 ) -> SimResult<bool> {
-    if let Some(mut source_card) = exhaust_select.source_card {
-        source_card.free_to_play_once = false;
-        state.piles.push_exhaust(source_card);
-        clear_card_in_use_if_matches(state, source_card_id);
-    } else if state
-        .piles
-        .exhaust_pile
-        .iter()
-        .any(|card| card.id == source_card_id)
+    state
+        .defer_strange_spoon_until_source_move
+        .retain(|pending| *pending != source_card_id);
+    if exhaust_select.source_card.is_none()
+        && state
+            .piles
+            .exhaust_pile
+            .iter()
+            .chain(state.piles.discard_pile.iter())
+            .any(|card| card.id == source_card_id)
     {
         clear_card_in_use_if_matches(state, source_card_id);
         return Ok(false);
+    }
+    // Exhume finishes through UseCardAction's exhaust path, so Strange Spoon
+    // rolls cardRandomRng and can redirect Exhume to discard without firing
+    // onExhaust callbacks (FIDL00757).
+    let destination = delayed_source_exhaust_destination(state);
+    if let Some(mut source_card) = exhaust_select.source_card {
+        source_card.free_to_play_once = false;
+        push_card_to_pile(state, source_card, destination);
+        clear_card_in_use_if_matches(state, source_card_id);
     } else {
         clear_hand_card_free_to_play_once(state, source_card_id);
-        move_card(state, source_card_id, CardPile::Hand, CardPile::ExhaustPile)?;
+        move_card(state, source_card_id, CardPile::Hand, destination)?;
         clear_card_in_use_if_matches(state, source_card_id);
     }
-    Ok(true)
+    Ok(destination == CardPile::ExhaustPile)
 }
 
 fn confirm_gambling_chip_select(state: &mut CombatState, selected: Vec<usize>) -> SimResult<()> {
@@ -21482,5 +21536,256 @@ mod tests {
             .collect();
         assert_eq!(discard_ids, vec![STRIKE_R_ID, FLEX_ID]);
         assert_eq!(next.piles.hand.len(), 5);
+    }
+
+    #[test]
+    fn havoc_time_warp_cancelled_top_card_rolls_strange_spoon() {
+        // FIDL00636 / QLFL00003: Havoc on Time Warp's 12th card cancels the
+        // queued autoplay card via callEndTurnEarlySequence -> UseCardAction,
+        // which still rolls Strange Spoon on non-Power exhausting cards.
+        let mut saw_discard = false;
+        let mut saw_exhaust = false;
+        for seed in 0..32i64 {
+            let mut state = CombatState::initial_fixture();
+            state.rng.card_random_rng = crate::rng::StsRng::new(seed);
+            state.time_warp_end_turn = true;
+            state.player.authority.relics.push(Relic::StrangeSpoon);
+            state.player.powers.feel_no_pain = 3;
+            let top = CardInstance::new(CardId::new(10), STRIKE_R_ID);
+            state.piles.limbo.push(top);
+            state.piles.discard_pile.clear();
+            state.piles.exhaust_pile.clear();
+
+            let mut expected_rng = state.rng.card_random_rng.clone();
+            let expected_saved = expected_rng.random_bool();
+
+            let monster_id = state.monsters[0].id;
+            let follow_ups =
+                resolve_top_draw_card(&mut state, top.id, Some(monster_id), true, Some(0))
+                    .expect("resolve Time Warp cancelled top card");
+
+            assert_eq!(state.rng.card_random_rng, expected_rng);
+            if expected_saved {
+                saw_discard = true;
+                assert_eq!(state.piles.discard_pile.len(), 1);
+                assert!(state.piles.exhaust_pile.is_empty());
+                assert!(follow_ups.is_empty());
+            } else {
+                saw_exhaust = true;
+                assert!(state.piles.discard_pile.is_empty());
+                assert_eq!(state.piles.exhaust_pile.len(), 1);
+                assert_eq!(
+                    follow_ups,
+                    vec![InternalAction::CardExhausted { card_id: top.id }]
+                );
+            }
+        }
+        assert!(saw_discard && saw_exhaust);
+
+        // Power cards empower in UseCardAction.update(): they vanish from
+        // combat piles without rolling Strange Spoon, exhausting, or discarding.
+        let mut power_state = CombatState::initial_fixture();
+        power_state.time_warp_end_turn = true;
+        power_state
+            .player
+            .authority
+            .relics
+            .push(Relic::StrangeSpoon);
+        power_state.piles.exhaust_pile.clear();
+        power_state.piles.discard_pile.clear();
+        let power = CardInstance::new(CardId::new(11), INFLAME_ID);
+        power_state.piles.limbo.push(power);
+        let rng_before = power_state.rng.card_random_rng.clone();
+        let power_follow_ups =
+            resolve_top_draw_card(&mut power_state, power.id, None, true, Some(0))
+                .expect("resolve Time Warp cancelled power");
+        assert_eq!(power_state.rng.card_random_rng, rng_before);
+        assert!(power_state.piles.exhaust_pile.is_empty());
+        assert!(power_state.piles.discard_pile.is_empty());
+        assert!(power_follow_ups.is_empty());
+    }
+
+    #[test]
+    fn exhume_source_settlement_rolls_strange_spoon() {
+        // FIDL00757: Exhume settles through UseCardAction's exhaust path and
+        // must roll Strange Spoon both on modal confirm and non-modal auto-return.
+        let mut saw_discard = false;
+        let mut saw_exhaust = false;
+        for seed in 0..32i64 {
+            let mut state = CombatState::initial_fixture();
+            state.rng.card_random_rng = crate::rng::StsRng::new(seed);
+            state.player.energy = 1;
+            state.player.powers.feel_no_pain = 4;
+            state.player.authority.relics.push(Relic::StrangeSpoon);
+            state.piles.hand = vec![CardInstance::new(CardId::new(1), EXHUME_ID)];
+            state.piles.exhaust_pile = vec![
+                CardInstance::new(CardId::new(2), STRIKE_R_ID),
+                CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            ];
+            state.piles.discard_pile.clear();
+
+            let mut expected_rng = state.rng.card_random_rng.clone();
+            let expected_saved = expected_rng.random_bool();
+
+            let mut next = apply_combat_action(
+                &state,
+                CombatAction::PlayCard {
+                    card_id: CardId::new(1),
+                    target: None,
+                },
+            )
+            .expect("play Exhume");
+            assert!(next.exhaust_select().is_some());
+
+            choose_exhaust_select(&mut next, 0).expect("select Strike_R from exhaust");
+            confirm_exhaust_select(&mut next).expect("confirm Exhume selection");
+            assert_eq!(next.rng.card_random_rng, expected_rng);
+            assert!(next.piles.hand.iter().any(|c| c.content_id == STRIKE_R_ID));
+            if expected_saved {
+                saw_discard = true;
+                assert!(next
+                    .piles
+                    .discard_pile
+                    .iter()
+                    .any(|c| c.content_id == EXHUME_ID));
+                assert!(!next
+                    .piles
+                    .exhaust_pile
+                    .iter()
+                    .any(|c| c.content_id == EXHUME_ID));
+                assert_eq!(next.player.block, 0);
+            } else {
+                saw_exhaust = true;
+                assert!(next
+                    .piles
+                    .exhaust_pile
+                    .iter()
+                    .any(|c| c.content_id == EXHUME_ID));
+                assert!(!next
+                    .piles
+                    .discard_pile
+                    .iter()
+                    .any(|c| c.content_id == EXHUME_ID));
+                assert_eq!(next.player.block, 4);
+            }
+        }
+        assert!(saw_discard && saw_exhaust);
+
+        // Non-modal singleton Exhume must also roll Strange Spoon.
+        let mut nonmodal = CombatState::initial_fixture();
+        nonmodal.player.energy = 1;
+        nonmodal.player.authority.relics.push(Relic::StrangeSpoon);
+        nonmodal.piles.hand = vec![CardInstance::new(CardId::new(1), EXHUME_ID)];
+        nonmodal.piles.exhaust_pile = vec![CardInstance::new(CardId::new(2), STRIKE_R_ID)];
+        nonmodal.piles.discard_pile.clear();
+        let mut expected_rng = nonmodal.rng.card_random_rng.clone();
+        let expected_saved = expected_rng.random_bool();
+        let next = apply_combat_action(
+            &nonmodal,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("non-modal singleton Exhume");
+        assert_eq!(next.rng.card_random_rng, expected_rng);
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .any(|c| c.content_id == EXHUME_ID),
+            expected_saved
+        );
+    }
+
+    #[test]
+    fn exhume_with_hex_and_strange_spoon_inserts_dazed_before_spoon_roll() {
+        // Both modal and non-modal Exhume must run HexPower.onUseCard's
+        // MakeTempCardInDrawPileAction (RandomInt) BEFORE UseCardAction's
+        // Strange Spoon roll (RandomBool).
+        for exhaust_pile in [
+            vec![
+                CardInstance::new(CardId::new(2), STRIKE_R_ID),
+                CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            ],
+            vec![CardInstance::new(CardId::new(2), STRIKE_R_ID)],
+        ] {
+            let is_modal = exhaust_pile.len() > 1;
+            let mut state = CombatState::initial_fixture();
+            state.player.energy = 1;
+            state.player.powers.hex = 1;
+            state.player.authority.relics.push(Relic::StrangeSpoon);
+            state.piles.hand = vec![CardInstance::new(CardId::new(1), EXHUME_ID)];
+            state.piles.draw_pile = vec![
+                CardInstance::new(CardId::new(10), STRIKE_R_ID),
+                CardInstance::new(CardId::new(11), DEFEND_R_ID),
+            ];
+            state.piles.exhaust_pile = exhaust_pile;
+            state.piles.discard_pile.clear();
+
+            let (result, events) = crate::rng::capture_rng_trace(|| {
+                let mut next = apply_combat_action(
+                    &state,
+                    CombatAction::PlayCard {
+                        card_id: CardId::new(1),
+                        target: None,
+                    },
+                )?;
+                if is_modal {
+                    assert!(next.exhaust_select().is_some());
+                    choose_exhaust_select(&mut next, 0)?;
+                    confirm_exhaust_select(&mut next)?;
+                }
+                Ok::<_, SimError>(next)
+            });
+            let next = result.expect("Exhume with Hex and Strange Spoon");
+            let card_random_events: Vec<_> = events
+                .iter()
+                .filter(|event| event.stream == crate::rng::RngTraceStream::CardRandom)
+                .collect();
+            assert_eq!(card_random_events.len(), 2);
+            assert!(matches!(
+                card_random_events[0].operation,
+                crate::rng::RngTraceOperation::RandomInt { .. }
+            ));
+            assert!(matches!(
+                card_random_events[1].operation,
+                crate::rng::RngTraceOperation::RandomBool { .. }
+            ));
+            assert!(next
+                .piles
+                .draw_pile
+                .iter()
+                .any(|c| c.content_id == DAZED_ID));
+        }
+    }
+
+    #[test]
+    fn play_top_exhume_with_strange_spoon_leaves_no_stale_deferred_entry() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 1;
+        state.player.authority.relics.push(Relic::StrangeSpoon);
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HAVOC_PLUS_ID)];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(2), EXHUME_ID)];
+        state.piles.exhaust_pile = vec![
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), DEFEND_R_ID),
+        ];
+        state.piles.discard_pile.clear();
+
+        let mut next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Havoc+ plays Exhume");
+        assert!(next.exhaust_select().is_some());
+        assert!(next.defer_strange_spoon_until_source_move.is_empty());
+
+        choose_exhaust_select(&mut next, 0).expect("select Strike_R");
+        confirm_exhaust_select(&mut next).expect("confirm Exhume");
+        assert!(next.defer_strange_spoon_until_source_move.is_empty());
     }
 }
