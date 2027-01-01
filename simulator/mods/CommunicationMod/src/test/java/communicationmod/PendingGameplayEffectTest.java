@@ -45,6 +45,8 @@ import com.megacrit.cardcrawl.vfx.campfire.CampfireRecallEffect;
 import com.megacrit.cardcrawl.vfx.campfire.CampfireDigEffect;
 import com.megacrit.cardcrawl.vfx.campfire.CampfireSmithEffect;
 import com.megacrit.cardcrawl.vfx.campfire.CampfireTokeEffect;
+import com.megacrit.cardcrawl.vfx.cardManip.ShowCardAndAddToDiscardEffect;
+import com.megacrit.cardcrawl.vfx.cardManip.ShowCardAndAddToDrawPileEffect;
 import com.megacrit.cardcrawl.vfx.cardManip.ShowCardAndObtainEffect;
 import com.megacrit.cardcrawl.vfx.cardManip.ExhaustCardEffect;
 import org.junit.After;
@@ -155,6 +157,7 @@ public class PendingGameplayEffectTest {
             for (Class<? extends AbstractGameEffect> effectType : new Class[]{
                     ObtainKeyEffect.class, ObtainPotionEffect.class,
                     ShowCardAndObtainEffect.class, FastCardObtainEffect.class,
+                    ShowCardAndAddToDrawPileEffect.class, ShowCardAndAddToDiscardEffect.class,
                     ExhaustCardEffect.class, CampfireRecallEffect.class, CampfireDigEffect.class
             }) {
                 GameStateListener.resetStateVariables();

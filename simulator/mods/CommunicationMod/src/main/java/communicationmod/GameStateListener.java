@@ -20,6 +20,8 @@ import com.megacrit.cardcrawl.vfx.campfire.CampfireRecallEffect;
 import com.megacrit.cardcrawl.vfx.campfire.CampfireDigEffect;
 import com.megacrit.cardcrawl.vfx.campfire.CampfireSmithEffect;
 import com.megacrit.cardcrawl.vfx.campfire.CampfireTokeEffect;
+import com.megacrit.cardcrawl.vfx.cardManip.ShowCardAndAddToDiscardEffect;
+import com.megacrit.cardcrawl.vfx.cardManip.ShowCardAndAddToDrawPileEffect;
 import com.megacrit.cardcrawl.vfx.cardManip.ShowCardAndObtainEffect;
 import com.megacrit.cardcrawl.vfx.cardManip.ExhaustCardEffect;
 import com.megacrit.cardcrawl.events.shrines.GremlinMatchGame;
@@ -264,7 +266,11 @@ public class GameStateListener {
         // Several effects that look visual own delayed gameplay mutations.
         // ObtainKeyEffect grants keys only when its duration expires, and
         // ShowCardAndObtainEffect and FastCardObtainEffect commit cards to the
-        // master deck. ObtainPotionEffect grants potions on its next update;
+        // master deck. ShowCardAndAddToDrawPileEffect and
+        // ShowCardAndAddToDiscardEffect hand generated cards off to souls
+        // (onToDeck / discard) when their duration expires, which later calls
+        // hand.applyPowers() (e.g. updating Mind Blast damage after Mark of
+        // Pain adds Wounds). ObtainPotionEffect grants potions on its next update;
         // Entropic Brew outside combat queues several of these and must not
         // publish a reward-choice boundary while potion slots are still empty. ExhaustCardEffect resets the same card instance's
         // costForTurn and other attributes after its animation; a card may be
@@ -525,6 +531,8 @@ public class GameStateListener {
                 && (effect instanceof ObtainKeyEffect
                 || effect instanceof ObtainPotionEffect
                 || effect instanceof ShowCardAndObtainEffect
+                || effect instanceof ShowCardAndAddToDrawPileEffect
+                || effect instanceof ShowCardAndAddToDiscardEffect
                 || effect instanceof FastCardObtainEffect
                 || effect instanceof ExhaustCardEffect
                 || effect instanceof CampfireRecallEffect
