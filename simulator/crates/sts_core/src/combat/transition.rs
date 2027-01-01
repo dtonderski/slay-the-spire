@@ -1585,6 +1585,7 @@ fn push_follow_up(
                     | InternalAction::ExhaustAllNonAttackCards { .. }
                     | InternalAction::DiscardNonAttackHandCards
                     | InternalAction::ResolveStormOfSteel { .. }
+                    | InternalAction::SetRandomHandCardCostForCombat { .. }
             )
         }) {
             queue.insert(index, follow_up);
@@ -2448,6 +2449,12 @@ fn apply_internal_action_with_defer(
         InternalAction::GainThorns { amount } => player_actions::gain_thorns(state, amount),
         InternalAction::IncreaseMaxOrbs { amount } => {
             player_actions::increase_max_orbs(state, amount)
+        }
+        InternalAction::ApplyPlayerFocus { amount } => {
+            player_actions::apply_player_focus(state, amount)
+        }
+        InternalAction::DecreaseMaxOrbs { amount } => {
+            player_actions::decrease_max_orbs(state, amount)
         }
         InternalAction::RecurseRightmostOrb => player_actions::recurse_rightmost_orb(state),
         InternalAction::ResolveTempest {
@@ -4571,6 +4578,8 @@ fn is_play_top_deferred_power_gain(action: &InternalAction) -> bool {
             | InternalAction::GainStaticDischarge { .. }
             | InternalAction::GainThorns { .. }
             | InternalAction::IncreaseMaxOrbs { .. }
+            | InternalAction::ApplyPlayerFocus { .. }
+            | InternalAction::DecreaseMaxOrbs { .. }
             | InternalAction::GainMetallicize { .. }
             | InternalAction::GainStrength { .. }
             | InternalAction::DoublePlayerStrength
@@ -5771,7 +5780,7 @@ pub(super) fn confirm_prepared_discard(
             }
         }
     } else {
-        move_draw_select_source_card(state, source_card_id, source_definition)?;
+        move_draw_select_source_card(state, source_card_id, source_definition, false)?;
     }
     if !discard_follow_ups.is_empty() {
         let transition = process_internal_queue(state, discard_follow_ups)?;
@@ -5874,13 +5883,19 @@ pub fn confirm_draw_select(state: &mut CombatState) -> SimResult<usize> {
             resume_actions_after_hand_select(state, draw_select.pending_actions)?;
             let source_definition =
                 draw_select_source_definition(state, draw_select.source_card_id)?;
-            move_draw_select_source_card(state, draw_select.source_card_id, source_definition)?
+            move_draw_select_source_card(
+                state,
+                draw_select.source_card_id,
+                source_definition,
+                draw_select.source_card_force_exhaust,
+            )?
         }
         DrawSelectPurpose::Scry => {
             confirm_scry_select(
                 state,
                 draw_select.source_card_id,
                 &draw_select.selected_draw_indices,
+                draw_select.source_card_force_exhaust,
             )?;
             resume_actions_after_hand_select(state, draw_select.pending_actions)?;
             if state.player.powers.nirvana > 0 {
@@ -5940,6 +5955,7 @@ fn confirm_scry_select(
     state: &mut CombatState,
     source_card_id: CardId,
     indices: &[usize],
+    force_exhaust: bool,
 ) -> SimResult<()> {
     let source_definition = draw_select_source_definition(state, source_card_id)?;
     let selected_ids = indices
@@ -5983,7 +5999,7 @@ fn confirm_scry_select(
         state.piles.push_discard(source);
         clear_card_in_use_if_matches(state, source_card_id);
     } else {
-        move_draw_select_source_card(state, source_card_id, source_definition)?;
+        move_draw_select_source_card(state, source_card_id, source_definition, force_exhaust)?;
     }
     Ok(())
 }
@@ -6008,6 +6024,7 @@ fn move_draw_select_source_card(
     state: &mut CombatState,
     source_card_id: CardId,
     source_definition: &'static crate::card::CardDefinition,
+    force_exhaust: bool,
 ) -> SimResult<usize> {
     // Prefer limbo (await_draw_select parks Secret Technique/Weapon there so the
     // retrieved card can fill the last hand slot — FIDL00413).
@@ -6020,7 +6037,11 @@ fn move_draw_select_source_card(
         let mut card = state.piles.limbo.remove(index);
         card.free_to_play_once = false;
         clear_card_in_use_if_matches(state, source_card_id);
-        let destination = delayed_source_card_destination(state, source_definition);
+        let destination = if force_exhaust {
+            forced_source_card_destination(state, source_definition)
+        } else {
+            delayed_source_card_destination(state, source_definition)
+        };
         match destination {
             CardPile::ExhaustPile => {
                 state.piles.push_exhaust(card);
@@ -7424,13 +7445,24 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
             | crate::combat::ExhaustSelectPurpose::ExhumeReturnToHand
     );
     let mut older_purity_thorns = VecDeque::new();
+    let mut older_purity_hex_inserts = VecDeque::new();
     if purpose == crate::combat::ExhaustSelectPurpose::PurityExhaustUpTo3 {
-        // BeatOfDeathPower.onAfterUseCard was queued before the selection
-        // screen paused the manager. Purity's selected-card ExhaustAction runs
-        // first; the older Beat hit then precedes source-card exhaust/FNP.
+        // BeatOfDeathPower.onAfterUseCard and HexPower.onUseCard were queued
+        // ahead of UseCardAction before the selection screen paused the
+        // manager. Purity's selected-card ExhaustAction runs first; older Hex
+        // draw-pile inserts run before UseCardAction exhausts Purity and fires
+        // Dark Embrace (QLFK00084 s724), and older Beat hits precede source
+        // exhaust/FNP.
         pending_actions.retain(|action| {
             if matches!(action, InternalAction::DealThornsDamageToPlayer { .. }) {
                 older_purity_thorns.push_back(*action);
+                false
+            } else if matches!(
+                action,
+                InternalAction::AddGeneratedCardToDrawPileRandomSpot { .. }
+                    | InternalAction::AddGeneratedCardToDrawPileRandomSpotWithCost { .. }
+            ) {
+                older_purity_hex_inserts.push_back(*action);
                 false
             } else {
                 true
@@ -7445,7 +7477,12 @@ pub(crate) fn confirm_exhaust_select_with_dead_branch_count(
             dead_branch_count = confirm_exhume_select(state, exhaust_select)?;
         }
         crate::combat::ExhaustSelectPurpose::PurityExhaustUpTo3 => {
-            dead_branch_count = confirm_purity_select(state, exhaust_select, older_purity_thorns)?;
+            dead_branch_count = confirm_purity_select(
+                state,
+                exhaust_select,
+                older_purity_hex_inserts,
+                older_purity_thorns,
+            )?;
         }
         crate::combat::ExhaustSelectPurpose::BurningPactDraw2 => {
             dead_branch_count = confirm_burning_pact_select(state, exhaust_select, 2)?;
@@ -8003,29 +8040,24 @@ fn confirm_burning_pact_select(
     let mut source_bot_on_exhaust = Vec::new();
     let mut selected_feel_no_pain = Vec::new();
     let mut dead_branch_count = 0;
-    if exhaust_select.interrupted_by_cultist_potion {
-        state.piles.hand.remove(index);
-        state.pending_hidden_hand_card_until_end_turn = vec![card];
-    } else {
-        state.piles.hand.remove(index);
-        state.piles.push_exhaust(card);
-        // Dark Embrace uses addToBot after ExhaustAction. Burning Pact still
-        // has DrawCardAction on the queue, so DE must not draw until those
-        // resolve (9bf0204173fb2a7f step 459). Selected-card FNP must resolve
-        // before UseCardAction Beat of Death (FIDL02258).
-        apply_on_exhaust_effects_except_bot_queued_powers(state, card.id)?;
-        selected_feel_no_pain.extend(feel_no_pain_block_follow_up(state));
-        if let Some(dead_branch) = dead_branch_follow_up(state) {
-            selected_bot_on_exhaust.push(dead_branch);
-            dead_branch_count += 1;
-        }
-        // ExhaustAction addToBots onExhaust (DE draw, then Necro MakeTemp).
-        // Burning Pact already queued DrawCardAction, so do not apply Necro
-        // immediately — that would insert it before BP's draws (FIDL02209).
-        selected_bot_on_exhaust.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
-            state, card.id,
-        ));
+    state.piles.hand.remove(index);
+    state.piles.push_exhaust(card);
+    // Dark Embrace uses addToBot after ExhaustAction. Burning Pact still
+    // has DrawCardAction on the queue, so DE must not draw until those
+    // resolve (9bf0204173fb2a7f step 459). Selected-card FNP must resolve
+    // before UseCardAction Beat of Death (FIDL02258).
+    apply_on_exhaust_effects_except_bot_queued_powers(state, card.id)?;
+    selected_feel_no_pain.extend(feel_no_pain_block_follow_up(state));
+    if let Some(dead_branch) = dead_branch_follow_up(state) {
+        selected_bot_on_exhaust.push(dead_branch);
+        dead_branch_count += 1;
     }
+    // ExhaustAction addToBots onExhaust (DE draw, then Necro MakeTemp).
+    // Burning Pact already queued DrawCardAction, so do not apply Necro
+    // immediately — that would insert it before BP's draws (FIDL02209).
+    selected_bot_on_exhaust.extend(queued_dark_embrace_then_necronomicurse_follow_ups(
+        state, card.id,
+    ));
     // DrawCardAction(2/3) is queued in card.use() before HexPower.onUseCard
     // MakeTempCardInDrawPile and before UseCardAction. Evolve/Fire Breathing
     // onCardDraw use addToBot during that draw, so they land after Hex.
@@ -8293,6 +8325,7 @@ pub(super) fn apply_purity_card_exhausted(
 fn confirm_purity_select(
     state: &mut CombatState,
     exhaust_select: crate::combat::ExhaustSelectState,
+    older_hex_inserts: VecDeque<InternalAction>,
     older_thorns: VecDeque<InternalAction>,
 ) -> SimResult<usize> {
     let source_card_id = exhaust_select
@@ -8355,6 +8388,10 @@ fn confirm_purity_select(
         let card_id = card.id;
         state.piles.push_exhaust(card);
         dead_branch_count += apply_purity_card_exhausted(state, card_id)?;
+    }
+    if !older_hex_inserts.is_empty() {
+        let transition = process_internal_queue(state, older_hex_inserts)?;
+        *state = transition.state;
     }
     if !older_thorns.is_empty() {
         let transition = process_internal_queue(state, older_thorns)?;
@@ -9753,6 +9790,113 @@ mod tests {
         assert_eq!(next.monsters[0].hp, 34, "base Cold Snap deals 6");
         assert_eq!(next.orbs, vec![crate::combat::CombatOrb::Frost]);
         assert_eq!(next.player.energy, 2);
+    }
+
+    #[test]
+    fn prismatic_ball_lightning_and_plus_deal_damage_and_channel_lightning() {
+        let target = MonsterId::new(1);
+        for (upgrades, expected_hp) in [(0, 33), (1, 30)] {
+            let mut card = CardInstance::new(
+                CardId::new(1),
+                crate::content::cards::BALL_LIGHTNING_ANY_COLOR_ID,
+            );
+            card.upgrades = upgrades;
+            let mut state = CombatState::initial_fixture();
+            state.max_orbs = 3;
+            state.player.energy = 3;
+            state.piles.hand = vec![card];
+            state.monsters = vec![monster_state(&JAW_WORM_A0, target)];
+            state.monsters[0].hp = 40;
+            state.monsters[0].max_hp = 40;
+
+            let next = apply_combat_action(
+                &state,
+                CombatAction::PlayCard {
+                    card_id: CardId::new(1),
+                    target: Some(target),
+                },
+            )
+            .expect("Ball Lightning is playable");
+
+            assert_eq!(next.monsters[0].hp, expected_hp);
+            assert_eq!(next.orbs, vec![crate::combat::CombatOrb::Lightning]);
+            assert_eq!(next.player.energy, 2);
+        }
+    }
+
+    #[test]
+    fn prismatic_consume_and_consume_plus_grant_focus_and_reduce_max_orbs() {
+        // Base Consume: +2 Focus, -1 max orb (pops rightmost occupied orb if over cap).
+        let mut base = CombatState::initial_fixture();
+        base.max_orbs = 2;
+        base.orbs = vec![
+            crate::combat::CombatOrb::Lightning,
+            crate::combat::CombatOrb::Frost,
+        ];
+        base.player.energy = 3;
+        base.piles.hand = vec![CardInstance::new(
+            CardId::new(1),
+            crate::content::cards::CONSUME_ANY_COLOR_ID,
+        )];
+        let next = apply_combat_action(
+            &base,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Consume is playable");
+        assert_eq!(next.player.powers.focus, 2);
+        assert_eq!(next.max_orbs, 1);
+        assert_eq!(next.orbs, vec![crate::combat::CombatOrb::Lightning]);
+        assert_eq!(next.player.energy, 1);
+
+        // Consume+ at max_orbs == 0: +3 Focus, max_orbs floors at 0.
+        let mut upgraded = CombatState::initial_fixture();
+        upgraded.max_orbs = 0;
+        upgraded.player.energy = 3;
+        let mut card =
+            CardInstance::new(CardId::new(1), crate::content::cards::CONSUME_ANY_COLOR_ID);
+        card.upgrades = 1;
+        upgraded.piles.hand = vec![card];
+        let next_up = apply_combat_action(
+            &upgraded,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Consume+ is playable");
+        assert_eq!(next_up.player.powers.focus, 3);
+        assert_eq!(next_up.max_orbs, 0);
+        assert!(next_up.orbs.is_empty());
+        assert_eq!(next_up.player.energy, 1);
+    }
+
+    #[test]
+    fn prismatic_skim_plus_draws_four_and_spends_energy() {
+        let mut state = CombatState::initial_fixture();
+        state.player.energy = 3;
+        let mut skim_plus = CardInstance::new(CardId::new(1), SKIM_ANY_COLOR_ID);
+        skim_plus.upgrades = 1;
+        state.piles.hand = vec![skim_plus];
+        state.piles.draw_pile = (2..=6)
+            .map(|id| CardInstance::new(CardId::new(id), STRIKE_R_ID))
+            .collect();
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Skim+ is playable");
+
+        assert_eq!(next.player.energy, 2);
+        assert_eq!(next.piles.hand.len(), 4);
+        assert_eq!(next.piles.draw_pile.len(), 1);
     }
 
     #[test]
@@ -22806,5 +22950,146 @@ mod tests {
         assert_eq!(kept.temp_cost, Some(0));
         assert!(kept.temp_cost_turn_only);
         assert_eq!(kept.combat_cost_under_turn_override, None);
+    }
+
+    #[test]
+    fn havoc_played_secret_weapon_plus_exhausts_on_confirm() {
+        // FIDL01489: Havoc's force_exhaust persists through DrawSelect so
+        // Secret Weapon+ exhausts instead of going to discard after confirm.
+        let mut state = CombatState::cultist_fixture();
+        state.player.energy = 1;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), HAVOC_ID)];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), BASH_ID),
+            CardInstance::new(CardId::new(3), crate::content::cards::SECRET_WEAPON_PLUS_ID),
+        ];
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let opened = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Havoc plays Secret Weapon+ into draw select");
+        let Some(CombatDecisionState::DrawSelect {
+            state: draw_select, ..
+        }) = opened.decision.as_ref()
+        else {
+            panic!(
+                "expected DrawSelect for Secret Weapon+, got {:?}",
+                opened.decision
+            );
+        };
+        assert!(draw_select.source_card_force_exhaust);
+        let expected_card_id = draw_select.selectable_card_ids[0];
+
+        let mut next = opened;
+        choose_draw_select(&mut next, 0).expect("select first attack");
+        confirm_draw_select(&mut next).expect("confirm Secret Weapon+");
+
+        assert!(next
+            .piles
+            .hand
+            .iter()
+            .any(|card| card.id == expected_card_id));
+        assert!(next
+            .piles
+            .exhaust_pile
+            .iter()
+            .any(|card| card.id == CardId::new(3)));
+        assert!(next
+            .piles
+            .discard_pile
+            .iter()
+            .all(|card| card.id != CardId::new(3)));
+    }
+
+    #[test]
+    fn purity_under_hex_and_dark_embrace_inserts_dazed_before_draw() {
+        // QLFK00084: Hex queues Dazed ahead of Purity's confirm exhausts so
+        // Dark Embrace draws the newly inserted Dazed.
+        let mut state = CombatState::cultist_fixture();
+        state.player.energy = 1;
+        state.player.powers.hex = 1;
+        state.player.powers.dark_embrace = 1;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), crate::content::cards::PURITY_ID),
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+        ];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile.clear();
+        state.piles.exhaust_pile.clear();
+
+        let mut next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Purity opens exhaust select");
+        assert!(matches!(
+            next.decision,
+            Some(CombatDecisionState::ExhaustSelect { .. })
+        ));
+        choose_exhaust_select(&mut next, 0).expect("select Strike_R");
+        confirm_exhaust_select(&mut next).expect("confirm Purity");
+
+        assert!(next
+            .piles
+            .hand
+            .iter()
+            .any(|card| card.content_id == DAZED_ID));
+        assert!(next.piles.draw_pile.is_empty());
+        assert!(next
+            .piles
+            .exhaust_pile
+            .iter()
+            .any(|card| card.id == CardId::new(2)));
+    }
+
+    #[test]
+    fn pain_with_runic_cube_and_madness_draws_before_reducing_cost() {
+        // QLFI00006: Pain's LoseHP + Runic Cube draw lands ahead of
+        // SetRandomHandCardCostForCombat so Madness can pick the drawn card.
+        let mut state = CombatState::cultist_fixture();
+        state.player.energy = 1;
+        state.player.hp = 50;
+        state.player.max_hp = 80;
+        state
+            .player
+            .authority
+            .relics
+            .push(crate::relic::Relic::RunicCube);
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), MADNESS_ID),
+            CardInstance::new(CardId::new(2), PAIN_ID),
+        ];
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(3), BASH_ID)];
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("play Madness with Pain and Runic Cube");
+
+        assert_eq!(next.player.hp, 49);
+        assert!(next.piles.draw_pile.is_empty());
+        let bash = next
+            .piles
+            .hand
+            .iter()
+            .find(|card| card.id == CardId::new(3))
+            .expect("Runic Cube drew Bash into hand before Madness rolled");
+        assert_eq!(bash.temp_cost, Some(0));
+        assert!(!bash.temp_cost_turn_only);
     }
 }

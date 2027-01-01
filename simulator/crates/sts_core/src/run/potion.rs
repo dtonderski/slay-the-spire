@@ -1351,15 +1351,6 @@ pub(crate) fn apply_validated_potion_action_owned(
                 // Surrounded before potion.use(target).
                 crate::combat::transition::update_surrounded_facing_for_target(combat, target_id);
             }
-            if potion == Potion::Cultist {
-                if let Some(CombatDecisionState::ExhaustSelect { state, .. }) = next
-                    .combat
-                    .as_mut()
-                    .and_then(|combat| combat.decision.as_mut())
-                {
-                    state.interrupted_by_cultist_potion = true;
-                }
-            }
             let multiplier = potion_multiplier(&next);
             let mut victory_healing_applied = false;
             let mut defer_potion_use_relics = false;
@@ -5343,6 +5334,7 @@ mod tests {
                     selected_draw_index: None,
                     selected_draw_indices: Vec::new(),
                     pending_actions: Default::default(),
+                    source_card_force_exhaust: false,
                 },
             },
             CombatDecisionState::ExhaustSelect {
@@ -5978,5 +5970,59 @@ mod tests {
         );
         assert!(combat.piles.hand[1].combat_only);
         assert_eq!(combat.piles.hand[2].id, CardId::new(3));
+    }
+
+    #[test]
+    fn cultist_potion_during_burning_pact_does_not_suppress_exhaust_and_draw() {
+        // FIDL00066: Drinking Cultist Potion during Burning Pact's hand select
+        // must not hide/suppress the selected card's exhaust and draw.
+        let mut run = RunState::combat_fixture_with_relics(Vec::new());
+        run.potions = vec![Potion::Cultist];
+        {
+            let combat = run.combat.as_mut().expect("combat");
+            combat.player.energy = 1;
+            combat.piles.hand = vec![
+                CardInstance::new(CardId::new(1), crate::content::cards::BURNING_PACT_ID),
+                CardInstance::new(CardId::new(2), STRIKE_R_ID),
+                CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            ];
+            combat.piles.draw_pile = vec![
+                CardInstance::new(CardId::new(4), BASH_ID),
+                CardInstance::new(CardId::new(5), crate::content::cards::BODY_SLAM_ID),
+            ];
+            combat.piles.discard_pile.clear();
+            combat.piles.exhaust_pile.clear();
+        }
+        let opened = apply_combat_action_on_run(
+            &run,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Burning Pact opens exhaust select");
+        let after_potion = apply_potion_action(
+            &opened,
+            RunAction::UsePotion {
+                slot: 0,
+                target: None,
+            },
+        )
+        .expect("Cultist Potion is usable during Burning Pact select");
+        let chosen = apply_exhaust_select_choice(&after_potion, 0)
+            .expect("selecting Strike_R for Burning Pact");
+        let confirmed =
+            apply_exhaust_select_confirm(&chosen).expect("confirming Burning Pact exhaust select");
+        let combat = confirmed.combat.as_ref().expect("combat");
+        combat.validate().expect("valid state");
+        assert!(combat.pending_hidden_hand_card_until_end_turn.is_empty());
+        assert_eq!(combat.player.powers.ritual, 1);
+        assert!(combat
+            .piles
+            .exhaust_pile
+            .iter()
+            .any(|card| card.id == CardId::new(2)));
+        assert_eq!(combat.piles.draw_pile.len(), 0);
+        assert_eq!(combat.piles.hand.len(), 3);
     }
 }

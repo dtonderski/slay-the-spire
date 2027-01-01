@@ -255,6 +255,7 @@ fn combat_decisions_have_one_active_value_and_an_ordered_queue() {
                 selected_draw_index: None,
                 selected_draw_indices: Vec::new(),
                 pending_actions: Default::default(),
+                source_card_force_exhaust: false,
             },
         });
 
@@ -279,6 +280,7 @@ fn queued_combat_decision_without_active_predecessor_fails_validation() {
                 selected_draw_index: None,
                 selected_draw_indices: Vec::new(),
                 pending_actions: Default::default(),
+                source_card_force_exhaust: false,
             },
         });
 

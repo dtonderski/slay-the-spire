@@ -346,21 +346,28 @@ pub(crate) fn apply_end_of_turn_autoplay_for_bomb_victory(
     apply_end_of_turn_for_playing_cards_in_hand_order(state, hand_size, None, false)
 }
 
-/// Stone Calendar's lethal relic action clears queued Burn status plays, but
-/// already-triggered end-turn curses still resolve before victory publication
-/// (FIDL03064 Burns canceled; FIDL03098 Decay then Burning Blood).
+/// Called only when `room.cannotLose` (e.g. `Darkling`s) bypassed
+/// `AbstractMonster.damage()`'s `cleanCardQueue()`. Because
+/// `clearPostCombatActions()` only clears `actions` and leaves `cardQueue`
+/// intact, queued end-of-turn `Burn` and curse plays still resolve before
+/// victory publication (`QLFK00079` s1135).
 pub(crate) fn apply_end_of_turn_curses_for_calendar_victory(
     state: &mut CombatState,
 ) -> SimResult<()> {
-    let queued_curses = state
+    let queued_cards = state
         .piles
         .hand
         .iter()
-        .filter(|card| matches!(card.content_id, DECAY_ID | REGRET_ID | DOUBT_ID | SHAME_ID))
+        .filter(|card| {
+            matches!(
+                card.content_id,
+                BURN_ID | DECAY_ID | REGRET_ID | DOUBT_ID | SHAME_ID
+            )
+        })
         .map(|card| card.id)
         .collect::<std::collections::HashSet<_>>();
     let hand_size = state.piles.hand.len() as i32;
-    apply_end_of_turn_for_playing_cards_in_hand_order(state, hand_size, Some(&queued_curses), false)
+    apply_end_of_turn_for_playing_cards_in_hand_order(state, hand_size, Some(&queued_cards), false)
 }
 
 pub(crate) fn exhaust_unplayed_ethereal_cards(

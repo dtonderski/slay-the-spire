@@ -415,11 +415,43 @@ pub fn target_library_card_choices(
     next_card_id: u64,
     choice_count: usize,
 ) -> Vec<CardInstance> {
+    target_library_card_choices_with_chances(
+        rng,
+        card_rarity_factor,
+        next_card_id,
+        choice_count,
+        NORMAL_REWARD_RARITY_CHANCES,
+    )
+}
+
+pub(crate) fn target_library_card_choices_for_run(
+    run: &RunState,
+    rng: &mut StsRng,
+    card_rarity_factor: i32,
+    next_card_id: u64,
+    choice_count: usize,
+) -> Vec<CardInstance> {
+    let rarity_chances = reward_rarity_chances_for_run(run, NORMAL_REWARD_RARITY_CHANCES);
+    target_library_card_choices_with_chances(
+        rng,
+        card_rarity_factor,
+        next_card_id,
+        choice_count,
+        rarity_chances,
+    )
+}
+
+fn target_library_card_choices_with_chances(
+    rng: &mut StsRng,
+    card_rarity_factor: i32,
+    next_card_id: u64,
+    choice_count: usize,
+    rarity_chances: RewardRarityChances,
+) -> Vec<CardInstance> {
     let mut choices = Vec::with_capacity(choice_count);
     for index in 0..choice_count {
         loop {
-            let requested =
-                roll_reward_rarity(rng, card_rarity_factor, NORMAL_REWARD_RARITY_CHANCES);
+            let requested = roll_reward_rarity(rng, card_rarity_factor, rarity_chances);
             let rarity = resolve_rarity(requested, IRONCLAD_REWARD_ENTRIES);
             let candidate_indices = IRONCLAD_REWARD_ENTRIES
                 .iter()
@@ -3235,6 +3267,52 @@ mod tests {
 
         run.current_room_override = Some(RoomKind::Shop);
         assert_eq!(reward_rarity_chances_for_run(&run, normal), normal);
+    }
+
+    #[test]
+    fn target_library_card_choices_for_run_applies_nloths_gift() {
+        let mut base_run = RunState::map_fixture();
+        base_run.current_room_override = Some(RoomKind::Event);
+        let mut gift_run = base_run.clone();
+        gift_run.relics.push(Relic::NlothsGift);
+
+        let mut base_rng = StsRng::new(42);
+        let mut gift_rng = StsRng::new(42);
+        let base_choices = target_library_card_choices_for_run(&base_run, &mut base_rng, 0, 1, 20);
+        let gift_choices = target_library_card_choices_for_run(&gift_run, &mut gift_rng, 0, 1, 20);
+
+        let rare_count = |choices: &[CardInstance]| {
+            choices
+                .iter()
+                .filter(|card| {
+                    crate::content::cards::get_card_definition(card.content_id)
+                        .expect("library card definition")
+                        .rarity
+                        == Some(CardRarity::Rare)
+                })
+                .count()
+        };
+        assert_eq!(
+            target_library_card_choices(&mut StsRng::new(42), 0, 1, 20),
+            base_choices,
+            "without Nloth's Gift, Library matches base rarity odds"
+        );
+        let mut expected_rng = StsRng::new(42);
+        let expected_gift = target_library_card_choices_with_chances(
+            &mut expected_rng,
+            0,
+            1,
+            20,
+            reward_rarity_chances_for_run(&gift_run, NORMAL_REWARD_RARITY_CHANCES),
+        );
+        assert_eq!(
+            gift_choices, expected_gift,
+            "with Nloth's Gift, Library uses boosted rarity odds"
+        );
+        assert!(
+            rare_count(&gift_choices) > rare_count(&base_choices),
+            "Nloth's Gift should increase Rare rolls in The Library"
+        );
     }
 
     fn prepare_won_combat_reward_fixture(run: &mut RunState) {

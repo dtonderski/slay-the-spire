@@ -2,7 +2,7 @@ use crate::{
     combat::{MonsterState, PlayerState},
     content::monsters::{
         guardian_on_hp_damage_for_ascension, large_acid_slime_on_hp_damage,
-        mark_awakened_one_half_dead, BYRD_ID, DARKLING_ID, GREMLIN_WARRIOR_ID, SHELLED_PARASITE_ID,
+        mark_awakened_one_half_dead, DARKLING_ID, GREMLIN_WARRIOR_ID, SHELLED_PARASITE_ID,
         TRANSIENT_ID,
     },
     ids::{CardId, MonsterId},
@@ -41,9 +41,7 @@ pub(crate) fn deal_unmodified_damage_to_monster_for_ascension(
     amount: i32,
     ascension: u8,
 ) -> i32 {
-    let hp_damage = deal_unmodified_damage_to_monster_inner(monster, amount, true, ascension);
-    mark_byrd_death_intent(monster);
-    hp_damage
+    deal_unmodified_damage_to_monster_inner(monster, amount, true, ascension)
 }
 
 /// HP_LOSS-style damage (e.g. Charon's Ashes): ignores Block, does not trigger Malleable.
@@ -79,7 +77,6 @@ pub(crate) fn deal_hp_loss_damage_to_monster_for_ascension(
     guardian_on_hp_damage_for_ascension(monster, hp_damage, ascension);
     large_acid_slime_on_hp_damage(monster, hp_damage);
     transient_shifting_on_hp_damage(monster, hp_damage);
-    mark_byrd_death_intent(monster);
     hp_damage
 }
 
@@ -142,9 +139,7 @@ pub(crate) fn deal_unmodified_damage_to_monster_deferred_guardian(
     monster: &mut MonsterState,
     amount: i32,
 ) -> i32 {
-    let hp_damage = deal_unmodified_damage_to_monster_inner(monster, amount, false, 0);
-    mark_byrd_death_intent(monster);
-    hp_damage
+    deal_unmodified_damage_to_monster_inner(monster, amount, false, 0)
 }
 
 fn deal_unmodified_damage_to_monster_inner(
@@ -186,21 +181,6 @@ fn deal_unmodified_damage_to_monster_inner(
     hp_damage
 }
 
-fn mark_byrd_death_intent(monster: &mut MonsterState) {
-    if monster.content_id == BYRD_ID
-        && !monster.alive
-        && monster.powers.flight <= 0
-        && monster.move_history.last() == Some(&1)
-        && monster.move_history.iter().rev().nth(1) == Some(&3)
-        && matches!(
-            monster.intent,
-            crate::MonsterIntent::Attack { .. } | crate::MonsterIntent::AttackMultiple { .. }
-        )
-    {
-        monster.intent = crate::MonsterIntent::Stun;
-    }
-}
-
 pub(crate) fn deal_attack_damage_to_monster(
     monster: &mut MonsterState,
     relics: &[Relic],
@@ -238,7 +218,6 @@ pub(crate) fn deal_attack_damage_to_monster(
             mark_darkling_half_dead(monster);
         }
     }
-    mark_byrd_death_intent(monster);
     let curl_up_block = if monster.alive && hp_damage > 0 && monster.powers.curl_up > 0 {
         let amount = monster.powers.curl_up;
         monster.powers.curl_up = 0;
@@ -478,6 +457,49 @@ mod tests {
         assert_eq!(
             guardian.intent,
             crate::MonsterIntent::GuardianCloseUp { sharp_hide: 4 }
+        );
+    }
+
+    #[test]
+    fn killing_byrd_retains_original_intent_and_move_byte() {
+        let mut byrd = monster_state(&crate::content::monsters::BYRD_A0, MonsterId::new(1));
+        byrd.hp = 1;
+        byrd.powers.flight = 0;
+        byrd.move_history = vec![3, 1];
+        byrd.intent = crate::MonsterIntent::AttackMultiple { damage: 1, hits: 5 };
+        let original_move = target_move_byte_for_monster(&byrd);
+
+        let result = deal_damage_info_to_monster_with_result(
+            &mut byrd,
+            DamageInfo {
+                source: DamageSource::Card(CardId::new(1)),
+                target: MonsterId::new(1),
+                amount: 10,
+            },
+            PlayerPowers::default(),
+            0,
+            &[],
+        );
+
+        assert_eq!(result.hp_damage, 1);
+        assert!(!byrd.alive);
+        assert_eq!(
+            byrd.intent,
+            crate::MonsterIntent::AttackMultiple { damage: 1, hits: 5 },
+            "dead Byrd must keep its original ATTACK intent"
+        );
+        assert_eq!(target_move_byte_for_monster(&byrd), original_move);
+
+        let mut byrd_unmod = monster_state(&crate::content::monsters::BYRD_A0, MonsterId::new(2));
+        byrd_unmod.hp = 1;
+        byrd_unmod.powers.flight = 0;
+        byrd_unmod.move_history = vec![3, 1];
+        byrd_unmod.intent = crate::MonsterIntent::AttackMultiple { damage: 1, hits: 5 };
+        assert_eq!(deal_unmodified_damage_to_monster(&mut byrd_unmod, 10), 1);
+        assert!(!byrd_unmod.alive);
+        assert_eq!(
+            byrd_unmod.intent,
+            crate::MonsterIntent::AttackMultiple { damage: 1, hits: 5 }
         );
     }
 }

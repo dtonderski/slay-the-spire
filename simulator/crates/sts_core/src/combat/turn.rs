@@ -260,15 +260,28 @@ pub(crate) fn end_player_turn_owned(mut next: CombatState) -> SimResult<CombatSt
                     hp <= effective_hp_loss
                 });
         if stone_calendar_would_finish {
+            // AbstractMonster.damage() calls actionManager.cleanCardQueue() when
+            // areMonstersBasicallyDead() is true, canceling every queued in-hand
+            // end-of-turn card (Burn, Decay, Regret, Doubt, Shame; Orb Walker
+            // traces FIDL01359, PTIM00005, QLFH00008, QLFK00079 s890).
+            // Darklings keep room.cannotLose = true through super.damage(), so
+            // Darkling.die() is a no-op there and cleanCardQueue() is bypassed;
+            // clearPostCombatActions() then leaves cardQueue intact so those
+            // queued end-of-turn cards still fire before victory (QLFK00079 s1135).
+            let calendar_bypasses_clean_card_queue = next.monsters.iter().any(|monster| {
+                monster.alive && monster.content_id == crate::content::monsters::DARKLING_ID
+            });
             crate::relic::apply_end_of_player_turn_relics(&mut next)?;
             // StoneCalendar's lethal DamageAllEnemiesAction invokes
             // clearPostCombatActions(), which removes EndTurnAction (canceling
             // Combust/Constricted/The Bomb) while preserving GainBlockAction
-            // (Orichalcum, Metallicize, Plated Armor, Like Water) ahead of
-            // end-turn curses such as Decay (FIDL00344).
+            // (Orichalcum, Metallicize, Plated Armor, Like Water) ahead of any
+            // surviving end-turn card queue (e.g. Darkling bypass).
             crate::relic::apply_orichalcum_end_of_player_turn(&mut next)?;
             crate::combat::turn_powers::apply_pre_card_end_turn_block_powers(&mut next)?;
-            crate::combat::hand::apply_end_of_turn_curses_for_calendar_victory(&mut next)?;
+            if calendar_bypasses_clean_card_queue {
+                crate::combat::hand::apply_end_of_turn_curses_for_calendar_victory(&mut next)?;
+            }
             if finish_combat_if_over(&mut next, started_with_living_monster)? {
                 return Ok(next);
             }
@@ -1858,20 +1871,6 @@ fn execute_generic_monster_intent(
         state.monsters[index].block = 0;
         crate::combat::transition::apply_monster_death_hooks(state, actor_id)?;
     }
-    if let crate::MonsterIntent::AttackAddVoidToDraw { count, .. } = intent {
-        // DamageAction is already on the queue ahead of
-        // MakeTempCardInDrawPileAction. A lethal hit clears that later action.
-        if state.player.hp > 0 {
-            let allocated_card_id_through = state.max_authoritative_card_instance_id();
-            add_cards_to_draw_random_spot(
-                &mut state.piles,
-                crate::content::cards::VOID_ID,
-                count,
-                &mut state.rng.card_random_rng,
-                allocated_card_id_through,
-            )?;
-        }
-    }
     if state.player.hp > 0
         && deferred_upgrade_burns > 0
         && state.monsters[index].content_id == HEXAGHOST_ID
@@ -2705,6 +2704,7 @@ fn apply_monster_pending_effects(
             || burn_to_discard_and_draw > 0
             || dazed_to_discard > 0
             || time_eater_slimed_to_discard > 0
+            || matches!(intent, crate::MonsterIntent::AttackAddVoidToDraw { .. })
         {
             deal_damage_to_player_with_draw_policy(state, damage, HpLossDrawPolicy::DeferDraws)?
         } else {
@@ -2814,6 +2814,19 @@ fn apply_monster_pending_effects(
             &mut state.piles,
             SLIMED_ID,
             time_eater_slimed_to_discard,
+            allocated_card_id_through,
+        )?;
+    }
+    if let crate::MonsterIntent::AttackAddVoidToDraw { count, .. } = intent {
+        // AwakenedOne.takeTurn queues DamageAction then MakeTempCardInDrawPileAction(Void).
+        // Runic Cube draws immediately (addToTop), while Evolve draws are deferred
+        // until after Void is inserted into the draw pile (FIDL00335).
+        let allocated_card_id_through = state.max_authoritative_card_instance_id();
+        add_cards_to_draw_random_spot(
+            &mut state.piles,
+            crate::content::cards::VOID_ID,
+            count,
+            &mut state.rng.card_random_rng,
             allocated_card_id_through,
         )?;
     }
@@ -5739,6 +5752,83 @@ mod tests {
                 .any(|card| card.content_id == VOID_ID),
             "MakeTempCardInDrawPileAction still inserts Void after damage"
         );
+    }
+
+    #[test]
+    fn attack_add_void_to_draw_with_runic_cube_defers_evolve_until_after_void() {
+        // FIDL00335: Runic Cube (addToTop) draws Dazed before Void is inserted;
+        // Evolve (addToBot) is deferred until after Void is inserted into the
+        // remaining draw pile, so Void insertion sees the 6-card pile rather
+        // than the 5-card post-Evolve pile.
+        let mut state = CombatState::initial_fixture();
+        state.player.hp = 40;
+        state.player.block = 0;
+        state.player.authority.relics.push(Relic::RunicCube);
+        state.player.powers.evolve = 1;
+        state.piles.hand.clear();
+        state.piles.draw_pile = (1..=6)
+            .map(|id| CardInstance::new(CardId::new(id), STRIKE_R_ID))
+            .collect();
+        state
+            .piles
+            .draw_pile
+            .push(CardInstance::new(CardId::new(7), DAZED_ID));
+        state.piles.discard_pile.clear();
+        let mut monster = monster_state_for_ascension(
+            &crate::content::monsters::AWAKENED_ONE_A0,
+            MonsterId::new(1),
+            0,
+        );
+        monster.intent = MonsterIntent::AttackAddVoidToDraw {
+            damage: 5,
+            count: 1,
+        };
+        state.monsters = vec![monster];
+
+        // Compute the exact index where add_cards_to_draw_random_spot inserts
+        // Void for a 6-card pile (deferred Evolve) vs a 5-card pile (early Evolve).
+        let mut seed_for_test = None;
+        for seed in 1_i64..1000 {
+            let mut rng = crate::rng::StsRng::new(seed);
+            let deferred_idx = rng.random_int(5) as usize;
+            let mut rng2 = crate::rng::StsRng::new(seed);
+            let early_idx = rng2.random_int(4) as usize;
+            if deferred_idx != early_idx {
+                seed_for_test = Some((seed, deferred_idx, early_idx));
+                break;
+            }
+        }
+        let (seed, deferred_index, early_index) =
+            seed_for_test.expect("found seed distinguishing random_int(5) vs random_int(4)");
+        assert_ne!(deferred_index, early_index);
+        state.rng.card_random_rng = crate::rng::StsRng::new(seed);
+
+        let mut expected_draw_after_cube: Vec<_> = (1..=6).map(CardId::new).collect();
+        let void_id = CardId::new(state.max_authoritative_card_instance_id() + 1);
+        expected_draw_after_cube.insert(deferred_index, void_id);
+        let expected_evolve_drawn_id = *expected_draw_after_cube.last().expect("top card");
+
+        let next = end_player_turn(&state).expect("AttackAddVoidToDraw end turn");
+
+        assert_eq!(next.player.hp, 35);
+        assert_eq!(next.piles.hand[0].content_id, DAZED_ID);
+        assert_eq!(
+            next.piles.hand[1].id, expected_evolve_drawn_id,
+            "Evolve must draw from the draw pile after Void was inserted"
+        );
+        // The drawn hand order matches Void being inserted into the 6-card
+        // pile (deferred Evolve) rather than the 5-card post-Evolve pile.
+        let mut expected_order: Vec<_> = expected_draw_after_cube.into_iter().rev().collect();
+        expected_order.insert(0, CardId::new(7));
+        let actual_order: Vec<_> = next.piles.hand.iter().map(|card| card.id).collect();
+        assert_eq!(actual_order, expected_order[..actual_order.len()]);
+        assert_eq!(next.piles.draw_pile.len() + next.piles.hand.len(), 8);
+        assert!(next
+            .piles
+            .hand
+            .iter()
+            .chain(next.piles.draw_pile.iter())
+            .any(|card| card.content_id == VOID_ID));
     }
 
     #[test]
@@ -8811,8 +8901,10 @@ mod tests {
 
     #[test]
     fn stone_calendar_lethal_applies_metallicize_block_before_decay() {
-        // FIDL00344: Stone Calendar lethal keeps Metallicize's GainBlockAction
-        // across clearPostCombatActions(), blocking Decay's 2 end-turn damage.
+        // When room.cannotLose bypasses AbstractMonster.damage()'s
+        // cleanCardQueue() (Darklings), Stone Calendar lethal still keeps
+        // Metallicize's GainBlockAction across clearPostCombatActions(),
+        // blocking Decay's 2 end-turn damage.
         let mut state = CombatState::initial_fixture();
         state.player.authority.hp = 50;
         state.player.authority.max_hp = 80;
@@ -8820,6 +8912,7 @@ mod tests {
         state.relic_counters.player_turns_started = crate::relic::STONE_CALENDAR_TURN;
         state.player.block = 0;
         state.player.powers.metallicize = 3;
+        state.monsters[0].content_id = crate::content::monsters::DARKLING_ID;
         state.monsters[0].hp = 20;
         state.monsters[0].max_hp = 50;
         state.piles.hand = vec![CardInstance::new(CardId::new(1), DECAY_ID)];
@@ -8829,6 +8922,53 @@ mod tests {
         assert_eq!(
             next.player.hp, 50,
             "Metallicize 3 block must absorb Decay's 2 damage"
+        );
+    }
+
+    #[test]
+    fn stone_calendar_lethal_against_normal_monster_cancels_burn_and_decay() {
+        let mut state = CombatState::initial_fixture();
+        state.player.authority.hp = 50;
+        state.player.authority.max_hp = 80;
+        state.player.authority.relics = vec![Relic::StoneCalendar];
+        state.relic_counters.player_turns_started = crate::relic::STONE_CALENDAR_TURN;
+        state.player.block = 0;
+        state.monsters[0].hp = 20;
+        state.monsters[0].max_hp = 50;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), BURN_ID),
+            CardInstance::new(CardId::new(2), DECAY_ID),
+        ];
+
+        let next = end_player_turn(&state).expect("end turn wins via Stone Calendar");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert_eq!(
+            next.player.hp, 50,
+            "cleanCardQueue() cancels queued Burn and Decay on non-cannotLose lethal"
+        );
+    }
+
+    #[test]
+    fn stone_calendar_lethal_against_darkling_resolves_burn_before_victory() {
+        // QLFK00079 s1135: Darkling keeps room.cannotLose = true through
+        // super.damage(), bypassing cleanCardQueue(), so Burn hits (-2) before
+        // Burning Blood (+6).
+        let mut state = CombatState::initial_fixture();
+        state.player.authority.hp = 50;
+        state.player.authority.max_hp = 80;
+        state.player.authority.relics = vec![Relic::StoneCalendar, Relic::BurningBlood];
+        state.relic_counters.player_turns_started = crate::relic::STONE_CALENDAR_TURN;
+        state.player.block = 0;
+        state.monsters[0].content_id = crate::content::monsters::DARKLING_ID;
+        state.monsters[0].hp = 20;
+        state.monsters[0].max_hp = 50;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), BURN_ID)];
+
+        let next = end_player_turn(&state).expect("end turn wins via Stone Calendar");
+        assert_eq!(next.phase, CombatPhase::Won);
+        assert_eq!(
+            next.player.hp, 54,
+            "50 - 2 (Burn) + 6 (Burning Blood) = 54 when Darkling bypasses cleanCardQueue()"
         );
     }
 

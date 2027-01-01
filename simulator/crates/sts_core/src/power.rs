@@ -359,6 +359,20 @@ pub fn reduce_player_dexterity(powers: &mut PlayerPowers, amount: i32) -> SimRes
     })
 }
 
+pub fn apply_player_focus(powers: &mut PlayerPowers, amount: i32) -> SimResult<bool> {
+    let had_focus = powers.focus != 0;
+    let next = powers
+        .focus
+        .checked_add(amount)
+        .ok_or(SimError::InvalidState("player Focus overflows i32"))?;
+    powers.focus = if had_focus {
+        next.clamp(-999, 999)
+    } else {
+        next
+    };
+    Ok(true)
+}
+
 pub fn reduce_player_focus(powers: &mut PlayerPowers, amount: i32) -> SimResult<bool> {
     apply_player_debuff(powers, amount, |powers, amount| {
         let had_focus = powers.focus != 0;

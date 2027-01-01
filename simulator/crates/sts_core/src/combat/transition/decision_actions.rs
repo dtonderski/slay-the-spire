@@ -281,6 +281,10 @@ pub(super) fn await_draw_select(
     source_card_id: CardId,
     purpose: DrawSelectPurpose,
 ) -> SimResult<Vec<crate::action::InternalAction>> {
+    // Capture and consume any force-exhaust (Havoc / Distilled Chaos) flag so
+    // forced Secret Weapon+ / Scry cards exhaust on confirm (FIDL01489).
+    let source_card_force_exhaust = state.play_top_force_exhaust_active;
+    state.play_top_force_exhaust_active = false;
     // STS removes Secret Technique/Weapon from hand (cardInUse) before the
     // filtered grid opens. Keeping the source in hand makes a full 10-card hand
     // overflow the retrieved skill into discard (FIDL00413).
@@ -307,7 +311,7 @@ pub(super) fn await_draw_select(
             return Ok(vec![
                 crate::action::InternalAction::SettleStagedSourceCard {
                     card_id: source_card_id,
-                    force_exhaust: false,
+                    force_exhaust: source_card_force_exhaust,
                 },
             ]);
         }
@@ -387,6 +391,7 @@ pub(super) fn await_draw_select(
             selected_draw_index: None,
             selected_draw_indices: Vec::new(),
             pending_actions: Default::default(),
+            source_card_force_exhaust,
         },
     });
     Ok(Vec::new())

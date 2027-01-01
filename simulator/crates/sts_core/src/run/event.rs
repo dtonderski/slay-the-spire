@@ -53,7 +53,7 @@ use crate::{
         reward::{
             reward_card_choice_count, roll_event_relic_reward, roll_relic_reward,
             target_colorless_event_card_reward_choices_with_count, target_elite_relic_tier,
-            target_library_card_choices, target_uniform_random_potion,
+            target_uniform_random_potion,
         },
         state::{validate_run_card_content, RunRngStream},
     },
@@ -187,7 +187,8 @@ pub fn golden_idol_max_hp_loss(max_hp: i32, ascension: u8) -> i32 {
 fn open_the_library_read_grid(run: &mut RunState) -> SimResult<()> {
     let next_card_id = run.reserve_card_instance_ids(THE_LIBRARY_READ_CARD_COUNT)?;
     let mut card_rng = run.rng_for_stream(RunRngStream::CardReward);
-    let choices = target_library_card_choices(
+    let choices = crate::run::reward::target_library_card_choices_for_run(
+        run,
         &mut card_rng,
         run.card_rarity_factor,
         next_card_id,

@@ -181,6 +181,10 @@ pub const SETUP_ANY_COLOR_ID: ContentId = ContentId::new(78_791_861);
 pub const DASH_ANY_COLOR_ID: ContentId = ContentId::new(2_091_498);
 /// Prismatic/Watcher Rushdown (`Adaptation`) — id matches `shop_card_content_id("RUSHDOWN")`.
 pub const RUSHDOWN_ANY_COLOR_ID: ContentId = ContentId::new(2_333_916_988_114);
+/// Prismatic/Defect Consume — id matches `shop_card_content_id("CONSUME")`.
+pub const CONSUME_ANY_COLOR_ID: ContentId = ContentId::new(61_799_041_588);
+/// Prismatic/Defect Ball Lightning — id matches `shop_card_content_id("BALL_LIGHTNING")`.
+pub const BALL_LIGHTNING_ANY_COLOR_ID: ContentId = ContentId::new(4_545_084_595_105_180_354);
 /// Curse granted by [crate::relic::Relic::Necronomicon] on equip. Unpurgeable.
 pub const NECRONOMICURSE_ID: ContentId = ContentId::new(74);
 pub const ETHEREAL_STRIKE_ID: ContentId = ContentId::new(8);
@@ -5325,6 +5329,8 @@ pub fn is_synthetic_any_color_content_id(id: ContentId) -> bool {
             | SETUP_ANY_COLOR_ID
             | DASH_ANY_COLOR_ID
             | RUSHDOWN_ANY_COLOR_ID
+            | CONSUME_ANY_COLOR_ID
+            | BALL_LIGHTNING_ANY_COLOR_ID
     ) || (get_card_definition(id).is_none()
         && crate::run::reward::any_color_reward_card_key(id).is_some())
 }
@@ -6841,6 +6847,40 @@ pub static RUSHDOWN_ANY_COLOR: CardDefinition = CardDefinition {
     keywords: CARD_KEYWORDS_NONE,
 };
 
+pub static CONSUME_ANY_COLOR: CardDefinition = CardDefinition {
+    id: CONSUME_ANY_COLOR_ID,
+    key: "CONSUME",
+    name: "Consume",
+    cost: 2,
+    card_type: CardType::Skill,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
+
+pub static BALL_LIGHTNING_ANY_COLOR: CardDefinition = CardDefinition {
+    id: BALL_LIGHTNING_ANY_COLOR_ID,
+    key: "BALL_LIGHTNING",
+    name: "Ball Lightning",
+    cost: 1,
+    card_type: CardType::Attack,
+    rarity: Some(CardRarity::Common),
+    upgrade: None,
+    target: TargetRequirement::Enemy,
+    values: CardValues {
+        damage: Some(7),
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
+
 pub static FOLLOW_UP_ANY_COLOR: CardDefinition = CardDefinition {
     id: FOLLOW_UP_ANY_COLOR_ID,
     key: "FOLLOW_UP",
@@ -7000,6 +7040,8 @@ pub static EXTRA_PUBLIC_CARD_DEFINITIONS: &[CardDefinition] = &[
     SETUP_ANY_COLOR,
     DASH_ANY_COLOR,
     RUSHDOWN_ANY_COLOR,
+    CONSUME_ANY_COLOR,
+    BALL_LIGHTNING_ANY_COLOR,
 ];
 
 pub fn public_card_definitions() -> impl Iterator<Item = &'static CardDefinition> {

@@ -408,6 +408,10 @@ pub struct DrawSelectState {
     /// them until CONFIRM rather than mutating the visible draw pile early.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub pending_actions: VecDeque<InternalAction>,
+    /// True when the draw-select card (e.g. Secret Weapon+) was force-played
+    /// with `exhaustOnUseOnce` (Havoc / Distilled Chaos).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub source_card_force_exhaust: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -456,6 +456,39 @@ pub(super) fn recurse_rightmost_orb(state: &mut CombatState) -> SimResult<Vec<In
     Ok(Vec::new())
 }
 
+pub(super) fn apply_player_focus(
+    state: &mut CombatState,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    crate::power::apply_player_focus(&mut state.player.powers, amount)?;
+    Ok(Vec::new())
+}
+
+pub(super) fn decrease_max_orbs(
+    state: &mut CombatState,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    if amount <= 0 {
+        return Err(SimError::InvalidState(
+            "max orb slot decrease must be positive",
+        ));
+    }
+    // AbstractPlayer.decreaseMaxOrbSlots(1): if maxOrbs <= 0 return;
+    // decrement maxOrbs floored at 0; vanilla stores EmptyOrbSlots in orbs,
+    // while sts_core stores only occupied orbs, so pop only when occupied
+    // count exceeds the new max_orbs.
+    for _ in 0..amount {
+        if state.max_orbs <= 0 {
+            break;
+        }
+        state.max_orbs -= 1;
+        while state.orbs.len() > state.max_orbs as usize {
+            state.orbs.pop();
+        }
+    }
+    Ok(Vec::new())
+}
+
 pub(super) fn increase_max_orbs(
     state: &mut CombatState,
     amount: i32,

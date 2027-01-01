@@ -138,7 +138,7 @@ fn play_card_queue_with_energy_on_use(
             definition,
         ),
         SLIMED_ID => slimed_queue(card_id),
-        SKIM_ANY_COLOR_ID => skim_queue(card_id, definition),
+        SKIM_ANY_COLOR_ID => skim_queue(card_id, *card, definition),
         DISTRACTION_ANY_COLOR_ID => distraction_queue(state, card_id, definition),
         ANGER_ID | ANGER_PLUS_ID => anger_queue(
             *card,
@@ -323,6 +323,15 @@ fn play_card_queue_with_energy_on_use(
             target.expect("validated Cold Snap has a target"),
             definition,
         ),
+        id if id == crate::content::cards::BALL_LIGHTNING_ANY_COLOR_ID => ball_lightning_queue(
+            state,
+            card_id,
+            target.expect("validated Ball Lightning has a target"),
+            definition,
+        ),
+        id if id == crate::content::cards::CONSUME_ANY_COLOR_ID => {
+            consume_queue(card_id, *card, definition)
+        }
         PIERCING_WAIL_ANY_COLOR_ID => piercing_wail_queue(state, card_id, definition),
         id if id == crate::content::cards::CALTROPS_ANY_COLOR_ID => {
             caltrops_queue(state, card_id, definition)
@@ -1614,8 +1623,10 @@ fn synthetic_any_color_upgrade_damage(definition: &CardDefinition, upgrades: u8)
     } else if definition.id == crate::content::cards::BANE_ANY_COLOR_ID {
         // Bane.upgradeDamage(3)
         3
-    } else if definition.id == crate::content::cards::COLD_SNAP_ANY_COLOR_ID {
-        // ColdSnap.upgradeDamage(3)
+    } else if definition.id == crate::content::cards::COLD_SNAP_ANY_COLOR_ID
+        || definition.id == crate::content::cards::BALL_LIGHTNING_ANY_COLOR_ID
+    {
+        // ColdSnap / BallLightning.upgradeDamage(3)
         3
     } else {
         0
@@ -4730,6 +4741,42 @@ fn cold_snap_queue(
     Ok(queue)
 }
 
+fn ball_lightning_queue(
+    state: &CombatState,
+    card_id: CardId,
+    target: MonsterId,
+    definition: &CardDefinition,
+) -> SimResult<VecDeque<InternalAction>> {
+    let mut queue = generic_attack_queue(state, card_id, target, definition)?;
+    // BallLightning.use: DamageAction then ChannelAction(Lightning).
+    let insert_at = queue
+        .iter()
+        .position(|action| matches!(action, InternalAction::MoveCard { .. }))
+        .unwrap_or(queue.len());
+    queue.insert(insert_at, InternalAction::ChannelLightning);
+    Ok(queue)
+}
+
+fn consume_queue(
+    card_id: CardId,
+    card: CardInstance,
+    definition: &CardDefinition,
+) -> SimResult<VecDeque<InternalAction>> {
+    // Consume.use: ApplyPowerAction(Focus, 2 + upgraded), DecreaseMaxOrbAction(1).
+    let focus = 2 + i32::from(card.upgrades > 0);
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::ApplyPlayerFocus { amount: focus },
+        InternalAction::DecreaseMaxOrbs { amount: 1 },
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: card_move_destination(definition),
+        },
+    ]))
+}
+
 fn coolheaded_queue(
     state: &CombatState,
     card_id: CardId,
@@ -4977,13 +5024,16 @@ fn other_hand_cards(state: &CombatState, exclude_id: CardId) -> Vec<CardId> {
         .collect()
 }
 
-fn skim_queue(card_id: CardId, definition: &CardDefinition) -> SimResult<VecDeque<InternalAction>> {
+fn skim_queue(
+    card_id: CardId,
+    card: CardInstance,
+    definition: &CardDefinition,
+) -> SimResult<VecDeque<InternalAction>> {
+    let count = 3 + usize::from(card.upgrades > 0);
     Ok(VecDeque::from([
         InternalAction::PlayCard { card_id },
-        InternalAction::SpendEnergy {
-            amount: i32::from(definition.cost),
-        },
-        InternalAction::DrawCards { count: 3 },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::DrawCards { count },
         InternalAction::MoveCard {
             card_id,
             from: CardPile::Hand,

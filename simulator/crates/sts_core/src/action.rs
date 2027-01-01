@@ -531,6 +531,12 @@ pub enum InternalAction {
     IncreaseMaxOrbs {
         amount: i32,
     },
+    ApplyPlayerFocus {
+        amount: i32,
+    },
+    DecreaseMaxOrbs {
+        amount: i32,
+    },
     /// Recursion / RedoAction: evoke the rightmost orb and channel it again.
     RecurseRightmostOrb,
     /// StormPower.onUseCard addToBot ChannelAction(Lightning).

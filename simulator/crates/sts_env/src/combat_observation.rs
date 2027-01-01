@@ -1967,6 +1967,7 @@ mod tests {
                 selected_draw_index: None,
                 selected_draw_indices: Vec::new(),
                 pending_actions: Default::default(),
+                source_card_force_exhaust: false,
             },
         });
         let mut right = left.clone();
@@ -2006,6 +2007,7 @@ mod tests {
                 selected_draw_index: Some(0),
                 selected_draw_indices: Vec::new(),
                 pending_actions: Default::default(),
+                source_card_force_exhaust: false,
             },
         });
 
