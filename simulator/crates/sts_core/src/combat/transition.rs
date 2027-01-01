@@ -4398,9 +4398,12 @@ fn random_madness_remaining_index(
 
 fn madness_card_cost_for_turn(state: &CombatState, card: &CardInstance) -> SimResult<i32> {
     let cost = effective_card_cost(card)?;
-    // Corruption sets non-negative Skill costForTurn to 0 without changing
-    // printed cost (A20H300071 s1303: Madness skips Ghostly Armor when
-    // positive-cost Attacks remain in hand).
+    // CorruptionPower.onCardDraw and ShowCardAndAddToHandEffect call
+    // setCostForTurn(-9) on non-negative Skills (leaving printed cost
+    // unchanged), while ApplyPowerAction.<init> uses modifyCostForCombat(-9)
+    // on existing Skills across all four piles.
+    // (A20H300071 s1303: Madness skips Ghostly Armor when positive-cost
+    // Attacks remain in hand.)
     if cost > 0
         && state.player.powers.corruption > 0
         && get_card_definition(card.content_id)
@@ -22657,13 +22660,18 @@ mod tests {
             "seed sweep must exercise initial roll on Ghostly Armor"
         );
 
-        // Fallback when only Skills remain: printed cost > 0 still allows Madness.
+        // Fallback when only Skills with setCostForTurn(-9) remain (e.g. a
+        // newly generated Skill under Corruption): printed cost > 0 still
+        // allows Madness.
         let mut fallback = CombatState::cultist_fixture();
         fallback.player.energy = 0;
         fallback.player.powers.corruption = 1;
+        let mut generated_skill = CardInstance::new(CardId::new(2), GHOSTLY_ARMOR_ID);
+        generated_skill.temp_cost = Some(0);
+        generated_skill.temp_cost_turn_only = true;
         fallback.piles.hand = vec![
             CardInstance::new(CardId::new(1), MADNESS_ID),
-            CardInstance::new(CardId::new(2), GHOSTLY_ARMOR_ID),
+            generated_skill,
         ];
         let after_fallback = apply_combat_action(
             &fallback,
@@ -22675,5 +22683,128 @@ mod tests {
         .expect("play Madness fallback with only Skill under Corruption");
         assert_eq!(after_fallback.piles.hand[0].temp_cost, Some(0));
         assert!(!after_fallback.piles.hand[0].temp_cost_turn_only);
+    }
+
+    #[test]
+    fn playing_corruption_zeros_combat_cost_of_skills_in_all_piles_and_madness_is_noop() {
+        use crate::content::cards::{
+            CORRUPTION_ID, GHOSTLY_ARMOR_ID, INFLAME_ID, MADNESS_ID, TRANSMUTATION_ID,
+        };
+
+        let mut state = CombatState::cultist_fixture();
+        state.player.energy = 3;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), CORRUPTION_ID),
+            CardInstance::new(CardId::new(2), GHOSTLY_ARMOR_ID),
+            CardInstance::new(CardId::new(3), TRANSMUTATION_ID),
+            CardInstance::new(CardId::new(4), MADNESS_ID),
+            CardInstance::new(CardId::new(5), STRIKE_R_ID),
+            CardInstance::new(CardId::new(6), INFLAME_ID),
+        ];
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(7), DEFEND_R_ID),
+            CardInstance::new(CardId::new(8), STRIKE_R_ID),
+        ];
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(9), DEFEND_R_ID),
+            CardInstance::new(CardId::new(10), TRANSMUTATION_ID),
+        ];
+        state.piles.exhaust_pile = vec![CardInstance::new(CardId::new(11), GHOSTLY_ARMOR_ID)];
+
+        let mut after_corruption = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("play Corruption");
+
+        // All non-negative Skills across all four piles have permanent combat cost 0.
+        for id in [2u64, 7, 9, 11] {
+            let card = after_corruption
+                .piles
+                .hand
+                .iter()
+                .chain(after_corruption.piles.draw_pile.iter())
+                .chain(after_corruption.piles.discard_pile.iter())
+                .chain(after_corruption.piles.exhaust_pile.iter())
+                .find(|c| c.id == CardId::new(id))
+                .expect("Skill remains in piles");
+            assert_eq!(card.temp_cost, Some(0), "Skill {id} combat cost must be 0");
+            assert!(!card.temp_cost_turn_only);
+        }
+        // Attacks, Powers, and X-cost Skills (-1) remain unchanged.
+        for id in [3u64, 5, 6, 8, 10] {
+            let card = after_corruption
+                .piles
+                .hand
+                .iter()
+                .chain(after_corruption.piles.draw_pile.iter())
+                .chain(after_corruption.piles.discard_pile.iter())
+                .chain(after_corruption.piles.exhaust_pile.iter())
+                .find(|c| c.id == CardId::new(id))
+                .expect("non-zeroed card remains in piles");
+            assert_eq!(card.temp_cost, None, "card {id} cost must be unchanged");
+        }
+
+        // Remove Strike_R and Inflame so only pre-Corruption zeroed Skill + X-cost Skill remain.
+        after_corruption
+            .piles
+            .hand
+            .retain(|c| c.id != CardId::new(5) && c.id != CardId::new(6));
+        let rng_before = after_corruption.rng.card_random_rng.counter();
+
+        let after_madness = apply_combat_action(
+            &after_corruption,
+            CombatAction::PlayCard {
+                card_id: CardId::new(4),
+                target: None,
+            },
+        )
+        .expect("play Madness with only pre-Corruption Skills");
+
+        assert_eq!(
+            after_madness.rng.card_random_rng.counter(),
+            rng_before,
+            "Madness must be a no-op without rolling cardRandomRng"
+        );
+        let x_skill = after_madness
+            .piles
+            .hand
+            .iter()
+            .find(|c| c.id == CardId::new(3))
+            .expect("X-cost Skill stays in hand");
+        assert_eq!(x_skill.temp_cost, None);
+
+        // Repeat Corruption play must NOT re-run modifyCostForCombat(-9) on a
+        // post-Corruption generated Skill that only had setCostForTurn(-9).
+        let mut repeat = after_corruption;
+        repeat.player.energy = 3;
+        let mut post_skill = CardInstance::new(CardId::new(12), GHOSTLY_ARMOR_ID);
+        post_skill.temp_cost = Some(0);
+        post_skill.temp_cost_turn_only = true;
+        repeat.piles.hand.push(post_skill);
+        repeat
+            .piles
+            .hand
+            .push(CardInstance::new(CardId::new(13), CORRUPTION_ID));
+        let after_repeat = apply_combat_action(
+            &repeat,
+            CombatAction::PlayCard {
+                card_id: CardId::new(13),
+                target: None,
+            },
+        )
+        .expect("play second Corruption");
+        let kept = after_repeat
+            .piles
+            .hand
+            .iter()
+            .find(|c| c.id == CardId::new(12))
+            .expect("post-Corruption Skill remains in hand");
+        assert_eq!(kept.temp_cost, Some(0));
+        assert!(kept.temp_cost_turn_only);
+        assert_eq!(kept.combat_cost_under_turn_override, None);
     }
 }

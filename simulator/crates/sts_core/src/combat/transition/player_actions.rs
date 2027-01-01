@@ -290,7 +290,23 @@ pub(super) fn gain_corruption(
     state: &mut CombatState,
     amount: i32,
 ) -> SimResult<Vec<InternalAction>> {
+    let first_application = state.player.powers.corruption <= 0;
     state.player.powers.corruption = state.player.powers.corruption.max(amount);
+    // Corruption.use() skips constructing ApplyPowerAction if Corruption is
+    // already present. Only the first application runs ApplyPowerAction.<init>'s
+    // modifyCostForCombat(-9) across hand, drawPile, discardPile, and exhaustPile.
+    if first_application {
+        for card in state
+            .piles
+            .hand
+            .iter_mut()
+            .chain(state.piles.draw_pile.iter_mut())
+            .chain(state.piles.discard_pile.iter_mut())
+            .chain(state.piles.exhaust_pile.iter_mut())
+        {
+            crate::combat::cost::apply_corruption_combat_cost_to_card(card);
+        }
+    }
     Ok(Vec::new())
 }
 

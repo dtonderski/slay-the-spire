@@ -120,6 +120,21 @@ pub(crate) fn reset_turn_only_card_cost(card: &mut CardInstance) {
     }
 }
 
+/// Mirrors `ApplyPowerAction.<init>` calling `modifyCostForCombat(-9)` on
+/// Skills across hand/draw/discard/exhaust when `Corruption` is applied.
+/// Leaves X-cost (`-1`) and unplayable (`-2`) sentinels untouched.
+pub(crate) fn apply_corruption_combat_cost_to_card(card: &mut CardInstance) {
+    let Some(definition) = get_card_definition(card.content_id) else {
+        return;
+    };
+    if definition.card_type != CardType::Skill || definition.cost < 0 {
+        return;
+    }
+    card.temp_cost = Some(0);
+    card.combat_cost_under_turn_override = None;
+    card.temp_cost_turn_only = false;
+}
+
 pub(crate) fn set_randomized_combat_cost_if_changed(
     card: &mut CardInstance,
     cost: u8,
