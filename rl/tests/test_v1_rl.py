@@ -1913,6 +1913,141 @@ class TestV1Correctness(unittest.TestCase):
             self.assertIn("train/combat/final_kl", train_rows[0])
             self.assertIn("train/macro/final_kl", train_rows[0])
 
+    def test_combat_scorers_diagnostics_and_periodic_checkpoints(self) -> None:
+        """Verify dot, scaled_dot (1/sqrt(d)), qk_norm (non-affine LN + 1/sqrt(d)), diagnostics, and checkpoints."""
+        import json
+        import math
+        import tempfile
+        from pathlib import Path
+        import train as train_mod
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        w = 32
+        torch.manual_seed(123)
+        ca_dot = CombatActor(width=w, layers=1, heads=4, scorer="dot").to(device)
+        ca_scaled = CombatActor(width=w, layers=1, heads=4, scorer="scaled_dot").to(device)
+        ca_qkn = CombatActor(width=w, layers=1, heads=4, scorer="qk_norm").to(device)
+        ma = MacroActor(width=w, layers=1, heads=4).to(device)
+
+        # dot & scaled_dot zero-init policy_query; qk_norm uses standard non-zero init
+        self.assertEqual(float(ca_dot.policy_query.weight.abs().max().item()), 0.0)
+        self.assertEqual(float(ca_scaled.policy_query.weight.abs().max().item()), 0.0)
+        self.assertGreater(float(ca_qkn.policy_query.weight.abs().max().item()), 0.0)
+
+        # Give dot and scaled_dot identical non-zero weights and verify exact 1/sqrt(w) ratio
+        ca_dot.load_state_dict(ca_qkn.state_dict(), strict=True)
+        ca_scaled.load_state_dict(ca_qkn.state_dict(), strict=True)
+        with RustRolloutCollector(num_threads=1) as pool:
+            batch = pool.collect(["401", "402"], [31, 32], ca_qkn, ma, device=device, objective="act1", record_steps=True)
+        cb = batch.combat_chunks[0].to_device(device)
+
+        ca_dot.eval()
+        ca_scaled.eval()
+        ca_qkn.eval()
+        with torch.no_grad():
+            z_dot, v_dot = ca_dot.logits(cb)
+            z_sc, v_sc = ca_scaled.logits(cb)
+            z_qk, v_qk = ca_qkn.logits(cb)
+        self.assertTrue(torch.equal(v_dot, v_sc) and torch.equal(v_dot, v_qk))
+        self.assertTrue(torch.allclose(z_sc[v_sc], z_dot[v_dot] / math.sqrt(w), atol=1e-5, rtol=1e-5))
+
+        # qk_norm logits strictly bounded in [-sqrt(w), +sqrt(w)] and invariant to positive scaling of policy_query
+        bound = math.sqrt(w) + 1e-4
+        self.assertLessEqual(float(z_qk[v_qk].abs().max().item()), bound)
+        ca_qkn_big = CombatActor(width=w, layers=1, heads=4, scorer="qk_norm").to(device)
+        ca_qkn_big.load_state_dict(ca_qkn.state_dict(), strict=True)
+        with torch.no_grad():
+            ca_qkn_big.policy_query.weight.mul_(10.0)
+            ca_qkn_big.policy_query.bias.mul_(10.0)
+            z_qk_big, _ = ca_qkn_big.logits(cb)
+        self.assertTrue(torch.allclose(z_qk[v_qk], z_qk_big[v_qk], atol=1e-4, rtol=1e-4))
+
+        # Verify smooth finite step-0 gradients and PPO step with FP16 on CUDA for qk_norm
+        ca_qkn.train()
+        cc = CombatCritic(width=w, layers=1, heads=4).to(device)
+        mc = MacroCritic(width=w, layers=1, heads=4).to(device)
+        if device.type == "cuda":
+            ca_qkn.backbone.compile_encoder()
+            cc.backbone.compile_encoder()
+            ma.backbone.compile_encoder()
+            mc.backbone.compile_encoder()
+        opts = [torch.optim.Adam(m.parameters(), lr=1e-4) for m in (ca_qkn, cc, ma, mc)]
+        m = ppo_update(
+            batch,
+            ca_qkn,
+            cc,
+            ma,
+            mc,
+            opts[0],
+            opts[1],
+            opts[2],
+            opts[3],
+            PPOConfig(epochs=2, critic_epochs=1, minibatch_size=64, precision="fp16" if device.type == "cuda" else "fp32"),
+            np.random.default_rng(7),
+            device,
+        )
+        for key in (
+            "combat/query_norm_mean",
+            "combat/action_vec_norm_mean",
+            "combat/logit_std",
+            "combat/logit_max_abs",
+            "combat/logit_spread_mean",
+        ):
+            self.assertIn(key, m)
+            self.assertTrue(math.isfinite(m[key]))
+        self.assertLessEqual(m["combat/logit_max_abs"], bound)
+
+        # End-to-end --combat-scorer qk_norm --checkpoint-every 1
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            seeds_path = tmp_path / "val.json"
+            seeds_path.write_text(json.dumps(["403", "404"]))
+            train_mod.main(
+                [
+                    "--run-id",
+                    "e2e-qknorm",
+                    "--validation-seeds",
+                    str(seeds_path),
+                    "--output-root",
+                    str(tmp_path),
+                    "--device",
+                    "cpu",
+                    "--batch-size",
+                    "4",
+                    "--minibatch-size",
+                    "32",
+                    "--accepted-updates",
+                    "1",
+                    "--eval-every",
+                    "1",
+                    "--checkpoint-every",
+                    "1",
+                    "--combat-scorer",
+                    "qk_norm",
+                    "--width",
+                    "16",
+                    "--layers",
+                    "1",
+                    "--ppo-epochs",
+                    "1",
+                    "--critic-epochs",
+                    "1",
+                    "--collect-workers",
+                    "1",
+                    "--wandb-mode",
+                    "disabled",
+                ]
+            )
+            run_dir = tmp_path / "e2e-qknorm"
+            self.assertTrue((run_dir / "ckpt_upd_0001.pt").exists())
+            cfg_out = json.loads((run_dir / "config.json").read_text())
+            self.assertEqual(cfg_out["combat_scorer"], "qk_norm")
+            rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines() if line.strip()]
+            tr_rows = [r for r in rows if r["kind"] == "train"]
+            self.assertIn("train/combat/query_norm_mean", tr_rows[0])
+            self.assertIn("train/combat/action_vec_norm_mean", tr_rows[0])
+            self.assertIn("train/combat/logit_std", tr_rows[0])
+
 
 if __name__ == "__main__":
     unittest.main()

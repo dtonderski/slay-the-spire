@@ -1,6 +1,7 @@
 """Four independent networks: CombatActor, CombatCritic, MacroActor, MacroCritic."""
 
 import math
+from typing import Literal
 
 import numpy as np
 import torch
@@ -66,6 +67,9 @@ def count_unique_params(*modules: nn.Module) -> int:
     return sum(p.numel() for p in unique_parameters(*modules))
 
 
+CombatScorer = Literal["dot", "scaled_dot", "qk_norm"]
+
+
 class CombatActor(nn.Module):
     """Independent (or optionally shared-backbone) combat policy network."""
 
@@ -75,11 +79,16 @@ class CombatActor(nn.Module):
         layers: int = 2,
         heads: int = 4,
         *,
+        scorer: CombatScorer = "dot",
         backbone: CombatTransformer | None = None,
         shared_encoder: nn.TransformerEncoder | None = None,
         shared_norm: nn.LayerNorm | None = None,
     ) -> None:
         super().__init__()
+        if scorer not in ("dot", "scaled_dot", "qk_norm"):
+            raise ValueError(f"Unsupported combat scorer: {scorer}")
+        self.scorer: CombatScorer = scorer
+        self._score_scale: float = 1.0 if scorer == "dot" else (1.0 / math.sqrt(width))
         self.backbone = (
             CombatTransformer(
                 width=width,
@@ -93,13 +102,27 @@ class CombatActor(nn.Module):
         )
         self.policy_query = nn.Linear(width, width)
         self.action_encoder = CombatActionEncoder(width=width)
-        nn.init.zeros_(self.policy_query.weight)
-        nn.init.zeros_(self.policy_query.bias)
+        if scorer != "qk_norm":
+            nn.init.zeros_(self.policy_query.weight)
+            nn.init.zeros_(self.policy_query.bias)
 
-    def logits(self, batch: CombatBatch[Tensor], *, check_finite: bool = True) -> tuple[Tensor, Tensor]:
+    def _raw_scores(self, batch: CombatBatch[Tensor]) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         state, features = self.backbone(batch)
         action_vecs, valid = self.action_encoder(batch, features)
-        raw = torch.bmm(action_vecs, self.policy_query(state).unsqueeze(-1)).squeeze(-1)
+        q_raw = self.policy_query(state)
+        if self.scorer == "qk_norm":
+            w = q_raw.shape[-1]
+            q_s = F.layer_norm(q_raw, (w,))
+            a_s = F.layer_norm(action_vecs, (w,))
+            raw = torch.bmm(a_s, q_s.unsqueeze(-1)).squeeze(-1) * self._score_scale
+        elif self.scorer == "scaled_dot":
+            raw = torch.bmm(action_vecs, q_raw.unsqueeze(-1)).squeeze(-1) * self._score_scale
+        else:
+            raw = torch.bmm(action_vecs, q_raw.unsqueeze(-1)).squeeze(-1)
+        return raw, valid, q_raw, action_vecs
+
+    def logits(self, batch: CombatBatch[Tensor], *, check_finite: bool = True) -> tuple[Tensor, Tensor]:
+        raw, valid, _, _ = self._raw_scores(batch)
         if check_finite and not bool(torch.isfinite(raw).all().item()):
             raise ValueError("Non-finite raw combat logits")
         return raw.masked_fill(~valid, -torch.inf), valid
@@ -111,9 +134,7 @@ class CombatActor(nn.Module):
         greedy: bool = False,
         uniforms: np.ndarray | None = None,
     ) -> tuple[list[int], list[float]]:
-        state, features = self.backbone(batch)
-        action_vecs, valid = self.action_encoder(batch, features)
-        raw = torch.bmm(action_vecs, self.policy_query(state).unsqueeze(-1)).squeeze(-1)
+        raw, valid, _, _ = self._raw_scores(batch)
         masked_logits = raw.masked_fill(~valid, -torch.inf)
         log_probs = F.log_softmax(masked_logits, dim=-1)
         probs = torch.where(valid, log_probs.exp(), torch.zeros_like(log_probs))
@@ -154,6 +175,29 @@ class CombatActor(nn.Module):
         chosen_lp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
         safe_lp = torch.where(valid, log_probs, torch.zeros_like(log_probs))
         return chosen_lp, -(probs * safe_lp).sum(dim=-1)
+
+    def evaluate_with_diagnostics(
+        self, batch: CombatBatch[Tensor], actions: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Single-pass FP32 evaluation returning chosen log-probs plus scorer norm/logit accumulators."""
+        raw, valid, q_raw, action_vecs = self._raw_scores(batch)
+        masked_logits = raw.masked_fill(~valid, -torch.inf)
+        log_probs = F.log_softmax(masked_logits, dim=-1)
+        chosen_lp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+
+        q_norm_sum = q_raw.norm(dim=-1).sum()
+        av_norms = action_vecs.norm(dim=-1)
+        v_f = valid.to(raw.dtype)
+        av_norm_sum = (av_norms * v_f).sum()
+        valid_count = v_f.sum()
+        safe_raw = torch.where(valid, raw, torch.zeros_like(raw))
+        logit_sum = safe_raw.sum()
+        logit_sq_sum = (safe_raw * safe_raw).sum()
+        logit_max_abs = safe_raw.abs().max()
+        row_max = raw.masked_fill(~valid, -torch.inf).max(dim=-1).values
+        row_min = raw.masked_fill(~valid, torch.inf).min(dim=-1).values
+        spread_sum = (row_max - row_min).sum()
+        return chosen_lp, q_norm_sum, av_norm_sum, valid_count, logit_sum, logit_sq_sum, logit_max_abs, spread_sum
 
 
 class CombatCritic(nn.Module):

@@ -140,7 +140,7 @@ def _eval_domain_baseline(
     critic_eval: Callable[[Any, bool], Tensor],
     cfg: PPOConfig,
     device: torch.device,
-) -> tuple[np.ndarray, float, float, float, np.ndarray, Tensor, Tensor, Tensor]:
+) -> tuple[np.ndarray, float, float, float, np.ndarray, Tensor, Tensor, Tensor, dict[str, float]]:
     """Freeze pre-update V(s), validate action eligibility, and check epoch-0 PPO log-prob invariant."""
     n = full_batch.bsize
     actions_gpu = torch.from_numpy(actions).to(device)
@@ -165,6 +165,14 @@ def _eval_domain_baseline(
     critic.eval()
     old_values_gpu = torch.empty(n, dtype=torch.float32, device=device)
     max_lp_err_gpu = torch.zeros((), dtype=torch.float32, device=device)
+    collect_combat_diag = prefix == "combat" and isinstance(actor, CombatActor)
+    q_norm_sum = torch.zeros((), dtype=torch.float32, device=device)
+    av_norm_sum = torch.zeros((), dtype=torch.float32, device=device)
+    valid_act_sum = torch.zeros((), dtype=torch.float32, device=device)
+    logit_sum = torch.zeros((), dtype=torch.float32, device=device)
+    logit_sq_sum = torch.zeros((), dtype=torch.float32, device=device)
+    logit_max_abs = torch.zeros((), dtype=torch.float32, device=device)
+    spread_sum = torch.zeros((), dtype=torch.float32, device=device)
     with torch.no_grad():
         for start in range(0, n, cfg.eval_batch_size):
             end = start + cfg.eval_batch_size
@@ -173,7 +181,20 @@ def _eval_domain_baseline(
             mbatch = full_batch.index_select(idx, idx_gpu)
             v_pred = critic_eval(mbatch, False)
             old_values_gpu.scatter_(0, idx_gpu, v_pred)
-            lp_now, _ = actor_eval(mbatch, actions_gpu.index_select(0, idx_gpu), False)
+            if collect_combat_diag:
+                assert isinstance(actor, CombatActor)
+                lp_now, qn, avn, vc, ls, lsq, lmax, sp = actor.evaluate_with_diagnostics(
+                    mbatch, actions_gpu.index_select(0, idx_gpu)
+                )
+                q_norm_sum = q_norm_sum + qn
+                av_norm_sum = av_norm_sum + avn
+                valid_act_sum = valid_act_sum + vc
+                logit_sum = logit_sum + ls
+                logit_sq_sum = logit_sq_sum + lsq
+                logit_max_abs = torch.maximum(logit_max_abs, lmax)
+                spread_sum = spread_sum + sp
+            else:
+                lp_now, _ = actor_eval(mbatch, actions_gpu.index_select(0, idx_gpu), False)
             batch_err = (lp_now - old_lp_gpu.index_select(0, idx_gpu)).abs().max()
             max_lp_err_gpu = torch.maximum(max_lp_err_gpu, batch_err)
     old_values = old_values_gpu.cpu().numpy()
@@ -182,6 +203,19 @@ def _eval_domain_baseline(
         raise ValueError(f"Non-finite {prefix} critic output")
     if not np.isfinite(max_lp_err) or max_lp_err > RATIO_CHECK_ATOL:
         raise RuntimeError(f"{prefix.title()} epoch-0 log-prob mismatch: max |Δlp| = {max_lp_err:.6f} > {RATIO_CHECK_ATOL}")
+
+    diag_metrics: dict[str, float] = {}
+    if collect_combat_diag and n > 0:
+        vc_val = max(1.0, float(valid_act_sum.item()))
+        l_mean = float(logit_sum.item()) / vc_val
+        l_var = max(0.0, float(logit_sq_sum.item()) / vc_val - l_mean * l_mean)
+        diag_metrics = {
+            "combat/query_norm_mean": float(q_norm_sum.item()) / float(n),
+            "combat/action_vec_norm_mean": float(av_norm_sum.item()) / vc_val,
+            "combat/logit_std": float(l_var**0.5),
+            "combat/logit_max_abs": float(logit_max_abs.item()),
+            "combat/logit_spread_mean": float(spread_sum.item()) / float(n),
+        }
 
     # When FP16 encoder autocast is active, also measure actual FP16 vs rollout log-prob drift at epoch 0.
     fp16_max_lp_err = 0.0
@@ -210,7 +244,17 @@ def _eval_domain_baseline(
             if not np.isfinite(fp16_max_lp_err):
                 raise RuntimeError(f"Non-finite {prefix} FP16 epoch-0 log-prob error")
 
-    return old_values, max_lp_err, fp16_max_lp_err, fp16_mean_lp_err, eval_order, eval_order_gpu, actions_gpu, old_lp_gpu
+    return (
+        old_values,
+        max_lp_err,
+        fp16_max_lp_err,
+        fp16_mean_lp_err,
+        eval_order,
+        eval_order_gpu,
+        actions_gpu,
+        old_lp_gpu,
+        diag_metrics,
+    )
 
 
 def _update_domain(
@@ -1307,6 +1351,7 @@ def ppo_update(
             c_eval_order_gpu,
             c_act_gpu,
             c_old_lp_gpu,
+            c_diag_metrics,
         ) = _eval_domain_baseline(
             "combat",
             c_full,
@@ -1324,6 +1369,7 @@ def ppo_update(
         c_lp_err = c_fp16_max_err = c_fp16_mean_err = 0.0
         c_eval_order = None
         c_eval_order_gpu = c_act_gpu = c_old_lp_gpu = None
+        c_diag_metrics = {}
 
     if m_full is not None:
         (
@@ -1335,6 +1381,7 @@ def ppo_update(
             m_eval_order_gpu,
             m_act_gpu,
             m_old_lp_gpu,
+            _,
         ) = _eval_domain_baseline(
             "macro",
             m_full,
@@ -1519,6 +1566,8 @@ def ppo_update(
                 device,
             )
         )
+    if c_diag_metrics:
+        metrics.update(c_diag_metrics)
     if probe_metrics:
         metrics.update(probe_metrics)
     return metrics

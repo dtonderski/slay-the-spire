@@ -221,6 +221,18 @@ def main(argv: list[str] | None = None) -> None:
         default=0,
         help="Run diagnostic shared-transformer gradient interference probe every N accepted updates (0 = off)",
     )
+    p.add_argument(
+        "--combat-scorer",
+        choices=("dot", "scaled_dot", "qk_norm"),
+        default="dot",
+        help="CombatActor action scoring head: dot (unscaled), scaled_dot (1/sqrt(d)), or qk_norm (non-affine LN + 1/sqrt(d))",
+    )
+    p.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=0,
+        help="Save periodic snapshot checkpoints ckpt_upd_<NNNN>.pt every N accepted updates (0 = off)",
+    )
     p.add_argument("--vf-coef", type=float, default=0.5, help="Value loss weight when sharing a backbone")
     p.add_argument("--macro-logit-cap", type=float, default=None, help="Optional soft cap on MacroActor family logits via cap * tanh(z / cap)")
     p.add_argument("--minibatch-size", type=int, default=512)
@@ -251,6 +263,8 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError(f"--accepted-updates must be >= 0, got {args.accepted_updates}")
     if args.grad_probe_every < 0:
         raise ValueError(f"--grad-probe-every must be >= 0, got {args.grad_probe_every}")
+    if args.checkpoint_every < 0:
+        raise ValueError(f"--checkpoint-every must be >= 0, got {args.checkpoint_every}")
     lr_actor = default_actor_lr(args.width) if args.lr_actor is None else args.lr_actor
     if lr_actor <= 0.0:
         raise ValueError(f"--lr-actor must be > 0, got {lr_actor}")
@@ -281,7 +295,7 @@ def main(argv: list[str] | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=False)
 
     if args.shared_transformer:
-        combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
+        combat_actor = CombatActor(width=args.width, layers=args.layers, scorer=args.combat_scorer).to(device)
         combat_critic = CombatCritic(
             width=args.width,
             layers=args.layers,
@@ -311,7 +325,7 @@ def main(argv: list[str] | None = None) -> None:
             combat_actor.backbone.encoder, combat_actor.backbone.norm
         )
     else:
-        combat_actor = CombatActor(width=args.width, layers=args.layers).to(device)
+        combat_actor = CombatActor(width=args.width, layers=args.layers, scorer=args.combat_scorer).to(device)
         combat_critic = CombatCritic(
             width=args.width,
             layers=args.layers,
@@ -417,6 +431,8 @@ def main(argv: list[str] | None = None) -> None:
         tags.append(f"issue:{args.issue}")
     if args.shared_transformer:
         tags.append("arch:shared_transformer")
+    if args.combat_scorer != "dot":
+        tags.append(f"scorer:{args.combat_scorer}")
     tracker = WandbTracker(
         mode=args.wandb_mode,
         project=args.wandb_project,
@@ -691,6 +707,18 @@ def main(argv: list[str] | None = None) -> None:
                     )
                     run_eval(iteration)
                     last_eval_marker = optimizer_updates if args.accepted_updates is not None else iteration
+
+                if not incomplete and args.checkpoint_every > 0 and optimizer_updates > 0 and optimizer_updates % args.checkpoint_every == 0:
+                    save_checkpoint(
+                        out_dir / f"ckpt_upd_{optimizer_updates:04d}.pt",
+                        iteration=iteration,
+                        updates=optimizer_updates,
+                        combat_actor=combat_actor,
+                        combat_critic=combat_critic,
+                        macro_actor=macro_actor,
+                        macro_critic=macro_critic,
+                        config=config,
+                    )
 
             latest_path = out_dir / "latest.pt"
             save_checkpoint(
