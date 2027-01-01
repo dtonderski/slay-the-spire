@@ -2259,6 +2259,77 @@ class TestV1Correctness(unittest.TestCase):
                 ),
             )
 
+    def test_actor_residual_scale_branches_and_validation(self) -> None:
+        import math
+        import train as train_mod
+
+        self.assertAlmostEqual(
+            train_mod.parse_actor_residual_scale("inv_sqrt_2l", 4), 1.0 / math.sqrt(8.0), places=12
+        )
+        self.assertEqual(train_mod.parse_actor_residual_scale("1.0", 4), 1.0)
+        for bad in ("0", "-0.5", "nan", "inf", "bad"):
+            with self.assertRaises(ValueError):
+                train_mod.parse_actor_residual_scale(bad, 4)
+        with self.assertRaises(ValueError):
+            CombatActor(width=32, layers=2, heads=4, residual_scale=0.0)
+        with self.assertRaises(ValueError):
+            MacroActor(width=32, layers=2, heads=4, residual_scale=-1.0)
+
+        torch.manual_seed(321)
+        scale = 1.0 / math.sqrt(8.0)
+        ca_def = CombatActor(width=32, layers=4, heads=4, scorer="qk_norm")
+        ca_one = CombatActor(width=32, layers=4, heads=4, scorer="qk_norm", residual_scale=1.0)
+        ca_sc = CombatActor(width=32, layers=4, heads=4, scorer="qk_norm", residual_scale=scale)
+        ca_one.load_state_dict(ca_def.state_dict())
+        ca_sc.load_state_dict(ca_def.state_dict())
+
+        ma_def = MacroActor(width=32, layers=4, heads=4)
+        ma_one = MacroActor(width=32, layers=4, heads=4, residual_scale=1.0)
+        ma_sc = MacroActor(width=32, layers=4, heads=4, residual_scale=scale)
+        ma_one.load_state_dict(ma_def.state_dict())
+        ma_sc.load_state_dict(ma_def.state_dict())
+
+        # Critics remain unscaled at 1.0
+        cc = CombatCritic(width=32, layers=4, heads=4)
+        mc = MacroCritic(width=32, layers=4, heads=4)
+        self.assertEqual(cc.backbone.residual_scale, 1.0)
+        self.assertEqual(mc.backbone.residual_scale, 1.0)
+
+        x = torch.randn(3, 11, 32)
+        pad = torch.zeros(3, 11, dtype=torch.bool)
+        pad[1, 8:] = True
+
+        for bb_def, bb_one, bb_sc in (
+            (ca_def.backbone, ca_one.backbone, ca_sc.backbone),
+            (ma_def.backbone, ma_one.backbone, ma_sc.backbone),
+        ):
+            out_def = bb_def._encode_sdpa(x, pad)
+            out_one = bb_one._encode_sdpa(x, pad)
+            self.assertTrue(torch.equal(out_def, out_one))
+
+            out_sc = bb_sc._encode_sdpa(x, pad)
+            self.assertFalse(torch.allclose(out_def, out_sc))
+
+            # Verify exact reference pre-LN residual branch scaling on both attn and FFN
+            ref = x
+            keep = (~pad)[:, None, None, :]
+            for layer in bb_sc.encoder.layers:
+                assert isinstance(layer, torch.nn.TransformerEncoderLayer)
+                sa = layer.self_attn
+                assert sa.in_proj_weight is not None and sa.in_proj_bias is not None
+                nhead = sa.num_heads
+                hd = 32 // nhead
+                h = layer.norm1(ref)
+                q, k, v = torch.nn.functional.linear(h, sa.in_proj_weight, sa.in_proj_bias).chunk(3, dim=-1)
+                q = q.view(3, 11, nhead, hd).transpose(1, 2)
+                k = k.view(3, 11, nhead, hd).transpose(1, 2)
+                v = v.view(3, 11, nhead, hd).transpose(1, 2)
+                ctx = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=keep)
+                ctx = ctx.transpose(1, 2).contiguous().view(3, 11, 32)
+                ref = ref + scale * torch.nn.functional.linear(ctx, sa.out_proj.weight, sa.out_proj.bias)
+                ref = ref + scale * layer.linear2(layer.activation(layer.linear1(layer.norm2(ref))))
+            self.assertTrue(torch.allclose(out_sc, ref, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()

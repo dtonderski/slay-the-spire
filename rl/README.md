@@ -54,7 +54,10 @@ macro actors and critics (keeping the two input encoders and four task heads
 separate, with a single optimizer and interleaved minibatches),
 `--grad-probe-every N` runs a read-only FP32 diagnostic gradient interference
 probe every `N` accepted updates, `--combat-scorer {dot,scaled_dot,qk_norm}`
-selects the combat action scoring head, `--checkpoint-every N` saves periodic
+selects the combat action scoring head, `--actor-residual-scale` scales the
+attention and FFN residual branches in combat/macro actor pre-LN transformer
+layers (`inv_sqrt_2l` or a positive float, leaving critics unchanged),
+`--checkpoint-every N` saves periodic
 `ckpt_upd_<NNNN>.pt` snapshots, and `--accepted-updates N` stops after `N`
 accepted PPO updates while aligning eval/probe cadence to accepted updates.
 

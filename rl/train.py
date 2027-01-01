@@ -149,6 +149,21 @@ def default_actor_lr(width: int) -> float:
     return BASE_ACTOR_LR * (BASE_ACTOR_WIDTH / float(width))
 
 
+def parse_actor_residual_scale(raw: str, layers: int) -> float:
+    """Resolve --actor-residual-scale ('inv_sqrt_2l' or positive float)."""
+    if layers <= 0:
+        raise ValueError(f"layers must be > 0, got {layers}")
+    if raw == "inv_sqrt_2l":
+        return 1.0 / math.sqrt(2.0 * float(layers))
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"--actor-residual-scale must be 'inv_sqrt_2l' or a positive float, got {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"--actor-residual-scale must be finite and > 0, got {raw!r}")
+    return val
+
+
 def save_checkpoint(
     path: Path,
     *,
@@ -247,6 +262,11 @@ def main(argv: list[str] | None = None) -> None:
         help="CombatActor action scoring head: dot (unscaled), scaled_dot (1/sqrt(d)), or qk_norm (non-affine LN + 1/sqrt(d))",
     )
     p.add_argument(
+        "--actor-residual-scale",
+        default="1.0",
+        help="Residual branch multiplier for combat/macro actor pre-LN transformer layers ('inv_sqrt_2l' or positive float; critics unchanged)",
+    )
+    p.add_argument(
         "--checkpoint-every",
         type=int,
         default=0,
@@ -287,6 +307,9 @@ def main(argv: list[str] | None = None) -> None:
     lr_actor = default_actor_lr(args.width) if args.lr_actor is None else args.lr_actor
     if lr_actor <= 0.0:
         raise ValueError(f"--lr-actor must be > 0, got {lr_actor}")
+    actor_residual_scale = parse_actor_residual_scale(args.actor_residual_scale, args.layers)
+    if actor_residual_scale != 1.0 and (args.shared_transformer or args.shared_macro_backbone):
+        raise ValueError("--actor-residual-scale != 1.0 cannot be combined with shared actor/critic backbones")
 
     if args.collect_workers is None:
         args.collect_workers = min(12, max(1, (os.cpu_count() or 1) // 2))
@@ -344,7 +367,12 @@ def main(argv: list[str] | None = None) -> None:
             combat_actor.backbone.encoder, combat_actor.backbone.norm
         )
     else:
-        combat_actor = CombatActor(width=args.width, layers=args.layers, scorer=args.combat_scorer).to(device)
+        combat_actor = CombatActor(
+            width=args.width,
+            layers=args.layers,
+            scorer=args.combat_scorer,
+            residual_scale=actor_residual_scale,
+        ).to(device)
         combat_critic = CombatCritic(
             width=args.width,
             layers=args.layers,
@@ -353,7 +381,12 @@ def main(argv: list[str] | None = None) -> None:
             num_bins=HL_GAUSS_BINS,
             sigma_ratio=HL_GAUSS_SIGMA_RATIO,
         ).to(device)
-        macro_actor = MacroActor(width=args.width, layers=args.layers, logit_cap=args.macro_logit_cap).to(device)
+        macro_actor = MacroActor(
+            width=args.width,
+            layers=args.layers,
+            logit_cap=args.macro_logit_cap,
+            residual_scale=actor_residual_scale,
+        ).to(device)
         macro_critic = MacroCritic(
             width=args.width,
             layers=args.layers,
@@ -416,6 +449,7 @@ def main(argv: list[str] | None = None) -> None:
         args.entropy_coef if args.macro_entropy_coef is None else args.macro_entropy_coef
     )
     cli_config["effective_lr_actor"] = lr_actor
+    cli_config["effective_actor_residual_scale"] = actor_residual_scale
     cli_config["effective_critic_epochs"] = args.ppo_epochs if args.critic_epochs is None else args.critic_epochs
     cli_config["gae_lambda"] = GAE_LAMBDA
     cli_config["hl_gauss"] = True
@@ -452,6 +486,8 @@ def main(argv: list[str] | None = None) -> None:
         tags.append("arch:shared_transformer")
     if args.combat_scorer != "dot":
         tags.append(f"scorer:{args.combat_scorer}")
+    if actor_residual_scale != 1.0:
+        tags.append(f"res_scale:{actor_residual_scale:.4f}")
     tracker = WandbTracker(
         mode=args.wandb_mode,
         project=args.wandb_project,

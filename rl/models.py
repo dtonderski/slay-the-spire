@@ -83,6 +83,7 @@ class CombatActor(nn.Module):
         backbone: CombatTransformer | None = None,
         shared_encoder: nn.TransformerEncoder | None = None,
         shared_norm: nn.LayerNorm | None = None,
+        residual_scale: float = 1.0,
     ) -> None:
         super().__init__()
         if scorer not in ("dot", "scaled_dot", "qk_norm"):
@@ -96,6 +97,7 @@ class CombatActor(nn.Module):
                 heads=heads,
                 shared_encoder=shared_encoder,
                 shared_norm=shared_norm,
+                residual_scale=residual_scale,
             )
             if backbone is None
             else backbone
@@ -252,8 +254,12 @@ class _MacroBackbone(nn.Module):
         *,
         shared_encoder: nn.TransformerEncoder | None = None,
         shared_norm: nn.LayerNorm | None = None,
+        residual_scale: float = 1.0,
     ) -> None:
         super().__init__()
+        if not math.isfinite(residual_scale) or residual_scale <= 0.0:
+            raise ValueError(f"residual_scale must be finite and > 0, got {residual_scale}")
+        self.residual_scale: float = float(residual_scale)
         self.embedding = nn.Embedding(MACRO_VOCABULARY, width, padding_idx=0)
         self.numbers = nn.Linear(MACRO_NUMBERS, width)
         if shared_encoder is None:
@@ -285,8 +291,10 @@ class _MacroBackbone(nn.Module):
             v = v.view(bsize, seq_l, nhead, head_dim).transpose(1, 2)
             ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=keep)
             ctx = ctx.transpose(1, 2).contiguous().view(bsize, seq_l, width)
-            x = x + F.linear(ctx, sa.out_proj.weight, sa.out_proj.bias)
-            x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+            attn_out = F.linear(ctx, sa.out_proj.weight, sa.out_proj.bias)
+            x = x + attn_out if self.residual_scale == 1.0 else x + self.residual_scale * attn_out
+            ffn_out = layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+            x = x + ffn_out if self.residual_scale == 1.0 else x + self.residual_scale * ffn_out
         return x
 
     def set_amp_dtype(self, dtype: torch.dtype | None, *, allow_eval: bool = False) -> None:
@@ -326,6 +334,7 @@ class MacroActor(nn.Module):
         shared_encoder: nn.TransformerEncoder | None = None,
         shared_norm: nn.LayerNorm | None = None,
         logit_cap: float | None = None,
+        residual_scale: float = 1.0,
     ) -> None:
         super().__init__()
         if logit_cap is not None and logit_cap <= 0.0:
@@ -338,6 +347,7 @@ class MacroActor(nn.Module):
                 heads=heads,
                 shared_encoder=shared_encoder,
                 shared_norm=shared_norm,
+                residual_scale=residual_scale,
             )
             if backbone is None
             else backbone

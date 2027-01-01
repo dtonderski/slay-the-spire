@@ -1,5 +1,6 @@
 """Public numeric v3 combat observation + action encoder (pure-GPU padded batches)."""
 
+import math
 from dataclasses import dataclass
 from typing import Any, get_args
 
@@ -771,9 +772,13 @@ class CombatTransformer(nn.Module):
         *,
         shared_encoder: nn.TransformerEncoder | None = None,
         shared_norm: nn.LayerNorm | None = None,
+        residual_scale: float = 1.0,
     ) -> None:
         super().__init__()
+        if not math.isfinite(residual_scale) or residual_scale <= 0.0:
+            raise ValueError(f"residual_scale must be finite and > 0, got {residual_scale}")
         self.width = width
+        self.residual_scale: float = float(residual_scale)
         self.player_proj = nn.Linear(PLAYER_FEATURE_DIM, width)
         self.card_embed = nn.Embedding(N_CARDS, CARD_EMBED_DIM)
         self.card_proj = nn.Linear(CARD_FEATURE_DIM, width)
@@ -815,8 +820,10 @@ class CombatTransformer(nn.Module):
             v = v.view(bsize, seq_l, nhead, head_dim).transpose(1, 2)
             ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
             ctx = ctx.transpose(1, 2).contiguous().view(bsize, seq_l, width)
-            x = x + F.linear(ctx, sa.out_proj.weight, sa.out_proj.bias)
-            x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+            attn_out = F.linear(ctx, sa.out_proj.weight, sa.out_proj.bias)
+            x = x + attn_out if self.residual_scale == 1.0 else x + self.residual_scale * attn_out
+            ffn_out = layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+            x = x + ffn_out if self.residual_scale == 1.0 else x + self.residual_scale * ffn_out
         return x
 
     def _encode_sdpa(self, x: Tensor, padding: Tensor) -> Tensor:
