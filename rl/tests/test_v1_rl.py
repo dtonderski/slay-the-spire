@@ -2048,6 +2048,217 @@ class TestV1Correctness(unittest.TestCase):
             self.assertIn("train/combat/action_vec_norm_mean", tr_rows[0])
             self.assertIn("train/combat/logit_std", tr_rows[0])
 
+    def test_save_checkpoint_optimizer_states_round_trip(self) -> None:
+        """save_checkpoint persists non-empty optimizer states cleanly across all three optimizer layouts."""
+        import tempfile
+        import train as train_mod
+        from models import unique_parameters
+
+        def _step_adam(opt: torch.optim.Optimizer) -> None:
+            opt.zero_grad()
+            for group in opt.param_groups:
+                for p in group["params"]:
+                    if p.requires_grad:
+                        p.grad = torch.full_like(p, 0.01)
+            opt.step()
+
+        def _assert_populated_and_equal(saved_sd: dict, fresh_opt: torch.optim.Optimizer) -> None:
+            self.assertTrue(saved_sd["state"], "Expected non-empty optimizer state after Adam step")
+            for state in saved_sd["state"].values():
+                self.assertIn("step", state)
+                self.assertIn("exp_avg", state)
+                self.assertIn("exp_avg_sq", state)
+                self.assertGreater(float(state["step"]), 0.0)
+            fresh_opt.load_state_dict(saved_sd)
+            loaded_sd = fresh_opt.state_dict()
+            self.assertEqual(set(saved_sd["state"].keys()), set(loaded_sd["state"].keys()))
+            for k in saved_sd["state"]:
+                for field in ("step", "exp_avg", "exp_avg_sq"):
+                    self.assertTrue(torch.equal(saved_sd["state"][k][field], loaded_sd["state"][k][field]))
+
+        base_keys = {"iteration", "updates", "combat_actor", "combat_critic", "macro_actor", "macro_critic", "config"}
+        w = 16
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+
+            # 1. Legacy backwards-compatible call without optimizers
+            ca = CombatActor(width=w, layers=1, heads=2)
+            cc = CombatCritic(width=w, layers=1, heads=2)
+            ma = MacroActor(width=w, layers=1, heads=2)
+            mc = MacroCritic(width=w, layers=1, heads=2)
+            legacy_path = tmp_path / "legacy.pt"
+            train_mod.save_checkpoint(
+                legacy_path,
+                iteration=1,
+                updates=1,
+                combat_actor=ca,
+                combat_critic=cc,
+                macro_actor=ma,
+                macro_critic=mc,
+                config={"mode": "legacy"},
+            )
+            legacy_ckpt = torch.load(legacy_path, map_location="cpu", weights_only=False)
+            self.assertEqual(set(legacy_ckpt.keys()), base_keys)
+
+            # 2. Independent mode (4 optimizers)
+            ca_opt = torch.optim.Adam(ca.parameters(), lr=1e-4)
+            cc_opt = torch.optim.Adam(cc.parameters(), lr=1e-3)
+            ma_opt = torch.optim.Adam(ma.parameters(), lr=1e-4)
+            mc_opt = torch.optim.Adam(mc.parameters(), lr=1e-3)
+            for opt in (ca_opt, cc_opt, ma_opt, mc_opt):
+                _step_adam(opt)
+
+            indep_path = tmp_path / "indep.pt"
+            train_mod.save_checkpoint(
+                indep_path,
+                iteration=2,
+                updates=2,
+                combat_actor=ca,
+                combat_critic=cc,
+                macro_actor=ma,
+                macro_critic=mc,
+                config={"mode": "independent"},
+                combat_actor_opt=ca_opt,
+                combat_critic_opt=cc_opt,
+                macro_actor_opt=ma_opt,
+                macro_critic_opt=mc_opt,
+            )
+            indep_ckpt = torch.load(indep_path, map_location="cpu", weights_only=False)
+            self.assertEqual(set(indep_ckpt.keys()), base_keys | {"optimizers"})
+            self.assertEqual(
+                set(indep_ckpt["optimizers"].keys()),
+                {"combat_actor", "combat_critic", "macro_actor", "macro_critic"},
+            )
+            _assert_populated_and_equal(
+                indep_ckpt["optimizers"]["combat_actor"],
+                torch.optim.Adam(CombatActor(width=w, layers=1, heads=2).parameters(), lr=1e-4),
+            )
+            _assert_populated_and_equal(
+                indep_ckpt["optimizers"]["combat_critic"],
+                torch.optim.Adam(CombatCritic(width=w, layers=1, heads=2).parameters(), lr=1e-3),
+            )
+            _assert_populated_and_equal(
+                indep_ckpt["optimizers"]["macro_actor"],
+                torch.optim.Adam(MacroActor(width=w, layers=1, heads=2).parameters(), lr=1e-4),
+            )
+            _assert_populated_and_equal(
+                indep_ckpt["optimizers"]["macro_critic"],
+                torch.optim.Adam(MacroCritic(width=w, layers=1, heads=2).parameters(), lr=1e-3),
+            )
+
+            # 3. Shared-macro-backbone mode (3 optimizers, macro_critic omitted)
+            ma_s = MacroActor(width=w, layers=1, heads=2)
+            mc_s = MacroCritic(width=w, layers=1, heads=2, backbone=ma_s.backbone)
+            ca_s_opt = torch.optim.Adam(ca.parameters(), lr=1e-4)
+            cc_s_opt = torch.optim.Adam(cc.parameters(), lr=1e-3)
+            ma_s_opt = torch.optim.Adam(
+                [
+                    {"params": list(ma_s.parameters()), "lr": 1e-4},
+                    {"params": list(mc_s.value_head.parameters()), "lr": 1e-3},
+                ]
+            )
+            for opt in (ca_s_opt, cc_s_opt, ma_s_opt):
+                _step_adam(opt)
+
+            smb_path = tmp_path / "shared_macro.pt"
+            train_mod.save_checkpoint(
+                smb_path,
+                iteration=3,
+                updates=3,
+                combat_actor=ca,
+                combat_critic=cc,
+                macro_actor=ma_s,
+                macro_critic=mc_s,
+                config={"mode": "shared_macro_backbone"},
+                combat_actor_opt=ca_s_opt,
+                combat_critic_opt=cc_s_opt,
+                macro_actor_opt=ma_s_opt,
+                macro_critic_opt=None,
+            )
+            smb_ckpt = torch.load(smb_path, map_location="cpu", weights_only=False)
+            self.assertEqual(set(smb_ckpt.keys()), base_keys | {"optimizers"})
+            self.assertEqual(set(smb_ckpt["optimizers"].keys()), {"combat_actor", "combat_critic", "macro_actor"})
+            self.assertNotIn("macro_critic", smb_ckpt["optimizers"])
+            ma_s2 = MacroActor(width=w, layers=1, heads=2)
+            mc_s2 = MacroCritic(width=w, layers=1, heads=2, backbone=ma_s2.backbone)
+            _assert_populated_and_equal(
+                smb_ckpt["optimizers"]["macro_actor"],
+                torch.optim.Adam(
+                    [
+                        {"params": list(ma_s2.parameters()), "lr": 1e-4},
+                        {"params": list(mc_s2.value_head.parameters()), "lr": 1e-3},
+                    ]
+                ),
+            )
+            _assert_populated_and_equal(
+                smb_ckpt["optimizers"]["combat_actor"],
+                torch.optim.Adam(CombatActor(width=w, layers=1, heads=2).parameters(), lr=1e-4),
+            )
+            _assert_populated_and_equal(
+                smb_ckpt["optimizers"]["combat_critic"],
+                torch.optim.Adam(CombatCritic(width=w, layers=1, heads=2).parameters(), lr=1e-3),
+            )
+
+            # 4. Shared-transformer mode (joint optimizer only, no duplication)
+            ca_t = CombatActor(width=w, layers=1, heads=2)
+            cc_t = CombatCritic(width=w, layers=1, heads=2, backbone=ca_t.backbone)
+            ma_t = MacroActor(
+                width=w,
+                layers=1,
+                heads=2,
+                shared_encoder=ca_t.backbone.encoder,
+                shared_norm=ca_t.backbone.norm,
+            )
+            mc_t = MacroCritic(width=w, layers=1, heads=2, backbone=ma_t.backbone)
+            joint_opt = torch.optim.Adam(
+                [
+                    {"params": unique_parameters(ca_t, ma_t), "lr": 1e-4},
+                    {"params": unique_parameters(cc_t.value_head, mc_t.value_head), "lr": 1e-3},
+                ]
+            )
+            _step_adam(joint_opt)
+
+            st_path = tmp_path / "shared_transformer.pt"
+            train_mod.save_checkpoint(
+                st_path,
+                iteration=4,
+                updates=4,
+                combat_actor=ca_t,
+                combat_critic=cc_t,
+                macro_actor=ma_t,
+                macro_critic=mc_t,
+                config={"mode": "shared_transformer"},
+                joint_opt=joint_opt,
+                combat_actor_opt=joint_opt,
+                combat_critic_opt=None,
+                macro_actor_opt=joint_opt,
+                macro_critic_opt=None,
+            )
+            st_ckpt = torch.load(st_path, map_location="cpu", weights_only=False)
+            self.assertEqual(set(st_ckpt.keys()), base_keys | {"optimizers"})
+            self.assertEqual(set(st_ckpt["optimizers"].keys()), {"joint"})
+
+            ca_t2 = CombatActor(width=w, layers=1, heads=2)
+            cc_t2 = CombatCritic(width=w, layers=1, heads=2, backbone=ca_t2.backbone)
+            ma_t2 = MacroActor(
+                width=w,
+                layers=1,
+                heads=2,
+                shared_encoder=ca_t2.backbone.encoder,
+                shared_norm=ca_t2.backbone.norm,
+            )
+            mc_t2 = MacroCritic(width=w, layers=1, heads=2, backbone=ma_t2.backbone)
+            _assert_populated_and_equal(
+                st_ckpt["optimizers"]["joint"],
+                torch.optim.Adam(
+                    [
+                        {"params": unique_parameters(ca_t2, ma_t2), "lr": 1e-4},
+                        {"params": unique_parameters(cc_t2.value_head, mc_t2.value_head), "lr": 1e-3},
+                    ]
+                ),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,7 +33,11 @@ Training samples actions and skips the whole batch on errors or cutoffs.
 Greedy validation counts cutoffs as failures. Rank error-free checkpoints by
 clear rate, then fewer cutoffs, then mean reward. Keep final test seeds separate
 from both training and checkpoint selection. Local outputs under `rl/wandb/<run-id>/`
-include `config.json`, `metrics.jsonl`, `best.pt` and `latest.pt`.
+include `config.json`, `metrics.jsonl`, `best.pt` and `latest.pt`. Checkpoints
+(`best.pt`, `latest.pt`, and `ckpt_upd_<NNNN>.pt`) also store optimizer state
+dicts under `"optimizers"`: `{"joint": ...}` under `--shared-transformer`, or
+`combat_actor`, `combat_critic`, `macro_actor`, and `macro_critic` otherwise
+(`macro_critic` is omitted under `--shared-macro-backbone`).
 
 Rollout collection runs in a native Rust worker pool (`rl/sts_rollout`, built
 automatically by `uv sync --project rl`) that steps games, encodes combat and

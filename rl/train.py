@@ -159,20 +159,39 @@ def save_checkpoint(
     macro_actor: MacroActor,
     macro_critic: MacroCritic,
     config: dict,
+    joint_opt: torch.optim.Optimizer | None = None,
+    combat_actor_opt: torch.optim.Optimizer | None = None,
+    combat_critic_opt: torch.optim.Optimizer | None = None,
+    macro_actor_opt: torch.optim.Optimizer | None = None,
+    macro_critic_opt: torch.optim.Optimizer | None = None,
 ) -> None:
+    optimizers: dict[str, dict] = {}
+    if joint_opt is not None:
+        optimizers["joint"] = joint_opt.state_dict()
+    else:
+        if combat_actor_opt is not None:
+            optimizers["combat_actor"] = combat_actor_opt.state_dict()
+        if combat_critic_opt is not None:
+            optimizers["combat_critic"] = combat_critic_opt.state_dict()
+        if macro_actor_opt is not None:
+            optimizers["macro_actor"] = macro_actor_opt.state_dict()
+        if macro_critic_opt is not None:
+            optimizers["macro_critic"] = macro_critic_opt.state_dict()
+
+    payload: dict[str, object] = {
+        "iteration": iteration,
+        "updates": updates,
+        "combat_actor": combat_actor.state_dict(),
+        "combat_critic": combat_critic.state_dict(),
+        "macro_actor": macro_actor.state_dict(),
+        "macro_critic": macro_critic.state_dict(),
+        "config": config,
+    }
+    if optimizers:
+        payload["optimizers"] = optimizers
+
     tmp = path.with_suffix(".tmp")
-    torch.save(
-        {
-            "iteration": iteration,
-            "updates": updates,
-            "combat_actor": combat_actor.state_dict(),
-            "combat_critic": combat_critic.state_dict(),
-            "macro_actor": macro_actor.state_dict(),
-            "macro_critic": macro_critic.state_dict(),
-            "config": config,
-        },
-        tmp,
-    )
+    torch.save(payload, tmp)
     tmp.replace(path)
 
 
@@ -568,6 +587,11 @@ def main(argv: list[str] | None = None) -> None:
                         macro_actor=macro_actor,
                         macro_critic=macro_critic,
                         config=config,
+                        joint_opt=joint_opt,
+                        combat_actor_opt=combat_actor_opt,
+                        combat_critic_opt=combat_critic_opt,
+                        macro_actor_opt=macro_actor_opt,
+                        macro_critic_opt=macro_critic_opt,
                     )
                     tracker.update_summary(
                         {
@@ -704,6 +728,11 @@ def main(argv: list[str] | None = None) -> None:
                         macro_actor=macro_actor,
                         macro_critic=macro_critic,
                         config=config,
+                        joint_opt=joint_opt,
+                        combat_actor_opt=combat_actor_opt,
+                        combat_critic_opt=combat_critic_opt,
+                        macro_actor_opt=macro_actor_opt,
+                        macro_critic_opt=macro_critic_opt,
                     )
                     run_eval(iteration)
                     last_eval_marker = optimizer_updates if args.accepted_updates is not None else iteration
@@ -718,6 +747,11 @@ def main(argv: list[str] | None = None) -> None:
                         macro_actor=macro_actor,
                         macro_critic=macro_critic,
                         config=config,
+                        joint_opt=joint_opt,
+                        combat_actor_opt=combat_actor_opt,
+                        combat_critic_opt=combat_critic_opt,
+                        macro_actor_opt=macro_actor_opt,
+                        macro_critic_opt=macro_critic_opt,
                     )
 
             latest_path = out_dir / "latest.pt"
@@ -730,6 +764,11 @@ def main(argv: list[str] | None = None) -> None:
                 macro_actor=macro_actor,
                 macro_critic=macro_critic,
                 config=config,
+                joint_opt=joint_opt,
+                combat_actor_opt=combat_actor_opt,
+                combat_critic_opt=combat_critic_opt,
+                macro_actor_opt=macro_actor_opt,
+                macro_critic_opt=macro_critic_opt,
             )
             cur_marker = optimizer_updates if args.accepted_updates is not None else last_iteration
             if cur_marker > 0 and cur_marker != last_eval_marker and time.monotonic() < deadline:
