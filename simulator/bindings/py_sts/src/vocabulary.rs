@@ -342,6 +342,9 @@ pub static CARD_KEYS: &[&str] = &[
     "PERSEVERANCE",
     "STACK",
     "TEMPEST",
+    "DASH",
+    "RUSHDOWN",
+    "SETUP",
 ];
 
 pub static MONSTER_KEYS: &[&str] = &[
@@ -941,13 +944,16 @@ mod tests {
             "PERSEVERANCE",
             "STACK",
             "TEMPEST",
+            "DASH",
+            "RUSHDOWN",
+            "SETUP",
         ]
         .iter()
         .enumerate()
         {
             assert_eq!(card_id(key), Some(324 + index as i64));
         }
-        assert_eq!(CARD_KEYS.len(), 334);
+        assert_eq!(CARD_KEYS.len(), 337);
         assert_eq!(CONTENT_VOCABULARY_VERSION, 3);
     }
 

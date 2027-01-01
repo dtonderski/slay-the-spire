@@ -175,6 +175,12 @@ pub const BLUR_ANY_COLOR_ID: ContentId = ContentId::new(2_042_559);
 pub const FOREIGN_INFLUENCE_ANY_COLOR_ID: ContentId = ContentId::new(12_731_910_713_692_972_898);
 pub const MASTER_REALITY_ANY_COLOR_ID: ContentId = ContentId::new(15_067_411_501_744_210_859);
 pub const PERSEVERANCE_ANY_COLOR_ID: ContentId = ContentId::new(2_091_473_319_236_188_859);
+/// Prismatic/Silent Setup — id matches `shop_card_content_id("SETUP")`.
+pub const SETUP_ANY_COLOR_ID: ContentId = ContentId::new(78_791_861);
+/// Prismatic/Silent Dash — id matches `shop_card_content_id("DASH")`.
+pub const DASH_ANY_COLOR_ID: ContentId = ContentId::new(2_091_498);
+/// Prismatic/Watcher Rushdown (`Adaptation`) — id matches `shop_card_content_id("RUSHDOWN")`.
+pub const RUSHDOWN_ANY_COLOR_ID: ContentId = ContentId::new(2_333_916_988_114);
 /// Curse granted by [crate::relic::Relic::Necronomicon] on equip. Unpurgeable.
 pub const NECRONOMICURSE_ID: ContentId = ContentId::new(74);
 pub const ETHEREAL_STRIKE_ID: ContentId = ContentId::new(8);
@@ -5316,6 +5322,9 @@ pub fn is_synthetic_any_color_content_id(id: ContentId) -> bool {
             | FOREIGN_INFLUENCE_ANY_COLOR_ID
             | MASTER_REALITY_ANY_COLOR_ID
             | PERSEVERANCE_ANY_COLOR_ID
+            | SETUP_ANY_COLOR_ID
+            | DASH_ANY_COLOR_ID
+            | RUSHDOWN_ANY_COLOR_ID
     ) || (get_card_definition(id).is_none()
         && crate::run::reward::any_color_reward_card_key(id).is_some())
 }
@@ -6781,6 +6790,57 @@ pub static DISTRACTION_ANY_COLOR: CardDefinition = CardDefinition {
     },
 };
 
+pub static SETUP_ANY_COLOR: CardDefinition = CardDefinition {
+    id: SETUP_ANY_COLOR_ID,
+    key: "SETUP",
+    name: "Setup",
+    cost: 1,
+    card_type: CardType::Skill,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
+
+pub static DASH_ANY_COLOR: CardDefinition = CardDefinition {
+    id: DASH_ANY_COLOR_ID,
+    key: "DASH",
+    name: "Dash",
+    cost: 2,
+    card_type: CardType::Attack,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::Enemy,
+    values: CardValues {
+        damage: Some(10),
+        block: Some(10),
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
+
+pub static RUSHDOWN_ANY_COLOR: CardDefinition = CardDefinition {
+    id: RUSHDOWN_ANY_COLOR_ID,
+    key: "RUSHDOWN",
+    name: "Rushdown",
+    cost: 1,
+    card_type: CardType::Power,
+    rarity: Some(CardRarity::Uncommon),
+    upgrade: None,
+    target: TargetRequirement::None,
+    values: CardValues {
+        damage: None,
+        block: None,
+        vulnerable: None,
+    },
+    keywords: CARD_KEYWORDS_NONE,
+};
+
 pub static FOLLOW_UP_ANY_COLOR: CardDefinition = CardDefinition {
     id: FOLLOW_UP_ANY_COLOR_ID,
     key: "FOLLOW_UP",
@@ -6937,6 +6997,9 @@ pub static EXTRA_PUBLIC_CARD_DEFINITIONS: &[CardDefinition] = &[
     FOREIGN_INFLUENCE_ANY_COLOR,
     MASTER_REALITY_ANY_COLOR,
     PERSEVERANCE_ANY_COLOR,
+    SETUP_ANY_COLOR,
+    DASH_ANY_COLOR,
+    RUSHDOWN_ANY_COLOR,
 ];
 
 pub fn public_card_definitions() -> impl Iterator<Item = &'static CardDefinition> {
@@ -7236,7 +7299,9 @@ fn synthetic_upgrade_base_costs(content_id: ContentId) -> Option<(i32, i32)> {
         RECURSION_ANY_COLOR_ID
         | CRESCENDO_ANY_COLOR_ID
         | RECYCLE_ANY_COLOR_ID
-        | DISTRACTION_ANY_COLOR_ID => Some((1, 0)),
+        | DISTRACTION_ANY_COLOR_ID
+        | SETUP_ANY_COLOR_ID
+        | RUSHDOWN_ANY_COLOR_ID => Some((1, 0)),
         CREATIVE_AI_ANY_COLOR_ID => Some((3, 2)),
         _ => None,
     }

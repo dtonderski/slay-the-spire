@@ -214,6 +214,14 @@ pub(super) fn gain_nirvana(state: &mut CombatState, amount: i32) -> SimResult<Ve
     Ok(Vec::new())
 }
 
+pub(super) fn gain_rushdown(
+    state: &mut CombatState,
+    amount: i32,
+) -> SimResult<Vec<InternalAction>> {
+    checked_add_combat_value(&mut state.player.powers.rushdown, amount)?;
+    Ok(Vec::new())
+}
+
 pub(super) fn gain_rupture(state: &mut CombatState, amount: i32) -> SimResult<Vec<InternalAction>> {
     checked_add_combat_value(&mut state.player.powers.rupture, amount)?;
     Ok(Vec::new())
@@ -325,6 +333,12 @@ fn change_stance(state: &mut CombatState, new_stance: Stance) -> SimResult<Vec<I
     if new_stance == Stance::Divinity {
         // DivinityStance.onEnterStance addToBots GainEnergyAction(3).
         follow_ups.push(InternalAction::GainEnergy { amount: 3 });
+    }
+    if new_stance == Stance::Wrath && state.player.powers.rushdown > 0 {
+        // RushdownPower.onChangeStance draws when transitioning into Wrath.
+        follow_ups.push(InternalAction::DrawCards {
+            count: state.player.powers.rushdown as usize,
+        });
     }
     follow_ups.extend(flurry_discard_to_hand_actions(state));
     Ok(follow_ups)

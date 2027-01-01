@@ -1181,6 +1181,9 @@ fn hand_selection_kind(purpose: HandSelectPurpose) -> FairSelectionKind {
         HandSelectPurpose::ThinkingAheadPutOnDraw => FairSelectionKind::ThinkingAheadPutOnDraw,
         HandSelectPurpose::PreparedDiscard => FairSelectionKind::PreparedDiscard,
         HandSelectPurpose::DualWieldCopy => FairSelectionKind::DualWieldCopy,
+        // Reuse ForethoughtPutOnDraw to preserve the frozen FairSelectionKind /
+        // RL v3 vocabulary dimensions.
+        HandSelectPurpose::SetupPutOnDraw => FairSelectionKind::ForethoughtPutOnDraw,
     }
 }
 

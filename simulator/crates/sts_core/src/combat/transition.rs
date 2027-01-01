@@ -1542,14 +1542,18 @@ fn push_follow_up(
             return;
         }
         // UseCardAction constructor addToTops Pain after card.use() queued
-        // MakeTempCardInHand / MakeTempCardInDrawPile, so LoseHP / Runic Cube
-        // draw run first (FIDL02215 Infernal Blade hand; FIDL02191 Wild Strike
-        // Wound insert sees the post-Cube pile).
+        // MakeTempCardInHand / MakeTempCardInDrawPile / MakeTempCardInDiscard
+        // (or Anger's MakeTempCardInDiscardAction), so LoseHP / Runic Cube draw
+        // run first (FIDL02215 Infernal Blade hand; FIDL02191 Wild Strike Wound
+        // insert sees the post-Cube pile; A20H300046 Immolate Burn stays in discard).
         if let Some(index) = queue.iter().position(|action| {
             matches!(
                 action,
                 InternalAction::AddGeneratedCardToPile {
-                    to: CardPile::Hand,
+                    to: CardPile::Hand | CardPile::DiscardPile,
+                    ..
+                } | InternalAction::AddStatEquivalentCopyToPile {
+                    to: CardPile::DiscardPile,
                     ..
                 } | InternalAction::AddGeneratedCardsToHandWhileSourceInLimbo { .. }
                     | InternalAction::AddDistractionSkillToHand { .. }
@@ -1567,6 +1571,22 @@ fn push_follow_up(
             .iter()
             .position(|action| matches!(action, InternalAction::HealPlayer { .. }))
         {
+            queue.insert(index, follow_up);
+            return;
+        }
+        // UseCardAction addToTops Pain after card.use() queued hand-mutating
+        // exhaust/discard actions (True Grit random exhaust, Second Wind,
+        // Unload, Storm of Steel), so LoseHP + Runic Cube draw settle into hand
+        // before those actions snapshot/pick from hand (A20H300046 s1082).
+        if let Some(index) = queue.iter().position(|action| {
+            matches!(
+                action,
+                InternalAction::ExhaustRandomHandCardExcept { .. }
+                    | InternalAction::ExhaustAllNonAttackCards { .. }
+                    | InternalAction::DiscardNonAttackHandCards
+                    | InternalAction::ResolveStormOfSteel { .. }
+            )
+        }) {
             queue.insert(index, follow_up);
             return;
         }
@@ -1760,6 +1780,27 @@ fn push_follow_up(
                     | InternalAction::SkipCopiedCardEffectsIfCombatDone
                     | InternalAction::PlayCardCopy { .. }
             )
+        }) {
+            queue.insert(index, follow_up);
+            return;
+        }
+    }
+
+    if matches!(follow_up, InternalAction::DealThornsDamageToPlayer { .. }) {
+        // BeatOfDeathPower.onAfterUseCard addToBots its THORNS DamageAction at
+        // the start of UseCardAction, so it drains on the original card's action
+        // queue before GameActionManager pops a Double Tap / Necronomicon /
+        // Duplication Potion copy (or forced end-turn / parked top-draw card).
+        // Thus Runic Cube draws from Beat of Death #1 land in hand before
+        // PlayCardCopy runs hand.triggerOnOtherCardPlayed (A20H300046 s1273).
+        if let Some(index) = queue.iter().position(|action| {
+            is_copied_card_boundary(action)
+                || matches!(
+                    action,
+                    InternalAction::SettleForcedEndTurn
+                        | InternalAction::ResolveTopDrawCard { .. }
+                        | InternalAction::EndPlayTopCardResolution { .. }
+                )
         }) {
             queue.insert(index, follow_up);
             return;
@@ -2375,6 +2416,7 @@ fn apply_internal_action_with_defer(
         InternalAction::GainFasting { amount } => player_actions::gain_fasting(state, amount),
         InternalAction::GainLikeWater { amount } => player_actions::gain_like_water(state, amount),
         InternalAction::GainNirvana { amount } => player_actions::gain_nirvana(state, amount),
+        InternalAction::GainRushdown { amount } => player_actions::gain_rushdown(state, amount),
         InternalAction::GainRupture { amount } => player_actions::gain_rupture(state, amount),
         InternalAction::GainJuggernaut { amount } => player_actions::gain_juggernaut(state, amount),
         InternalAction::GainBrutality { amount } => player_actions::gain_brutality(state, amount),
@@ -4488,6 +4530,7 @@ fn is_play_top_deferred_power_gain(action: &InternalAction) -> bool {
             | InternalAction::GainBerserk { .. }
             | InternalAction::GainFasting { .. }
             | InternalAction::GainLikeWater { .. }
+            | InternalAction::GainRushdown { .. }
             | InternalAction::GainRupture { .. }
             | InternalAction::GainJuggernaut { .. }
             | InternalAction::GainBrutality { .. }
@@ -4994,7 +5037,8 @@ fn hand_select_allows_card(
         HandSelectPurpose::ArmamentsUpgrade => true,
         HandSelectPurpose::ForethoughtPutOnDraw
         | HandSelectPurpose::ForethoughtPutAnyOnDraw
-        | HandSelectPurpose::PreparedDiscard => true,
+        | HandSelectPurpose::PreparedDiscard
+        | HandSelectPurpose::SetupPutOnDraw => true,
         HandSelectPurpose::DualWieldCopy => dual_wield_select_allows_card(card),
     }
 }
@@ -5024,6 +5068,7 @@ pub fn confirm_hand_select_with_time_warp_policy(
                 | HandSelectPurpose::ForethoughtPutOnDraw
                 | HandSelectPurpose::ForethoughtPutAnyOnDraw
                 | HandSelectPurpose::DualWieldCopy
+                | HandSelectPurpose::SetupPutOnDraw
         );
     let mut handled_dead_branch_count = 0;
     match hand_select.purpose {
@@ -5052,6 +5097,13 @@ pub fn confirm_hand_select_with_time_warp_policy(
         }
         HandSelectPurpose::ForethoughtPutOnDraw => {
             confirm_forethought_select(
+                state,
+                hand_select.source_card_id,
+                required_hand_select_index(&hand_select)?,
+            )?;
+        }
+        HandSelectPurpose::SetupPutOnDraw => {
+            confirm_setup_select(
                 state,
                 hand_select.source_card_id,
                 required_hand_select_index(&hand_select)?,
@@ -5169,6 +5221,7 @@ fn confirm_hand_select_time_warp_status_lag(state: &mut CombatState) -> SimResul
         HandSelectPurpose::WarcryPutOnDraw
             | HandSelectPurpose::ThinkingAheadPutOnDraw
             | HandSelectPurpose::ForethoughtPutOnDraw
+            | HandSelectPurpose::SetupPutOnDraw
     ) {
         return Err(SimError::IllegalAction(
             "Time Warp status lag requires a put-on-deck hand select",
@@ -5409,7 +5462,8 @@ pub fn confirm_hand_select_without_retrieval(state: &mut CombatState) -> SimResu
         HandSelectPurpose::WarcryPutOnDraw
         | HandSelectPurpose::ThinkingAheadPutOnDraw
         | HandSelectPurpose::ForethoughtPutOnDraw
-        | HandSelectPurpose::ForethoughtPutAnyOnDraw => {
+        | HandSelectPurpose::ForethoughtPutAnyOnDraw
+        | HandSelectPurpose::SetupPutOnDraw => {
             let (hand_select, pending_actions) = state
                 .take_hand_select()
                 .ok_or(SimError::IllegalAction("no hand select is open"))?;
@@ -6468,6 +6522,41 @@ pub(super) fn move_forethought_selected_card_to_draw_bottom(
     }
     crate::combat::cost::reset_turn_only_card_cost(&mut card);
     state.piles.insert_draw_bottom(card);
+    Ok(())
+}
+
+fn confirm_setup_select(
+    state: &mut CombatState,
+    source_card_id: CardId,
+    index: usize,
+) -> SimResult<()> {
+    let card_id = state
+        .piles
+        .hand
+        .get(index)
+        .ok_or(SimError::IllegalAction("hand select index out of range"))?
+        .id;
+    if card_id == source_card_id {
+        return Err(SimError::IllegalAction("cannot choose Setup"));
+    }
+    move_setup_selected_card_to_draw_top(state, card_id)
+}
+
+pub(super) fn move_setup_selected_card_to_draw_top(
+    state: &mut CombatState,
+    card_id: CardId,
+) -> SimResult<()> {
+    let mut card = remove_card_from_pile(state, card_id, CardPile::Hand)?;
+    // SetupAction.update() sets `freeToPlayOnce = true` when `card.cost > 0`
+    // and then calls `moveToDeck(c, false)` (top of draw pile, resetting
+    // turn-only cost overrides).
+    let combat_cost =
+        crate::combat::cost::printed_card_cost(&card)? - card.blood_for_blood_cost_reduction;
+    if combat_cost > 0 {
+        card.free_to_play_once = true;
+    }
+    crate::combat::cost::reset_turn_only_card_cost(&mut card);
+    state.piles.push_draw_top(card);
     Ok(())
 }
 
@@ -22109,5 +22198,393 @@ mod tests {
             .iter()
             .chain(next.piles.draw_pile.iter())
             .any(|card| card.content_id == IMPATIENCE_ID));
+    }
+
+    #[test]
+    fn immolate_with_pain_and_runic_cube_shuffles_before_adding_burn() {
+        use crate::content::cards::{BURN_ID, IMMOLATE_ID};
+        use crate::relic::Relic;
+
+        let mut state = CombatState::cultist_fixture();
+        state.player.energy = 2;
+        state.player.hp = 50;
+        state.player.max_hp = 80;
+        state.player.authority.relics.push(Relic::RunicCube);
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), IMMOLATE_ID),
+            CardInstance::new(CardId::new(2), PAIN_ID),
+        ];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), DEFEND_R_ID),
+        ];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("play Immolate with Pain and Runic Cube");
+
+        assert_eq!(next.player.hp, 49);
+        assert_eq!(next.monsters[0].hp, 79);
+        assert_eq!(next.piles.draw_pile.len(), 1);
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .map(|c| c.content_id)
+                .collect::<Vec<_>>(),
+            vec![BURN_ID, IMMOLATE_ID],
+            "Runic Cube must shuffle pre-Burn discard before Immolate adds Burn and discards itself"
+        );
+    }
+
+    #[test]
+    fn anger_with_pain_and_runic_cube_shuffles_before_adding_copy() {
+        use crate::content::cards::ANGER_ID;
+        use crate::relic::Relic;
+
+        let mut state = CombatState::cultist_fixture();
+        state.player.energy = 1;
+        state.player.hp = 50;
+        state.player.max_hp = 80;
+        state.player.authority.relics.push(Relic::RunicCube);
+        state.monsters[0].hp = 100;
+        state.monsters[0].max_hp = 100;
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), ANGER_ID),
+            CardInstance::new(CardId::new(2), PAIN_ID),
+        ];
+        state.piles.draw_pile.clear();
+        state.piles.discard_pile = vec![
+            CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            CardInstance::new(CardId::new(4), DEFEND_R_ID),
+        ];
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("play Anger with Pain and Runic Cube");
+
+        assert_eq!(next.player.hp, 49);
+        assert_eq!(next.piles.draw_pile.len(), 1);
+        assert_eq!(
+            next.piles
+                .discard_pile
+                .iter()
+                .map(|c| c.content_id)
+                .collect::<Vec<_>>(),
+            vec![ANGER_ID, ANGER_ID],
+            "Runic Cube must shuffle pre-copy discard before Anger adds its copy and discards itself"
+        );
+    }
+
+    #[test]
+    fn setup_handles_empty_singleton_dazed_turn_cost_multi_and_upgrade() {
+        use crate::content::cards::{DAZED_ID, SETUP_ANY_COLOR_ID};
+
+        // Empty other hand: playable, no selection screen, discards Setup.
+        let mut empty = CombatState::cultist_fixture();
+        empty.player.energy = 1;
+        empty.piles.hand = vec![CardInstance::new(CardId::new(1), SETUP_ANY_COLOR_ID)];
+        empty.piles.draw_pile = vec![CardInstance::new(CardId::new(2), STRIKE_R_ID)];
+        empty.piles.discard_pile.clear();
+        let after_empty = apply_combat_action(
+            &empty,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Setup with empty remaining hand");
+        assert!(after_empty.hand_select().is_none());
+        assert_eq!(after_empty.player.energy, 0);
+        assert_eq!(after_empty.piles.discard_pile.len(), 1);
+        assert_eq!(
+            after_empty.piles.discard_pile[0].content_id,
+            SETUP_ANY_COLOR_ID
+        );
+
+        // Singleton other hand with cost > 0 and turn-only cost override:
+        // auto-places on top of draw, sets free_to_play_once, resets turn-only cost.
+        let mut singleton = CombatState::cultist_fixture();
+        singleton.player.energy = 1;
+        let mut bash = CardInstance::new(CardId::new(2), BASH_ID);
+        bash.temp_cost = Some(0);
+        bash.temp_cost_turn_only = true;
+        singleton.piles.hand = vec![CardInstance::new(CardId::new(1), SETUP_ANY_COLOR_ID), bash];
+        singleton.piles.draw_pile = vec![CardInstance::new(CardId::new(3), STRIKE_R_ID)];
+        singleton.piles.discard_pile.clear();
+        let after_singleton = apply_combat_action(
+            &singleton,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Setup singleton auto-places");
+        assert!(after_singleton.hand_select().is_none());
+        assert!(after_singleton.piles.hand.is_empty());
+        assert_eq!(after_singleton.piles.draw_pile.len(), 2);
+        let top = after_singleton.piles.draw_pile.last().expect("draw top");
+        assert_eq!(top.content_id, BASH_ID);
+        assert!(top.free_to_play_once);
+        assert_eq!(top.temp_cost, None);
+        assert!(!top.temp_cost_turn_only);
+
+        // Singleton Dazed (cost -2): auto-places on top of draw WITHOUT free_to_play_once.
+        let mut dazed_state = CombatState::cultist_fixture();
+        dazed_state.player.energy = 1;
+        dazed_state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), SETUP_ANY_COLOR_ID),
+            CardInstance::new(CardId::new(2), DAZED_ID),
+        ];
+        dazed_state.piles.draw_pile.clear();
+        dazed_state.piles.discard_pile.clear();
+        let after_dazed = apply_combat_action(
+            &dazed_state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Setup singleton Dazed");
+        assert!(!after_dazed.piles.draw_pile[0].free_to_play_once);
+
+        // Multi-card hand with upgraded Setup+: costs 0, opens HandSelect, puts chosen card on top.
+        let mut multi = CombatState::cultist_fixture();
+        multi.player.energy = 0;
+        let mut setup_plus = CardInstance::new(CardId::new(1), SETUP_ANY_COLOR_ID);
+        setup_plus.upgrades = 1;
+        multi.piles.hand = vec![
+            setup_plus,
+            CardInstance::new(CardId::new(2), DEFEND_R_ID),
+            CardInstance::new(CardId::new(3), BASH_ID),
+        ];
+        multi.piles.draw_pile = vec![CardInstance::new(CardId::new(4), STRIKE_R_ID)];
+        multi.piles.discard_pile.clear();
+        let mut after_multi = apply_combat_action(
+            &multi,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("Setup+ opens hand select");
+        assert_eq!(after_multi.player.energy, 0);
+        assert_eq!(
+            after_multi.hand_select().map(|s| s.purpose),
+            Some(HandSelectPurpose::SetupPutOnDraw)
+        );
+        choose_hand_select(&mut after_multi, 1).expect("choose Bash");
+        confirm_hand_select(&mut after_multi).expect("confirm Setup+");
+        assert_eq!(after_multi.piles.draw_pile.len(), 2);
+        let top = after_multi.piles.draw_pile.last().expect("draw top");
+        assert_eq!(top.content_id, BASH_ID);
+        assert!(top.free_to_play_once);
+        assert_eq!(after_multi.piles.hand.len(), 1);
+        assert_eq!(after_multi.piles.hand[0].content_id, DEFEND_R_ID);
+        assert_eq!(after_multi.piles.discard_pile.len(), 1);
+    }
+
+    #[test]
+    fn dash_and_dash_plus_gain_block_before_dealing_damage() {
+        use crate::content::cards::DASH_ANY_COLOR_ID;
+
+        for (upgrades, expected) in [(0u8, 10i32), (1u8, 13i32)] {
+            let mut state = CombatState::cultist_fixture();
+            state.player.energy = 2;
+            state.player.hp = 50;
+            state.player.max_hp = 80;
+            state.monsters[0].hp = 50;
+            state.monsters[0].max_hp = 50;
+            // Thorns (Spikes) hits back during DealDamage, so Dash must gain block first.
+            state.monsters[0].powers.spikes = 3;
+            let mut dash = CardInstance::new(CardId::new(1), DASH_ANY_COLOR_ID);
+            dash.upgrades = upgrades;
+            state.piles.hand = vec![dash];
+            state.piles.discard_pile.clear();
+
+            let next = apply_combat_action(
+                &state,
+                CombatAction::PlayCard {
+                    card_id: CardId::new(1),
+                    target: Some(state.monsters[0].id),
+                },
+            )
+            .expect("play Dash");
+
+            assert_eq!(next.player.energy, 0);
+            assert_eq!(next.monsters[0].hp, 50 - expected);
+            assert_eq!(next.player.hp, 50, "block from Dash must absorb Thorns");
+            assert_eq!(next.player.block, expected - 3);
+        }
+    }
+
+    #[test]
+    fn rushdown_and_rushdown_plus_draw_on_wrath_entry_only() {
+        use crate::content::cards::RUSHDOWN_ANY_COLOR_ID;
+
+        for (upgrades, starting_energy, expected_energy) in [(0u8, 1, 0), (1u8, 0, 0)] {
+            let mut state = CombatState::cultist_fixture();
+            state.player.energy = starting_energy;
+            let mut rushdown = CardInstance::new(CardId::new(1), RUSHDOWN_ANY_COLOR_ID);
+            rushdown.upgrades = upgrades;
+            state.piles.hand = vec![rushdown];
+            state.piles.draw_pile = vec![
+                CardInstance::new(CardId::new(2), STRIKE_R_ID),
+                CardInstance::new(CardId::new(3), DEFEND_R_ID),
+                CardInstance::new(CardId::new(4), STRIKE_R_ID),
+                CardInstance::new(CardId::new(5), DEFEND_R_ID),
+                CardInstance::new(CardId::new(6), STRIKE_R_ID),
+                CardInstance::new(CardId::new(7), DEFEND_R_ID),
+            ];
+            state.piles.discard_pile.clear();
+
+            let mut next = apply_combat_action(
+                &state,
+                CombatAction::PlayCard {
+                    card_id: CardId::new(1),
+                    target: None,
+                },
+            )
+            .expect("play Rushdown");
+
+            assert_eq!(next.player.energy, expected_energy);
+            assert_eq!(next.player.powers.rushdown, 2);
+            assert!(next.piles.discard_pile.is_empty());
+
+            // Neutral -> Wrath draws 2.
+            let follow_ups = player_actions::enter_wrath(&mut next).expect("Neutral -> Wrath");
+            assert_eq!(follow_ups, vec![InternalAction::DrawCards { count: 2 }]);
+
+            // Wrath -> Wrath is a no-op (no draw).
+            let noop = player_actions::enter_wrath(&mut next).expect("Wrath -> Wrath");
+            assert!(noop.is_empty());
+
+            // Calm -> Wrath draws 2.
+            let _ = player_actions::enter_calm(&mut next).expect("Wrath -> Calm");
+            let from_calm = player_actions::enter_wrath(&mut next).expect("Calm -> Wrath");
+            assert!(from_calm.contains(&InternalAction::DrawCards { count: 2 }));
+
+            // Divinity -> Wrath draws 2.
+            let _ = player_actions::enter_divinity(&mut next).expect("Wrath -> Divinity");
+            let from_div = player_actions::enter_wrath(&mut next).expect("Divinity -> Wrath");
+            assert_eq!(from_div, vec![InternalAction::DrawCards { count: 2 }]);
+        }
+    }
+
+    #[test]
+    fn true_grit_with_pain_and_runic_cube_draws_before_random_exhaust() {
+        use crate::content::cards::{BURN_ID, TRUE_GRIT_ID};
+        use crate::relic::Relic;
+
+        let mut state = CombatState::cultist_fixture();
+        state.player.energy = 1;
+        state.player.hp = 50;
+        state.player.max_hp = 80;
+        state.player.authority.relics.push(Relic::RunicCube);
+        state.piles.hand = vec![
+            CardInstance::new(CardId::new(1), TRUE_GRIT_ID),
+            CardInstance::new(CardId::new(2), PAIN_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+        ];
+        // Burn on top of draw pile. Runic Cube draws Burn into hand BEFORE
+        // True Grit's random exhaust runs, so the random pick rolls over 3
+        // remaining cards (Pain, Defend_R, Burn) instead of 2 (Pain, Defend_R).
+        state.piles.draw_pile = vec![CardInstance::new(CardId::new(4), BURN_ID)];
+        state.piles.discard_pile.clear();
+
+        let mut expected_rng = state.rng.card_random_rng.clone();
+        let expected_pick = expected_rng.random_int(2) as usize;
+        let expected_exhausted = match expected_pick {
+            0 => PAIN_ID,
+            1 => DEFEND_R_ID,
+            _ => BURN_ID,
+        };
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("play True Grit with Pain and Runic Cube");
+
+        assert_eq!(next.player.hp, 49);
+        assert!(
+            next.piles.draw_pile.is_empty(),
+            "Runic Cube must draw Burn before True Grit random exhaust"
+        );
+        assert_eq!(next.piles.hand.len(), 2);
+        assert_eq!(
+            next.piles.exhaust_pile[0].content_id, expected_exhausted,
+            "random exhaust must pick from the post-Cube 3-card hand"
+        );
+        assert_eq!(next.rng.card_random_rng, expected_rng);
+        assert_eq!(next.piles.discard_pile.len(), 1);
+        assert_eq!(next.piles.discard_pile[0].content_id, TRUE_GRIT_ID);
+    }
+
+    #[test]
+    fn beat_of_death_runic_cube_draw_pain_triggers_on_double_tap_copy() {
+        use crate::content::cards::BITE_ID;
+        use crate::content::monsters::CORRUPT_HEART_ID;
+        use crate::relic::Relic;
+
+        let mut state = CombatState::cultist_fixture();
+        state.player.energy = 1;
+        state.player.hp = 50;
+        state.player.max_hp = 80;
+        state.player.powers.rupture = 2;
+        state.double_tap_pending = 1;
+        state.player.authority.relics.push(Relic::RunicCube);
+        state.monsters[0].content_id = CORRUPT_HEART_ID;
+        state.monsters[0].hp = 500;
+        state.monsters[0].max_hp = 500;
+        state.monsters[0].powers.beat_of_death = 2;
+        state.piles.hand = vec![CardInstance::new(CardId::new(1), BITE_ID)];
+        // Draw pile is bottom -> top: Beat of Death #1 draws Pain, Double Tap
+        // copy triggers Pain (Rupture +2, Runic Cube draws Defend_R), then
+        // Beat of Death #2 draws Strike_R.
+        state.piles.draw_pile = vec![
+            CardInstance::new(CardId::new(2), STRIKE_R_ID),
+            CardInstance::new(CardId::new(3), DEFEND_R_ID),
+            CardInstance::new(CardId::new(4), PAIN_ID),
+        ];
+        state.piles.discard_pile.clear();
+
+        let next = apply_combat_action(
+            &state,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: Some(state.monsters[0].id),
+            },
+        )
+        .expect("play Bite with Double Tap vs Beat of Death");
+
+        // 50 + 2 (Bite #1 heal) - 2 (Beat #1) - 1 (Pain on copy) + 2 (Bite #2) - 2 (Beat #2) = 49
+        assert_eq!(next.player.hp, 49);
+        assert_eq!(next.player.powers.strength, 2);
+        assert!(next.piles.draw_pile.is_empty());
+        assert_eq!(
+            next.piles
+                .hand
+                .iter()
+                .map(|c| c.content_id)
+                .collect::<Vec<_>>(),
+            vec![PAIN_ID, DEFEND_R_ID, STRIKE_R_ID]
+        );
     }
 }

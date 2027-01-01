@@ -22,7 +22,7 @@ use crate::{
         CLOTHESLINE_PLUS_ID, COLD_SNAP_ANY_COLOR_ID, COMBUST_ID, COMBUST_PLUS_ID,
         COMPILE_DRIVER_ANY_COLOR_ID, CORRUPTION_ID, CORRUPTION_PLUS_ID,
         CRIPPLING_CLOUD_ANY_COLOR_ID, DAGGER_SPRAY_ANY_COLOR_ID, DARK_EMBRACE_ID,
-        DARK_EMBRACE_PLUS_ID, DARK_SHACKLES_ID, DARK_SHACKLES_PLUS_ID, DAZED_ID,
+        DARK_EMBRACE_PLUS_ID, DARK_SHACKLES_ID, DARK_SHACKLES_PLUS_ID, DASH_ANY_COLOR_ID, DAZED_ID,
         DEADLY_POISON_ANY_COLOR_ID, DEEP_BREATH_ID, DEEP_BREATH_PLUS_ID, DEFEND_R_ID,
         DEFEND_R_PLUS_ID, DEMON_FORM_ID, DEMON_FORM_PLUS_ID, DISARM_ID, DISARM_PLUS_ID,
         DISCOVERY_ID, DISCOVERY_PLUS_ID, DISTRACTION_ANY_COLOR_ID, DOPPELGANGER_ANY_COLOR_ID,
@@ -54,22 +54,22 @@ use crate::{
         QUICK_SLASH_ANY_COLOR_ID, RAGE_ID, RAGE_PLUS_ID, RAMPAGE_ID, RAMPAGE_PLUS_ID, REAPER_ID,
         REAPER_PLUS_ID, RECKLESS_CHARGE_ID, RECKLESS_CHARGE_PLUS_ID, RECYCLE_ANY_COLOR_ID,
         RIP_AND_TEAR_ANY_COLOR_ID, RITUAL_DAGGER_ID, RUPTURE_ID, RUPTURE_PLUS_ID,
-        SADISTIC_NATURE_ID, SADISTIC_NATURE_PLUS_ID, SANDS_OF_TIME_ID, SANDS_OF_TIME_PLUS_ID,
-        SEARING_BLOW_ID, SEARING_BLOW_PLUS_ID, SECOND_WIND_ID, SECOND_WIND_PLUS_ID,
-        SECRET_TECHNIQUE_ID, SECRET_TECHNIQUE_PLUS_ID, SECRET_WEAPON_ID, SECRET_WEAPON_PLUS_ID,
-        SEEING_RED_ID, SEEING_RED_PLUS_ID, SEVER_SOUL_ID, SEVER_SOUL_PLUS_ID, SHIV_ANY_COLOR_ID,
-        SHOCKWAVE_ID, SHOCKWAVE_PLUS_ID, SHRUG_IT_OFF_ID, SHRUG_IT_OFF_PLUS_ID,
-        SKEWER_ANY_COLOR_ID, SKIM_ANY_COLOR_ID, SLIMED_ID, SPOT_WEAKNESS_ID, SPOT_WEAKNESS_PLUS_ID,
-        STACK_ANY_COLOR_ID, STEAM_BARRIER_ANY_COLOR_ID, STORM_OF_STEEL_ANY_COLOR_ID,
-        STREAMLINE_ANY_COLOR_ID, STRIKE_R_ID, STRIKE_R_PLUS_ID, SWIFT_STRIKE_ID,
-        SWIFT_STRIKE_PLUS_ID, SWORD_BOOMERANG_ID, SWORD_BOOMERANG_PLUS_ID, TEMPEST_ANY_COLOR_ID,
-        THE_BOMB_ID, THE_BOMB_PLUS_ID, THE_BOMB_TURNS, THINKING_AHEAD_ID, THINKING_AHEAD_PLUS_ID,
-        THIRD_EYE_ANY_COLOR_ID, THUNDERCLAP_ID, THUNDERCLAP_PLUS_ID, TRANQUILITY_ANY_COLOR_ID,
-        TRANSMUTATION_ID, TRANSMUTATION_PLUS_ID, TRIP_ID, TRIP_PLUS_ID, TRUE_GRIT_ID,
-        TRUE_GRIT_PLUS_ID, TWIN_STRIKE_ID, TWIN_STRIKE_PLUS_ID, UNLOAD_ANY_COLOR_ID, UPPERCUT_ID,
-        UPPERCUT_PLUS_ID, VIOLENCE_ID, VIOLENCE_PLUS_ID, WALLOP_ANY_COLOR_ID, WARCRY_ID,
-        WARCRY_PLUS_ID, WHIRLWIND_ID, WHIRLWIND_PLUS_ID, WILD_STRIKE_ID, WILD_STRIKE_PLUS_ID,
-        WOUND_ID,
+        RUSHDOWN_ANY_COLOR_ID, SADISTIC_NATURE_ID, SADISTIC_NATURE_PLUS_ID, SANDS_OF_TIME_ID,
+        SANDS_OF_TIME_PLUS_ID, SEARING_BLOW_ID, SEARING_BLOW_PLUS_ID, SECOND_WIND_ID,
+        SECOND_WIND_PLUS_ID, SECRET_TECHNIQUE_ID, SECRET_TECHNIQUE_PLUS_ID, SECRET_WEAPON_ID,
+        SECRET_WEAPON_PLUS_ID, SEEING_RED_ID, SEEING_RED_PLUS_ID, SETUP_ANY_COLOR_ID,
+        SEVER_SOUL_ID, SEVER_SOUL_PLUS_ID, SHIV_ANY_COLOR_ID, SHOCKWAVE_ID, SHOCKWAVE_PLUS_ID,
+        SHRUG_IT_OFF_ID, SHRUG_IT_OFF_PLUS_ID, SKEWER_ANY_COLOR_ID, SKIM_ANY_COLOR_ID, SLIMED_ID,
+        SPOT_WEAKNESS_ID, SPOT_WEAKNESS_PLUS_ID, STACK_ANY_COLOR_ID, STEAM_BARRIER_ANY_COLOR_ID,
+        STORM_OF_STEEL_ANY_COLOR_ID, STREAMLINE_ANY_COLOR_ID, STRIKE_R_ID, STRIKE_R_PLUS_ID,
+        SWIFT_STRIKE_ID, SWIFT_STRIKE_PLUS_ID, SWORD_BOOMERANG_ID, SWORD_BOOMERANG_PLUS_ID,
+        TEMPEST_ANY_COLOR_ID, THE_BOMB_ID, THE_BOMB_PLUS_ID, THE_BOMB_TURNS, THINKING_AHEAD_ID,
+        THINKING_AHEAD_PLUS_ID, THIRD_EYE_ANY_COLOR_ID, THUNDERCLAP_ID, THUNDERCLAP_PLUS_ID,
+        TRANQUILITY_ANY_COLOR_ID, TRANSMUTATION_ID, TRANSMUTATION_PLUS_ID, TRIP_ID, TRIP_PLUS_ID,
+        TRUE_GRIT_ID, TRUE_GRIT_PLUS_ID, TWIN_STRIKE_ID, TWIN_STRIKE_PLUS_ID, UNLOAD_ANY_COLOR_ID,
+        UPPERCUT_ID, UPPERCUT_PLUS_ID, VIOLENCE_ID, VIOLENCE_PLUS_ID, WALLOP_ANY_COLOR_ID,
+        WARCRY_ID, WARCRY_PLUS_ID, WHIRLWIND_ID, WHIRLWIND_PLUS_ID, WILD_STRIKE_ID,
+        WILD_STRIKE_PLUS_ID, WOUND_ID,
     },
     content::shop_pool::{
         colorless_discovery_pool, ironclad_combat_attack_discovery_pool,
@@ -618,6 +618,14 @@ fn play_card_queue_with_energy_on_use(
         HOLOGRAM_ANY_COLOR_ID => hologram_queue(state, card_id, *card, definition),
         FASTING_ANY_COLOR_ID => fasting_queue(card_id, *card),
         LIKE_WATER_ANY_COLOR_ID => like_water_queue(card_id, *card),
+        SETUP_ANY_COLOR_ID => setup_queue(card_id),
+        DASH_ANY_COLOR_ID => dash_queue(
+            card_id,
+            target.expect("validated Dash has a target"),
+            *card,
+            definition,
+        ),
+        RUSHDOWN_ANY_COLOR_ID => rushdown_queue(card_id),
         EQUILIBRIUM_ANY_COLOR_ID => {
             state.player.retain_hand_next_turn = true;
             equilibrium_queue(card_id, *card, definition)
@@ -820,7 +828,8 @@ pub(super) fn play_top_draw_card_queue(
                 purpose: HandSelectPurpose::WarcryPutOnDraw
                     | HandSelectPurpose::ThinkingAheadPutOnDraw
                     | HandSelectPurpose::ForethoughtPutOnDraw
-                    | HandSelectPurpose::ForethoughtPutAnyOnDraw,
+                    | HandSelectPurpose::ForethoughtPutAnyOnDraw
+                    | HandSelectPurpose::SetupPutOnDraw,
             } if *source_card_id == card.id
         )
     });
@@ -895,7 +904,8 @@ pub(super) fn play_top_draw_card_queue(
                             | crate::combat::HandSelectPurpose::ForethoughtPutAnyOnDraw
                             | crate::combat::HandSelectPurpose::WarcryPutOnDraw
                             | crate::combat::HandSelectPurpose::ThinkingAheadPutOnDraw
-                            | crate::combat::HandSelectPurpose::PreparedDiscard,
+                            | crate::combat::HandSelectPurpose::PreparedDiscard
+                            | crate::combat::HandSelectPurpose::SetupPutOnDraw,
                     } if *source_card_id == card.id
                 )
             }));
@@ -1524,6 +1534,7 @@ fn duplicated_card_effect(action: InternalAction, card_id: CardId) -> Option<Int
                     | HandSelectPurpose::ThinkingAheadPutOnDraw
                     | HandSelectPurpose::ForethoughtPutOnDraw
                     | HandSelectPurpose::ForethoughtPutAnyOnDraw
+                    | HandSelectPurpose::SetupPutOnDraw
             ) =>
         {
             Some(InternalAction::AwaitCopiedHandSelect { purpose })
@@ -3724,6 +3735,58 @@ fn like_water_queue(card_id: CardId, card: CardInstance) -> SimResult<VecDeque<I
         InternalAction::PlayCard { card_id },
         InternalAction::SpendCardEnergy { card_id },
         InternalAction::GainLikeWater { amount },
+        InternalAction::RemoveCard {
+            card_id,
+            from: CardPile::Hand,
+        },
+    ]))
+}
+
+fn setup_queue(card_id: CardId) -> SimResult<VecDeque<InternalAction>> {
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::AwaitHandSelect {
+            source_card_id: card_id,
+            purpose: HandSelectPurpose::SetupPutOnDraw,
+        },
+    ]))
+}
+
+fn dash_queue(
+    card_id: CardId,
+    target: MonsterId,
+    card: CardInstance,
+    definition: &CardDefinition,
+) -> SimResult<VecDeque<InternalAction>> {
+    let bonus = 3 * i32::from(card.upgrades > 0);
+    let block = required_block(definition)? + bonus;
+    let damage = required_damage(definition)? + bonus;
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        // Dash.use() queues GainBlockAction before DamageAction.
+        InternalAction::GainBlock { amount: block },
+        InternalAction::DealDamage {
+            info: DamageInfo {
+                source: DamageSource::Card(card_id),
+                target,
+                amount: damage,
+            },
+        },
+        InternalAction::MoveCard {
+            card_id,
+            from: CardPile::Hand,
+            to: card_move_destination(definition),
+        },
+    ]))
+}
+
+fn rushdown_queue(card_id: CardId) -> SimResult<VecDeque<InternalAction>> {
+    Ok(VecDeque::from([
+        InternalAction::PlayCard { card_id },
+        InternalAction::SpendCardEnergy { card_id },
+        InternalAction::GainRushdown { amount: 2 },
         InternalAction::RemoveCard {
             card_id,
             from: CardPile::Hand,

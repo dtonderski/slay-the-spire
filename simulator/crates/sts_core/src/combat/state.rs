@@ -387,6 +387,7 @@ pub enum HandSelectPurpose {
     ThinkingAheadPutOnDraw,
     PreparedDiscard,
     DualWieldCopy,
+    SetupPutOnDraw,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

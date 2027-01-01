@@ -8,7 +8,7 @@ use sts_env::{
 
 use crate::crypto_rng::blake2b_8_u64_le;
 
-pub const N_CARDS: usize = 334;
+pub const N_CARDS: usize = 337;
 pub const N_MONSTERS: usize = 62;
 pub const N_RELICS: usize = 157;
 pub const N_POWERS: usize = 76;
@@ -360,6 +360,9 @@ pub static CARD_KEYS: [&str; N_CARDS] = [
     "PERSEVERANCE",
     "STACK",
     "TEMPEST",
+    "DASH",
+    "RUSHDOWN",
+    "SETUP",
 ];
 
 pub static MONSTER_KEYS: [&str; N_MONSTERS] = [

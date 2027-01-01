@@ -198,7 +198,8 @@ pub(super) fn await_hand_select(
             | HandSelectPurpose::ThinkingAheadPutOnDraw
             | HandSelectPurpose::ForethoughtPutOnDraw
             | HandSelectPurpose::ForethoughtPutAnyOnDraw
-            | HandSelectPurpose::PreparedDiscard,
+            | HandSelectPurpose::PreparedDiscard
+            | HandSelectPurpose::SetupPutOnDraw,
     ) {
         // UseCardAction has already moved the source to limbo / cardInUse.
         // The internal stand-in must leave hand while the screen is open so
@@ -211,6 +212,32 @@ pub(super) fn await_hand_select(
         {
             let source = state.piles.hand.remove(index);
             state.piles.limbo.push(source);
+        }
+    }
+    if purpose == HandSelectPurpose::SetupPutOnDraw {
+        // SetupAction.update(): empty hand finishes immediately; singleton hand
+        // auto-places getTopCard on top of draw pile without opening a screen.
+        if state.piles.hand.is_empty() {
+            let force_exhaust = state.play_top_force_exhaust_active;
+            state.play_top_force_exhaust_active = false;
+            return Ok(vec![
+                crate::action::InternalAction::SettleStagedSourceCard {
+                    card_id: source_card_id,
+                    force_exhaust,
+                },
+            ]);
+        }
+        if state.piles.hand.len() == 1 {
+            let target_id = state.piles.hand[0].id;
+            super::move_setup_selected_card_to_draw_top(state, target_id)?;
+            let force_exhaust = state.play_top_force_exhaust_active;
+            state.play_top_force_exhaust_active = false;
+            return Ok(vec![
+                crate::action::InternalAction::SettleStagedSourceCard {
+                    card_id: source_card_id,
+                    force_exhaust,
+                },
+            ]);
         }
     }
     if purpose == HandSelectPurpose::PreparedDiscard {
@@ -540,6 +567,16 @@ pub(super) fn await_copied_hand_select(
         if purpose == HandSelectPurpose::ForethoughtPutOnDraw && state.piles.hand.len() == 1 {
             let card_id = state.piles.hand[0].id;
             move_forethought_selected_card_to_draw_bottom(state, card_id)?;
+            return Ok(Vec::new());
+        }
+    }
+    if purpose == HandSelectPurpose::SetupPutOnDraw {
+        if state.piles.hand.is_empty() {
+            return Ok(Vec::new());
+        }
+        if state.piles.hand.len() == 1 {
+            let card_id = state.piles.hand[0].id;
+            super::move_setup_selected_card_to_draw_top(state, card_id)?;
             return Ok(Vec::new());
         }
     }

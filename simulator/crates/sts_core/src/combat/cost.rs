@@ -78,6 +78,8 @@ pub(crate) fn printed_card_cost(card: &CardInstance) -> SimResult<i32> {
                         | crate::content::cards::RECYCLE_ANY_COLOR_ID
                         | crate::content::cards::DISTRACTION_ANY_COLOR_ID
                         | crate::content::cards::MASTER_REALITY_ANY_COLOR_ID
+                        | crate::content::cards::SETUP_ANY_COLOR_ID
+                        | crate::content::cards::RUSHDOWN_ANY_COLOR_ID
                 )
             {
                 0

@@ -1349,6 +1349,10 @@ pub fn any_color_reward_card_key_from_identity(identity: &str) -> Option<&'stati
     if normalized == "fasting2" {
         normalized = "fasting".to_owned();
     }
+    // Vanilla Watcher Rushdown uses cardID `Adaptation`.
+    if normalized == "adaptation" {
+        normalized = "rushdown".to_owned();
+    }
     // CommunicationMod exports Silent Sneaky Strike as id `Underhanded Strike`.
     if normalized == "underhandedstrike" {
         normalized = "sneakystrike".to_owned();

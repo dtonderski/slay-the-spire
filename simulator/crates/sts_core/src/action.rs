@@ -472,6 +472,9 @@ pub enum InternalAction {
     GainNirvana {
         amount: i32,
     },
+    GainRushdown {
+        amount: i32,
+    },
     GainRupture {
         amount: i32,
     },
