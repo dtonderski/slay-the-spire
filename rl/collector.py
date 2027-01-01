@@ -520,6 +520,7 @@ def collect_episodes(
     max_actions: int | None = None,
     env_master_seed: int = 20261230,
     record_steps: bool = True,
+    ascension: int = 0,
 ) -> CollectedBatch:
     """Cooperatively batch actor forwards across all seeds using parallel Rust numeric_steps."""
     if objective not in ("act1", "heart"):
@@ -531,7 +532,12 @@ def collect_episodes(
 
     runners: list[_EpisodeRunner] = []
     for seed, pseed in zip(seeds, policy_seeds, strict=True):
-        state = State.new(seed, ascension=0, final_act=final_act, training_rng_seed=episode_environment_seed(env_master_seed, seed))
+        state = State.new(
+            seed,
+            ascension=ascension,
+            final_act=final_act,
+            training_rng_seed=episode_environment_seed(env_master_seed, seed),
+        )
         r = _EpisodeRunner(seed=seed, objective=objective, state=state, decision=state.decision(), py_rng=random.Random(pseed))
         r.advance_forced(limit)
         runners.append(r)

@@ -35,9 +35,12 @@ clear rate, then fewer cutoffs, then mean reward. Keep final test seeds separate
 from both training and checkpoint selection. Local outputs under `rl/wandb/<run-id>/`
 include `config.json`, `metrics.jsonl`, `best.pt` and `latest.pt`. Checkpoints
 (`best.pt`, `latest.pt`, and `ckpt_upd_<NNNN>.pt`) also store optimizer state
-dicts under `"optimizers"`: `{"joint": ...}` under `--shared-transformer`, or
-`combat_actor`, `combat_critic`, `macro_actor`, and `macro_critic` otherwise
-(`macro_critic` is omitted under `--shared-macro-backbone`).
+dicts under `"optimizers"` (`{"joint": ...}` under `--shared-transformer`, or
+`combat_actor`, `combat_critic`, `macro_actor`, and `macro_critic` otherwise,
+omitting `macro_critic` under `--shared-macro-backbone`), RNG states under
+`"rng_state"`, and training progress under `"progress"`. Pass `--resume <path>`
+to resume a run with restored weights, optimizers, RNG, progress, `metrics.jsonl`
+append, and W&B run continuation.
 
 Rollout collection runs in a native Rust worker pool (`rl/sts_rollout`, built
 automatically by `uv sync --project rl`) that steps games, encodes combat and

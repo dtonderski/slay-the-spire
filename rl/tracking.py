@@ -135,6 +135,8 @@ class WandbTracker:
         tags: list[str],
         config: dict[str, Any],
         out_dir: Path,
+        run_id: str | None = None,
+        resume: str | None = None,
         wandb_module: Any | None = None,
     ) -> None:
         self._run: Any | None = None
@@ -146,18 +148,27 @@ class WandbTracker:
             wb = wandb_module
             if wb is None:
                 import wandb as wb  # type: ignore[no-redef]
-            self._run = wb.init(
-                project=project,
-                name=name,
-                group=group,
-                tags=tags,
-                config=config,
-                dir=str(out_dir),
-                mode=mode,
-            )
+            init_kwargs: dict[str, Any] = {
+                "project": project,
+                "name": name,
+                "group": group,
+                "tags": tags,
+                "config": config,
+                "dir": str(out_dir),
+                "mode": mode,
+            }
+            if run_id is not None:
+                init_kwargs["id"] = run_id
+            if resume is not None:
+                init_kwargs["resume"] = resume
+            self._run = wb.init(**init_kwargs)
         except Exception as exc:
             self._warn_once("init", exc)
             self._run = None
+
+    @property
+    def run_id(self) -> str | None:
+        return getattr(self._run, "id", None) if self._run is not None else None
 
     def _warn_once(self, op: str, exc: Exception) -> None:
         if op not in self._warned_ops:

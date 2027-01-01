@@ -164,6 +164,45 @@ def parse_actor_residual_scale(raw: str, layers: int) -> float:
     return val
 
 
+def _capture_rng_state(py_rng: random.Random, np_rng: np.random.Generator, device: torch.device) -> dict[str, object]:
+    return {
+        "python": py_rng.getstate(),
+        "numpy": np_rng.bit_generator.state,
+        "torch": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+    }
+
+
+def _restore_rng_state(
+    rng_state: dict[str, object],
+    py_rng: random.Random,
+    np_rng: np.random.Generator,
+    device: torch.device,
+) -> None:
+    py_st = rng_state.get("python")
+    if isinstance(py_st, tuple):
+        py_rng.setstate(py_st)
+    np_st = rng_state.get("numpy")
+    if isinstance(np_st, dict):
+        np_rng.bit_generator.state = np_st
+    t_state = rng_state.get("torch")
+    if isinstance(t_state, torch.Tensor):
+        torch.set_rng_state(t_state.cpu().to(torch.uint8))
+    if device.type == "cuda":
+        c_state = rng_state.get("torch_cuda")
+        if isinstance(c_state, torch.Tensor):
+            torch.cuda.set_rng_state(c_state.cpu().to(torch.uint8), device)
+
+
+def _load_optimizer_state(opt: torch.optim.Optimizer, state_dict: dict, device: torch.device) -> None:
+    opt.load_state_dict(state_dict)
+    for st in opt.state.values():
+        if isinstance(st, dict):
+            for k, v in list(st.items()):
+                if isinstance(v, torch.Tensor):
+                    st[k] = v.to(device=device)
+
+
 def save_checkpoint(
     path: Path,
     *,
@@ -179,6 +218,8 @@ def save_checkpoint(
     combat_critic_opt: torch.optim.Optimizer | None = None,
     macro_actor_opt: torch.optim.Optimizer | None = None,
     macro_critic_opt: torch.optim.Optimizer | None = None,
+    rng_state: dict[str, object] | None = None,
+    progress: dict[str, object] | None = None,
 ) -> None:
     optimizers: dict[str, dict] = {}
     if joint_opt is not None:
@@ -204,6 +245,10 @@ def save_checkpoint(
     }
     if optimizers:
         payload["optimizers"] = optimizers
+    if rng_state is not None:
+        payload["rng_state"] = rng_state
+    if progress is not None:
+        payload["progress"] = progress
 
     tmp = path.with_suffix(".tmp")
     torch.save(payload, tmp)
@@ -292,6 +337,12 @@ def main(argv: list[str] | None = None) -> None:
         help="PPO encoder compute precision on CUDA (rollouts and baseline eval always run in FP32)",
     )
     p.add_argument("--no-compile", action="store_true", help="Disable torch.compile on CUDA encoders")
+    p.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Resume training from a saved checkpoint (restores weights, optimizers, RNG, and training progress)",
+    )
     args = p.parse_args(argv)
 
     if args.macro_logit_cap is not None and args.macro_logit_cap <= 0.0:
@@ -333,8 +384,31 @@ def main(argv: list[str] | None = None) -> None:
     val_seeds = load_validation_seeds(args.validation_seeds)
     val_seed_set = set(val_seeds)
 
+    resume_ckpt: dict | None = None
+    if args.resume is not None:
+        if not args.resume.exists():
+            raise FileNotFoundError(f"--resume checkpoint not found: {args.resume}")
+        resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        rcfg = resume_ckpt.get("config", {})
+        checks = [
+            ("objective", rcfg.get("objective"), objective),
+            ("width", rcfg.get("width"), args.width),
+            ("layers", rcfg.get("layers"), args.layers),
+            ("combat_scorer", rcfg.get("combat_scorer", "dot"), args.combat_scorer),
+            ("shared_transformer", bool(rcfg.get("shared_transformer", False)), args.shared_transformer),
+            ("shared_macro_backbone", bool(rcfg.get("shared_macro_backbone", False)), args.shared_macro_backbone),
+        ]
+        for fname, old_v, new_v in checks:
+            if old_v is not None and old_v != new_v:
+                raise ValueError(f"--resume mismatch on {fname}: checkpoint={old_v!r} vs cli={new_v!r}")
+        old_rs = float(rcfg.get("effective_actor_residual_scale", 1.0))
+        if abs(old_rs - actor_residual_scale) > 1e-9:
+            raise ValueError(
+                f"--resume mismatch on effective_actor_residual_scale: checkpoint={old_rs!r} vs cli={actor_residual_scale!r}"
+            )
+
     out_dir = args.output_root / args.run_id
-    out_dir.mkdir(parents=True, exist_ok=False)
+    out_dir.mkdir(parents=True, exist_ok=(resume_ckpt is not None))
 
     if args.shared_transformer:
         combat_actor = CombatActor(width=args.width, layers=args.layers, scorer=args.combat_scorer).to(device)
@@ -442,6 +516,35 @@ def main(argv: list[str] | None = None) -> None:
         macro_actor_opt = torch.optim.Adam(macro_actor.parameters(), lr=lr_actor, fused=use_fused)
         macro_critic_opt = torch.optim.Adam(macro_critic.parameters(), lr=args.lr_critic, fused=use_fused)
 
+    if args.shared_transformer:
+        if joint_opt is None:
+            raise RuntimeError("Missing joint_opt for shared transformer")
+    if resume_ckpt is not None:
+        combat_actor.load_state_dict(resume_ckpt["combat_actor"], strict=True)
+        combat_critic.load_state_dict(resume_ckpt["combat_critic"], strict=True)
+        macro_actor.load_state_dict(resume_ckpt["macro_actor"], strict=True)
+        macro_critic.load_state_dict(resume_ckpt["macro_critic"], strict=True)
+        opts_sd = resume_ckpt.get("optimizers")
+        if not isinstance(opts_sd, dict) or not opts_sd:
+            raise ValueError(f"--resume checkpoint {args.resume} has no saved optimizer states")
+        if joint_opt is not None:
+            if "joint" not in opts_sd:
+                raise ValueError(f"--resume checkpoint {args.resume} missing 'joint' optimizer state")
+            _load_optimizer_state(joint_opt, opts_sd["joint"], device)
+        else:
+            for key, opt_obj in (
+                ("combat_actor", combat_actor_opt),
+                ("combat_critic", combat_critic_opt),
+                ("macro_actor", macro_actor_opt),
+                ("macro_critic", macro_critic_opt),
+            ):
+                if opt_obj is not None:
+                    if key not in opts_sd:
+                        raise ValueError(f"--resume checkpoint {args.resume} missing {key!r} optimizer state")
+                    _load_optimizer_state(opt_obj, opts_sd[key], device)
+        if isinstance(resume_ckpt.get("rng_state"), dict):
+            _restore_rng_state(resume_ckpt["rng_state"], py_rng, np_rng, device)
+
     wandb_group = derive_wandb_group(args.issue, args.wandb_group)
     cli_config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     cli_config["max_actions"] = max_actions
@@ -488,6 +591,8 @@ def main(argv: list[str] | None = None) -> None:
         tags.append(f"scorer:{args.combat_scorer}")
     if actor_residual_scale != 1.0:
         tags.append(f"res_scale:{actor_residual_scale:.4f}")
+    resume_prog: dict = resume_ckpt.get("progress", {}) if (resume_ckpt is not None and isinstance(resume_ckpt.get("progress"), dict)) else {}
+    resume_wandb_id = resume_prog.get("wandb_run_id") if isinstance(resume_prog.get("wandb_run_id"), str) else None
     tracker = WandbTracker(
         mode=args.wandb_mode,
         project=args.wandb_project,
@@ -496,6 +601,8 @@ def main(argv: list[str] | None = None) -> None:
         tags=tags,
         config=config,
         out_dir=out_dir,
+        run_id=resume_wandb_id,
+        resume="allow" if resume_wandb_id is not None else None,
     )
     if tracker.run_url:
         print(
@@ -516,13 +623,26 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     started = time.monotonic()
-    deadline = started + args.max_hours * 3600.0 if args.max_hours is not None else math.inf
+    elapsed_offset_s = float(resume_prog.get("elapsed_s", 0.0)) if resume_ckpt is not None else 0.0
+    deadline = (
+        started + max(0.0, args.max_hours * 3600.0 - elapsed_offset_s)
+        if args.max_hours is not None
+        else math.inf
+    )
     metrics_path = out_dir / "metrics.jsonl"
-    best_key: tuple[float, ...] | None = None
-    optimizer_updates = 0
-    skipped_batches = 0
-    total_train_episodes = 0
-    last_iteration = 0
+    raw_bk = resume_prog.get("best_key") if resume_ckpt is not None else None
+    best_key: tuple[float, ...] | None = tuple(float(v) for v in raw_bk) if isinstance(raw_bk, (list, tuple)) else None
+    start_iteration = int(resume_ckpt["iteration"]) if resume_ckpt is not None else 0
+    optimizer_updates = int(resume_ckpt["updates"]) if resume_ckpt is not None else 0
+    skipped_batches = int(resume_prog.get("skipped_batches", 0)) if resume_ckpt is not None else 0
+    total_train_episodes = int(resume_prog.get("total_train_episodes", 0)) if resume_ckpt is not None else 0
+    last_iteration = start_iteration
+    if resume_ckpt is not None:
+        print(
+            f"[RESUME] Loaded {args.resume} (it={start_iteration}, upd={optimizer_updates}, "
+            f"skip={skipped_batches}, elapsed={elapsed_offset_s/3600.0:.2f}h)",
+            flush=True,
+        )
 
     pool = (
         RustRolloutCollector(num_threads=args.collect_workers, hang_dump_dir=out_dir)
@@ -556,7 +676,41 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     try:
-        with metrics_path.open("x") as mfile:
+        mfile_mode = "a" if (resume_ckpt is not None and metrics_path.exists()) else "x"
+        with metrics_path.open(mfile_mode) as mfile:
+
+            def current_elapsed_s() -> float:
+                return elapsed_offset_s + (time.monotonic() - started)
+
+            def current_progress() -> dict[str, object]:
+                return {
+                    "skipped_batches": skipped_batches,
+                    "total_train_episodes": total_train_episodes,
+                    "elapsed_s": current_elapsed_s(),
+                    "best_key": list(best_key) if best_key is not None else None,
+                    "last_eval_marker": last_eval_marker,
+                    "wandb_run_id": tracker.run_id,
+                    "probe_cos_history": probe_cos_history,
+                }
+
+            def save_state(path: Path, iteration: int) -> None:
+                save_checkpoint(
+                    path,
+                    iteration=iteration,
+                    updates=optimizer_updates,
+                    combat_actor=combat_actor,
+                    combat_critic=combat_critic,
+                    macro_actor=macro_actor,
+                    macro_critic=macro_critic,
+                    config=config,
+                    joint_opt=joint_opt,
+                    combat_actor_opt=combat_actor_opt,
+                    combat_critic_opt=combat_critic_opt,
+                    macro_actor_opt=macro_actor_opt,
+                    macro_critic_opt=macro_critic_opt,
+                    rng_state=_capture_rng_state(py_rng, np_rng, device),
+                    progress=current_progress(),
+                )
 
             def log_row(row: dict) -> None:
                 clean = {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in row.items()}
@@ -575,7 +729,7 @@ def main(argv: list[str] | None = None) -> None:
                     "kind": "eval",
                     "iteration": iteration,
                     "updates": optimizer_updates,
-                    "elapsed_s": time.monotonic() - started,
+                    "elapsed_s": current_elapsed_s(),
                     **{f"val/{k}": v for k, v in stats.items()},
                 }
                 log_row(row)
@@ -614,21 +768,7 @@ def main(argv: list[str] | None = None) -> None:
                 if stats["errors"] == 0 and (best_key is None or key > best_key):
                     best_key = key
                     best_path = out_dir / "best.pt"
-                    save_checkpoint(
-                        best_path,
-                        iteration=iteration,
-                        updates=optimizer_updates,
-                        combat_actor=combat_actor,
-                        combat_critic=combat_critic,
-                        macro_actor=macro_actor,
-                        macro_critic=macro_critic,
-                        config=config,
-                        joint_opt=joint_opt,
-                        combat_actor_opt=combat_actor_opt,
-                        combat_critic_opt=combat_critic_opt,
-                        macro_actor_opt=macro_actor_opt,
-                        macro_critic_opt=macro_critic_opt,
-                    )
+                    save_state(best_path, iteration)
                     tracker.update_summary(
                         {
                             "best_iteration": iteration,
@@ -641,12 +781,17 @@ def main(argv: list[str] | None = None) -> None:
 
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
-            probe_cos_history: dict[str, list[float]] = {pair_name: [] for _, _, pair_name in GRAD_PROBE_PAIRS}
+            raw_hist = resume_prog.get("probe_cos_history") if resume_ckpt is not None else None
+            probe_cos_history: dict[str, list[float]] = {
+                pair_name: list(raw_hist.get(pair_name, [])) if isinstance(raw_hist, dict) else []
+                for _, _, pair_name in GRAD_PROBE_PAIRS
+            }
             max_iterations = args.updates if args.accepted_updates is None else max(args.updates, args.accepted_updates * 4)
-            last_eval_marker = 0
+            last_eval_marker = int(resume_prog.get("last_eval_marker", 0)) if resume_ckpt is not None else 0
 
-            run_eval(0)
-            for iteration in range(1, max_iterations + 1):
+            if resume_ckpt is None:
+                run_eval(0)
+            for iteration in range(start_iteration + 1, max_iterations + 1):
                 if args.accepted_updates is not None and optimizer_updates >= args.accepted_updates:
                     break
                 if time.monotonic() >= deadline:
@@ -726,7 +871,7 @@ def main(argv: list[str] | None = None) -> None:
                     "iteration": iteration,
                     "updates": optimizer_updates,
                     "skipped_batches": skipped_batches,
-                    "elapsed_s": time.monotonic() - started,
+                    "elapsed_s": current_elapsed_s(),
                     "update_seconds": upd_s,
                     **{f"train/{k}": v for k, v in ep_stats.items()},
                     **{f"train/{k}": v for k, v in upd_stats.items()},
@@ -755,64 +900,25 @@ def main(argv: list[str] | None = None) -> None:
                     else (iteration % args.eval_every == 0)
                 )
                 if should_eval:
-                    save_checkpoint(
-                        out_dir / "latest.pt",
-                        iteration=iteration,
-                        updates=optimizer_updates,
-                        combat_actor=combat_actor,
-                        combat_critic=combat_critic,
-                        macro_actor=macro_actor,
-                        macro_critic=macro_critic,
-                        config=config,
-                        joint_opt=joint_opt,
-                        combat_actor_opt=combat_actor_opt,
-                        combat_critic_opt=combat_critic_opt,
-                        macro_actor_opt=macro_actor_opt,
-                        macro_critic_opt=macro_critic_opt,
-                    )
                     run_eval(iteration)
                     last_eval_marker = optimizer_updates if args.accepted_updates is not None else iteration
+                    save_state(out_dir / "latest.pt", iteration)
+                elif not incomplete and optimizer_updates > 0 and optimizer_updates % 25 == 0:
+                    save_state(out_dir / "latest.pt", iteration)
 
                 if not incomplete and args.checkpoint_every > 0 and optimizer_updates > 0 and optimizer_updates % args.checkpoint_every == 0:
-                    save_checkpoint(
-                        out_dir / f"ckpt_upd_{optimizer_updates:04d}.pt",
-                        iteration=iteration,
-                        updates=optimizer_updates,
-                        combat_actor=combat_actor,
-                        combat_critic=combat_critic,
-                        macro_actor=macro_actor,
-                        macro_critic=macro_critic,
-                        config=config,
-                        joint_opt=joint_opt,
-                        combat_actor_opt=combat_actor_opt,
-                        combat_critic_opt=combat_critic_opt,
-                        macro_actor_opt=macro_actor_opt,
-                        macro_critic_opt=macro_critic_opt,
-                    )
+                    save_state(out_dir / f"ckpt_upd_{optimizer_updates:04d}.pt", iteration)
 
             latest_path = out_dir / "latest.pt"
-            save_checkpoint(
-                latest_path,
-                iteration=last_iteration,
-                updates=optimizer_updates,
-                combat_actor=combat_actor,
-                combat_critic=combat_critic,
-                macro_actor=macro_actor,
-                macro_critic=macro_critic,
-                config=config,
-                joint_opt=joint_opt,
-                combat_actor_opt=combat_actor_opt,
-                combat_critic_opt=combat_critic_opt,
-                macro_actor_opt=macro_actor_opt,
-                macro_critic_opt=macro_critic_opt,
-            )
             cur_marker = optimizer_updates if args.accepted_updates is not None else last_iteration
             if cur_marker > 0 and cur_marker != last_eval_marker and time.monotonic() < deadline:
                 run_eval(last_iteration)
+                last_eval_marker = cur_marker
+            save_state(latest_path, last_iteration)
     finally:
         if pool is not None:
             pool.close()
-        wall_s = time.monotonic() - started
+        wall_s = elapsed_offset_s + (time.monotonic() - started)
         summary_data: dict[str, object] = {
             "wall_seconds": wall_s,
             "wall_minutes": wall_s / 60.0,

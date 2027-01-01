@@ -2330,6 +2330,118 @@ class TestV1Correctness(unittest.TestCase):
                 ref = ref + scale * layer.linear2(layer.activation(layer.linear1(layer.norm2(ref))))
             self.assertTrue(torch.allclose(out_sc, ref, atol=1e-6))
 
+    def test_checkpoint_resume_preserves_weights_opt_rng_and_progress(self) -> None:
+        """Resuming from latest.pt matches an uninterrupted run across weights, optimizers, RNG, and progress."""
+        import json
+        import tempfile
+        import train as train_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seeds_path = tmp_path / "val_seeds.json"
+            seeds_path.write_text(json.dumps(["101", "102"]))
+
+            def base_args(run_id: str, accepted_updates: int, device_str: str) -> list[str]:
+                return [
+                    "--run-id",
+                    run_id,
+                    "--validation-seeds",
+                    str(seeds_path),
+                    "--objective",
+                    "act1",
+                    "--output-root",
+                    str(tmp_path),
+                    "--device",
+                    device_str,
+                    "--seed",
+                    "77",
+                    "--batch-size",
+                    "2",
+                    "--accepted-updates",
+                    str(accepted_updates),
+                    "--eval-every",
+                    "2",
+                    "--checkpoint-every",
+                    "2",
+                    "--width",
+                    "32",
+                    "--layers",
+                    "2",
+                    "--ppo-epochs",
+                    "2",
+                    "--critic-epochs",
+                    "1",
+                    "--combat-scorer",
+                    "qk_norm",
+                    "--actor-residual-scale",
+                    "inv_sqrt_2l",
+                    "--minibatch-size",
+                    "64",
+                    "--collect-workers",
+                    "2",
+                    "--wandb-mode",
+                    "disabled",
+                ]
+
+            # 1) Exact CPU bit-for-bit parity: uninterrupted 4 updates vs 2 + resume -> 4 updates
+            train_mod.main(base_args("uninterrupted", 4, "cpu"))
+            train_mod.main(base_args("resumed", 2, "cpu"))
+            res_ckpt_2 = tmp_path / "resumed" / "latest.pt"
+            self.assertTrue(res_ckpt_2.exists())
+            train_mod.main(base_args("resumed", 4, "cpu") + ["--resume", str(res_ckpt_2)])
+
+            ck_u = torch.load(tmp_path / "uninterrupted" / "latest.pt", map_location="cpu", weights_only=False)
+            ck_r = torch.load(tmp_path / "resumed" / "latest.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(ck_r["iteration"], ck_u["iteration"])
+            self.assertEqual(ck_r["updates"], ck_u["updates"])
+            self.assertEqual(ck_r["progress"]["skipped_batches"], ck_u["progress"]["skipped_batches"])
+            self.assertEqual(ck_r["progress"]["total_train_episodes"], ck_u["progress"]["total_train_episodes"])
+            self.assertEqual(ck_r["progress"]["best_key"], ck_u["progress"]["best_key"])
+            self.assertEqual(ck_r["progress"]["last_eval_marker"], ck_u["progress"]["last_eval_marker"])
+            self.assertEqual(ck_r["rng_state"]["python"], ck_u["rng_state"]["python"])
+            self.assertEqual(ck_r["rng_state"]["numpy"]["state"], ck_u["rng_state"]["numpy"]["state"])
+            self.assertTrue(torch.equal(ck_r["rng_state"]["torch"], ck_u["rng_state"]["torch"]))
+
+            for mkey in ("combat_actor", "combat_critic", "macro_actor", "macro_critic"):
+                for pname, t_u in ck_u[mkey].items():
+                    self.assertTrue(torch.equal(ck_r[mkey][pname], t_u), f"Weight mismatch in {mkey}.{pname}")
+            for okey in ("combat_actor", "combat_critic", "macro_actor", "macro_critic"):
+                st_u = ck_u["optimizers"][okey]["state"]
+                st_r = ck_r["optimizers"][okey]["state"]
+                self.assertEqual(set(st_r.keys()), set(st_u.keys()))
+                for pid in st_u:
+                    for fk, vu in st_u[pid].items():
+                        vr = st_r[pid][fk]
+                        if isinstance(vu, torch.Tensor):
+                            self.assertTrue(torch.equal(vr, vu), f"Opt mismatch in {okey}[{pid}].{fk}")
+                        else:
+                            self.assertEqual(vr, vu)
+
+            rows_u = [json.loads(l) for l in (tmp_path / "uninterrupted" / "metrics.jsonl").read_text().splitlines() if l.strip()]
+            rows_r = [json.loads(l) for l in (tmp_path / "resumed" / "metrics.jsonl").read_text().splitlines() if l.strip()]
+            self.assertEqual(len(rows_r), len(rows_u))
+            self.assertEqual([(r["kind"], r["iteration"], r["updates"]) for r in rows_r], [(r["kind"], r["iteration"], r["updates"]) for r in rows_u])
+
+            # 2) Mismatched residual scale on --resume must fail loudly
+            with self.assertRaisesRegex(ValueError, "effective_actor_residual_scale"):
+                train_mod.main(
+                    [
+                        a if a != "inv_sqrt_2l" else "1.0"
+                        for a in base_args("resumed_bad", 4, "cpu")
+                    ]
+                    + ["--resume", str(res_ckpt_2)]
+                )
+
+            # 3) CUDA fused-Adam resume smoke test when GPU is available
+            if torch.cuda.is_available():
+                train_mod.main(base_args("cuda_resumed", 2, "cuda") + ["--no-compile"])
+                c_ckpt = tmp_path / "cuda_resumed" / "latest.pt"
+                train_mod.main(base_args("cuda_resumed", 4, "cuda") + ["--no-compile", "--resume", str(c_ckpt)])
+                ck_c = torch.load(c_ckpt, map_location="cpu", weights_only=False)
+                self.assertEqual(ck_c["updates"], 4)
+                self.assertIn("optimizers", ck_c)
+                self.assertIn("rng_state", ck_c)
+
 
 if __name__ == "__main__":
     unittest.main()
