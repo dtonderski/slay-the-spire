@@ -4359,7 +4359,7 @@ fn set_random_hand_card_cost_for_combat(
     }
 
     let better_possible = remaining.iter().try_fold(false, |found, index| {
-        Ok(found || effective_card_cost(&state.piles.hand[*index])? > 0)
+        Ok(found || madness_card_cost_for_turn(state, &state.piles.hand[*index])? > 0)
     })?;
     let possible = remaining.iter().try_fold(false, |found, index| {
         Ok(found || printed_card_cost(&state.piles.hand[*index])? > 0)
@@ -4390,15 +4390,34 @@ fn random_madness_remaining_index(
             ))?;
         let pick = state.rng.card_random_rng.random_int(last as i32) as usize;
         let index = remaining[pick];
-        if madness_card_matches(&state.piles.hand[index], better_possible)? {
+        if madness_card_matches(state, &state.piles.hand[index], better_possible)? {
             return Ok(index);
         }
     }
 }
 
-fn madness_card_matches(card: &CardInstance, better_possible: bool) -> SimResult<bool> {
+fn madness_card_cost_for_turn(state: &CombatState, card: &CardInstance) -> SimResult<i32> {
+    let cost = effective_card_cost(card)?;
+    // Corruption sets non-negative Skill costForTurn to 0 without changing
+    // printed cost (A20H300071 s1303: Madness skips Ghostly Armor when
+    // positive-cost Attacks remain in hand).
+    if cost > 0
+        && state.player.powers.corruption > 0
+        && get_card_definition(card.content_id)
+            .is_some_and(|definition| definition.card_type == CardType::Skill)
+    {
+        return Ok(0);
+    }
+    Ok(cost)
+}
+
+fn madness_card_matches(
+    state: &CombatState,
+    card: &CardInstance,
+    better_possible: bool,
+) -> SimResult<bool> {
     if better_possible {
-        Ok(effective_card_cost(card)? > 0)
+        Ok(madness_card_cost_for_turn(state, card)? > 0)
     } else {
         Ok(printed_card_cost(card)? > 0)
     }
@@ -22586,5 +22605,75 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![PAIN_ID, DEFEND_R_ID, STRIKE_R_ID]
         );
+    }
+
+    #[test]
+    fn madness_under_corruption_skips_skills_when_positive_cost_non_skill_exists() {
+        use crate::content::cards::{GHOSTLY_ARMOR_ID, MADNESS_ID};
+
+        // Try multiple seeds so we cover rolls that initially land on Ghostly Armor.
+        let mut saw_skill_first_roll = false;
+        for seed in 0..32i64 {
+            let mut state = CombatState::cultist_fixture();
+            state.player.energy = 0;
+            state.player.powers.corruption = 1;
+            state.rng.card_random_rng = crate::rng::StsRng::new(seed);
+            let mut probe = state.rng.card_random_rng.clone();
+            if probe.random_int(1) == 0 {
+                saw_skill_first_roll = true;
+            }
+            state.piles.hand = vec![
+                CardInstance::new(CardId::new(1), MADNESS_ID),
+                CardInstance::new(CardId::new(2), GHOSTLY_ARMOR_ID),
+                CardInstance::new(CardId::new(3), STRIKE_R_ID),
+            ];
+            let next = apply_combat_action(
+                &state,
+                CombatAction::PlayCard {
+                    card_id: CardId::new(1),
+                    target: None,
+                },
+            )
+            .expect("play Madness under Corruption");
+
+            let ghostly = next
+                .piles
+                .hand
+                .iter()
+                .find(|c| c.content_id == GHOSTLY_ARMOR_ID)
+                .expect("Ghostly Armor stays in hand");
+            let strike = next
+                .piles
+                .hand
+                .iter()
+                .find(|c| c.content_id == STRIKE_R_ID)
+                .expect("Strike_R stays in hand");
+            assert_eq!(ghostly.temp_cost, None, "must skip Corruption-zeroed Skill");
+            assert_eq!(strike.temp_cost, Some(0));
+            assert!(!strike.temp_cost_turn_only);
+        }
+        assert!(
+            saw_skill_first_roll,
+            "seed sweep must exercise initial roll on Ghostly Armor"
+        );
+
+        // Fallback when only Skills remain: printed cost > 0 still allows Madness.
+        let mut fallback = CombatState::cultist_fixture();
+        fallback.player.energy = 0;
+        fallback.player.powers.corruption = 1;
+        fallback.piles.hand = vec![
+            CardInstance::new(CardId::new(1), MADNESS_ID),
+            CardInstance::new(CardId::new(2), GHOSTLY_ARMOR_ID),
+        ];
+        let after_fallback = apply_combat_action(
+            &fallback,
+            CombatAction::PlayCard {
+                card_id: CardId::new(1),
+                target: None,
+            },
+        )
+        .expect("play Madness fallback with only Skill under Corruption");
+        assert_eq!(after_fallback.piles.hand[0].temp_cost, Some(0));
+        assert!(!after_fallback.piles.hand[0].temp_cost_turn_only);
     }
 }
